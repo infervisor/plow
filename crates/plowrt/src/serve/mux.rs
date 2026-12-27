@@ -995,16 +995,10 @@ impl ModelMux {
         self.submit_arrived(job, arrived, None)
     }
 
-    /// `PLOW_SHED_QUEUE_DEPTH` or automatic CoDel sustained-sojourn backpressure: when the
-    /// standing queue has stayed deeply overloaded, shed excess arrivals with HTTP 429 so a load
-    /// balancer can spill them and in-flight requests keep healthy TTFT and prefix-cache hits.
-    fn shed_queue_depth(&self, is_import: bool) -> bool {
-        let cap = crate::config::RuntimeConfig::process_get().shed_queue_depth;
-        if cap > 0 {
-            let waiting = self.metrics.queued_requests.load(Ordering::Relaxed)
-                + self.metrics.prefill_waiting.load(Ordering::Relaxed);
-            return waiting >= u64::from(cap);
-        }
+    /// Automatic CoDel sustained-sojourn backpressure: when the standing queue has stayed deeply
+    /// overloaded, shed excess arrivals with HTTP 429 + `Retry-After: 1` so a load balancer can
+    /// spill them and in-flight requests keep healthy TTFT and prefix-cache hits.
+    fn overload_shedding(&self, is_import: bool) -> bool {
         !is_import && self.overload_shed.load(Ordering::Relaxed)
     }
 
@@ -1031,7 +1025,7 @@ impl ModelMux {
         if job.opts.import.is_none() {
             Metrics::inc(&self.metrics.requests);
         }
-        if self.shed_queue_depth(job.opts.import.is_some()) {
+        if self.overload_shedding(job.opts.import.is_some()) {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             Metrics::inc(&self.metrics.shed_queue);
             return Err(SubmitError::Full(job));
@@ -1095,7 +1089,7 @@ impl ModelMux {
             return Err(SubmitError::Closed(job));
         }
         if (job.opts.export.is_some() || job.opts.import.is_some())
-            && self.shed_queue_depth(job.opts.import.is_some())
+            && self.overload_shedding(job.opts.import.is_some())
         {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             Metrics::inc(&self.metrics.shed_queue);

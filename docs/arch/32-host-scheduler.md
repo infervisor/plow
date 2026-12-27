@@ -1,239 +1,197 @@
 # 32 — Host Runtime Scheduler
 
 > The compiler ([03 — Scheduler](03-scheduler.md)) statically schedules tiles inside each compiled
-> `.pkt` program. The host runtime scheduler in `plowrt` sits above those compiled programs: it
-> budgets device memory across live slots and prefix cache, selects the active decode rung and
-> prefill launch width every tick, arbitrates prefill versus decode under ITL and memory pressure,
-> and enforces overload backpressure without allocating on the hot path.
+> `.pkt` program. The host runtime scheduler in `plowrt` governs execution **across** those
+> compiled programs: it partitions device memory into non-overlapping tiers, adapts active decode
+> concurrency over compiled rung ladders, arbitrates prefill versus decode every tick, isolates
+> per-engine serving objectives, and applies overload backpressure with zero hot-path allocations.
 
 ---
 
-## 1. Scope and Module Map
+## 1. Control Hierarchy and Module Map
 
-| Component | Module | Responsibility |
-|---|---|---|
-| VRAM tier budgeting | [`crates/plowrt/src/memory/budget.rs`](../../crates/plowrt/src/memory/budget.rs) | Computes emergency floor, usable room, sliding-ring park cap, and memory-derived `auto_nominal_slots`. |
-| Decode-rung controller | [`crates/plowrt/src/sched/rungs.rs`](../../crates/plowrt/src/sched/rungs.rs) | `RungController`, `DecodeRungs`, `PressureGuard`, and `ItlTracker` governing decode concurrency width. |
-| Serving objective policy | [`crates/plowrt/src/serve/policy.rs`](../../crates/plowrt/src/serve/policy.rs) | Per-engine `PolicyState` (`Objective::Auto` / `Latency` / `Throughput`) class switching (`Realtime` vs `HighConcurrency`) and prefill width mode without global static cross-talk. |
-| Per-tick step planner | [`crates/plowrt/src/sched/step.rs`](../../crates/plowrt/src/sched/step.rs), [`prefill.rs`](../../crates/plowrt/src/sched/prefill.rs) | Backend-neutral decode-first token budgeting, shortest-remaining-prefill-first with aging, and span packing. |
-| KV admission & CoDel | [`crates/plowrt/src/sched/admission.rs`](../../crates/plowrt/src/sched/admission.rs), [`serve/mux/admission.rs`](../../crates/plowrt/src/serve/mux/admission.rs) | `KvBudget` row accounting, `FairQueue`, cache-aware admission, and `CodelQueueGuard` 429 shedding. |
-| Multiplexer loop | [`crates/plowrt/src/serve/mux.rs`](../../crates/plowrt/src/serve/mux.rs), [`serve/mux/prefill.rs`](../../crates/plowrt/src/serve/mux/prefill.rs) | Wires load telemetry into `policy`, `RungController`, `CodelQueueGuard`, and engine dispatch. |
-| Co-tenant & DP routing | [`crates/plowrt/src/serve/cosched.rs`](../../crates/plowrt/src/serve/cosched.rs), [`serve/dp.rs`](../../crates/plowrt/src/serve/dp.rs) | Multi-model device turn arbitration (`Free` / `Rr` / `Deadline`) and DP rank load export (`kv_used_milli`, extent). |
-| Verification & DST | [`crates/plowrt/src/sched/sim_tests.rs`](../../crates/plowrt/src/sched/sim_tests.rs), [`lean-plow/Plow/MuxSched.lean`](../../lean-plow/Plow/MuxSched.lean), [`lean-plow/Plow/KvBudget.lean`](../../lean-plow/Plow/KvBudget.lean) | Deterministic closed-loop simulations and Lean 4 contract verification (`kv_budget.v1`, `mux_sched.v1`). |
+The host scheduler decomposes into four timescales, each owned by a dedicated abstraction:
+
+| Timescale | Abstraction | Module | Responsibility |
+|---|---|---|---|
+| **Load time** | `GpuMemoryBudget` | [`crates/plowrt/src/memory/budget.rs`](../../crates/plowrt/src/memory/budget.rs) | Partitions post-load device memory into static, nominal working-set, prefix-cache, and burst tiers; derives `auto_nominal_slots`. |
+| **Seconds** | `RungController`, `PressureGuard`, `ItlTracker` | [`crates/plowrt/src/sched/rungs.rs`](../../crates/plowrt/src/sched/rungs.rs) | Selects `admission_limit` over the compiled `DecodeRungs` ladder under wall-clock dwell/cooldown and memory/ITL pressure. |
+| **Seconds** | `PolicyState` | [`crates/plowrt/src/serve/policy.rs`](../../crates/plowrt/src/serve/policy.rs) | Per-engine `Realtime` / `HighConcurrency` objective class and prefill launch-width state machine (no process-global cross-talk). |
+| **Seconds** | `CodelQueueGuard` | [`crates/plowrt/src/serve/mux/admission.rs`](../../crates/plowrt/src/serve/mux/admission.rs) | Open-loop queue-sojourn overload shedding (`HTTP 429` + `Retry-After: 1`). |
+| **Per tick** | `sched::step::plan`, `KvBudget`, `FairQueue` | [`crates/plowrt/src/sched/step.rs`](../../crates/plowrt/src/sched/step.rs), [`admission.rs`](../../crates/plowrt/src/sched/admission.rs), [`prefill.rs`](../../crates/plowrt/src/sched/prefill.rs) | Decode-first token budgeting, shortest-remaining-prefill-first with starvation aging, span packing, and hard KV admission. |
+| **Multi-engine** | `DeviceTurn` (`CoSched`), DP router | [`crates/plowrt/src/serve/cosched.rs`](../../crates/plowrt/src/serve/cosched.rs), [`dp.rs`](../../crates/plowrt/src/serve/dp.rs) | Co-resident device turn arbitration (`Free` / `Rr` / `Deadline`) and per-rank load export (`kv_used_milli`, extent). |
+| **Verification** | DST + Lean 4 contracts | [`crates/plowrt/src/sched/sim_tests.rs`](../../crates/plowrt/src/sched/sim_tests.rs), [`lean-plow/Plow/MuxSched.lean`](../../lean-plow/Plow/MuxSched.lean), [`lean-plow/Plow/KvBudget.lean`](../../lean-plow/Plow/KvBudget.lean) | Closed-loop chaos simulation and formal contract checks (`kv_budget.v1`, `mux_sched.v1`, `kv_tier_trace.v1`). |
 
 ---
 
-## 2. End-to-End Host Control Loop
+## 2. Host Control Loop
 
-Every engine mux loop runs a non-blocking, zero-allocation decision pass on each tick:
+Each loaded engine runs an independent multiplexer loop (`crates/plowrt/src/serve/mux.rs`):
 
 ```mermaid
 flowchart TD
-    ING["HTTP / UDS Ingress"] --> CODEL{"CodelQueueGuard<br/>live + queued > capacity<br/>& wait >= target for 2s?"}
-    CODEL -->|yes| SHED["HTTP 429 Backpressure"]
+    ING["Ingress (HTTP / UDS)"] --> CODEL{"CodelQueueGuard<br/>live + queued > capacity<br/>& sojourn >= 2s?"}
+    CODEL -->|yes| SHED["HTTP 429 + Retry-After: 1"]
     CODEL -->|no| WAIT["Waiting Queue<br/>(FairQueue + cache_first + KvBudget)"]
 
-    WAIT --> OBS["Telemetry Snapshot<br/>occupied_extent, queued, oldest_wait_ms,<br/>kv_used, prefix_pressure, ItlTracker"]
-    OBS --> POL["policy::observe / observe_prefill<br/>Realtime <-> HighConcurrency"]
-    OBS --> RC["RungController::decide<br/>5-phase admission_limit"]
+    WAIT --> OBS["Per-Tick Signals<br/>occupied_extent, queued, oldest_wait_ms,<br/>kv_used, prefix_pressure, ItlTracker"]
+    OBS --> POL["Per-Engine PolicyState<br/>Realtime <-> HighConcurrency"]
+    OBS --> RC["RungController::decide_at<br/>5-phase admission_limit"]
 
     POL --> PLAN["sched::step::plan<br/>Decode-first + SRPF prefill packing<br/>+ unified token-batch riders"]
     RC -->|admission_limit| WAIT
     WAIT -->|seat up to admission_limit| PLAN
-    PLAN --> EXEC["GPU / AMD / CPU Engine Dispatch"]
-    EXEC -->|decode gap_ms, service_ms,<br/>KvStore pressure| OBS
+    PLAN --> EXEC["Device Dispatch (CUDA / HSA / CPU)"]
+    EXEC -->|gap_ms, service_ms,<br/>KvStore churn pressure| OBS
 ```
-
-### Separation of Responsibilities
-
-1. **Load-time static sizing (`GpuMemoryBudget`)** establishes hard VRAM tier boundaries once weights and static arenas are resident.
-2. **Medium-timescale concurrency control (`RungController`)** selects `admission_limit` across the packet's compiled `DecodeRungs` ladder, balancing queue backlog, HBM prefix retention, and inter-token latency (ITL).
-3. **Tick-level dispatch (`sched::step::plan` + `policy`)** packs ready decode rows and prefill chunks into compiled packet launches without changing `admission_limit`.
-4. **Queue-level overload protection (`CodelQueueGuard`)** rejects excess open-loop ingress with HTTP `429` only when demand strictly exceeds compiled engine capacity and queue wait remains above threshold across the sojourn window.
 
 ---
 
-## 3. Memory Tier Budgeting and Nominal Concurrency
+## 3. Memory Tier Budgeting (`GpuMemoryBudget`)
 
-`GpuMemoryBudget::compute` partitions post-load device memory into four non-overlapping regions (verified by Lean `kv_budget.v1`):
+Post-load device memory is partitioned into four non-overlapping tiers (verified by `kv_budget.v1`):
 
-| Tier | Budget | Owner |
+| Tier | Bound | Role |
 |---|---|---|
-| **Tier 0 — Static & Floor** | Model weights, static arena, plus emergency free floor (`floor_bytes`, typically `2–4%` of total VRAM) | Engine loader / pressure eviction trigger |
-| **Tier 1 — Nominal Live Working Set** | `<= 20%` of `usable_room_bytes` (`free_bytes - floor_bytes`) for hybrid sliding-window models with prefix reuse | Parked sliding rings + baseline full-layer KV blocks for nominal slots |
-| **Tier 2 — Hot GPU Prefix Cache** | `>= 80%` of `usable_room_bytes` (dynamically shared with optional pinned host-RAM overflow tier) | `KvStore` device slabs ([26 — KV Block Store](26-kv-block-store.md)) |
-| **Tier 3 — Elastic Burst Headroom** | `5%` of total VRAM (`burst_reserve_bytes`) | Short-lived burst slots above nominal, released immediately on drain |
+| **Tier 0 — Static & Floor** | Weights, static arenas, plus emergency free floor (`floor_bytes`, `2–4%` of total VRAM) | Hard residency floor and pressure-eviction trigger |
+| **Tier 1 — Nominal Working Set** | `<= 20%` of `usable_room_bytes` (`free_bytes - floor_bytes`) for fixed-ring architectures with prefix reuse | Parked fixed-window rings + baseline full-layer KV margin blocks |
+| **Tier 2 — Hot Device Prefix Cache** | `>= 80%` of `usable_room_bytes` (backed by optional pinned host-RAM overflow tier) | Content-addressed prefix block store ([26 — KV Block Store](26-kv-block-store.md)) |
+| **Tier 3 — Elastic Burst Reserve** | `5%` of total VRAM (`burst_reserve_bytes`) | Transient burst slots above nominal, reclaimed immediately on drain |
 
-### Why Tier 1 Stays `<= 20%` Regardless of Host-RAM Overflow
+### Tier-1 Sizing Invariant
 
-For hybrid sliding-window + global-attention architectures (for example Gemma-4 12B/26B/31B) with prefix caching active, each concurrent live slot claims `per_slot = max(request_bytes, ring_slot_charge)` directly from `usable_room_bytes`, where `request_bytes` includes both the per-slot sliding ring and the admission full-layer VMM margin blocks (`kv_row_charge` in `exec/gpu/role_validation.rs`).
-
-`GpuMemoryBudget::auto_nominal_slots()` computes:
+When an architecture allocates a fixed per-slot window ring (`ring_slot_charge > 0`) alongside prefix caching, each active slot competes directly with Tier 2 for `usable_room_bytes`:
 
 ```text
-tier1_bytes = usable_room_bytes / 5          (20% of usable VRAM)
+per_slot    = max(request_bytes, ring_slot_charge)
+tier1_bytes = usable_room_bytes / 5
 slots       = clamp(tier1_bytes / per_slot, 1, concurrency_cap)
 nominal     = (slots < concurrency_cap) ? Some(slots) : None
 ```
 
-Crucially, `auto_nominal_slots()` **does not expand Tier 1 when a host-RAM overflow tier is attached**. Under sustained multi-x bursts, doubling Tier 1 from `20%` to `40%` shrinks hot HBM prefix capacity, increases prefix evictions and PCIe host-tier traffic, and inflates prefill compute per request — creating a self-reinforcing ITL collapse (measured on H100 Gemma-4-26B FP8 2.0x–3.0x replay: ITL p90 jumped from ~65–75 ms to ~200–211 ms). Keeping Tier 1 `<= 20%` preserves `>= 80%` of usable HBM hot for prefix hits while leaving elastic burst open up to `concurrency_cap` when queue wait is sustained and both memory and ITL have headroom.
-
-### Zero-Sliding-Ring Models
-
-When `ring_slot_charge == 0` (pure full-attention GQA, MLA, recurrent-only, or TTS/ASR models) or prefix reuse is disabled, `auto_nominal_slots()` returns `None`. Those models carry no fixed per-slot sliding-ring tax; dynamic KV allocation is bounded directly by `KvBudget` (`kv_used = reserved_rows / max_rows`).
+* **Host-tier independence**: `auto_nominal_slots()` keeps Tier 1 `<= 20%` of usable device memory regardless of host-RAM overflow capacity. Host-to-device transfer bandwidth cannot substitute for hot device-memory prefix hits under sustained burst; expanding Tier 1 shrinks Tier 2, accelerates evictions, increases recomputed prefill tokens, and creates a positive-feedback ITL collapse.
+* **Dynamic-only KV architectures (`ring_slot_charge == 0`)**: `auto_nominal_slots()` returns `None`. Without a fixed per-slot ring tax, concurrency is governed directly by dynamic row reservation (`KvBudget`, `kv_used = reserved_rows / max_rows`).
 
 ---
 
 ## 4. Adaptive Decode-Rung Control (`RungController`)
 
-`RungController` maps live load onto the packet's strictly ascending `DecodeRungs` ladder (for example `[1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128]`).
+`RungController` maps live load onto the packet's strictly ascending `DecodeRungs` ladder without allocating or blocking.
 
-### 4.1 Signals and Hysteresis Primitives
+### 4.1 Feedback Signals and Primitives
 
-Two small, reusable primitives eliminate ad-hoc threshold duplication:
+* **`ItlTracker`** — asymmetric peak-envelope EWMA over wall-clock decode inter-token gaps (`ITL_EWMA_ATTACK = 0.18`, `ITL_EWMA_DECAY = 0.04`): fast attack captures prefill-induced ITL spikes promptly; moderate decay bridges decode pauses between prefills while clearing cleanly during cooldown.
+* **`PressureGuard`** — single-axis stateful hysteresis latch instantiated once for memory/prefix (`mem_guard`) and once for ITL (`itl_guard`). Each guard latches on overload, tightens its re-entry band while backed off, and clears only once load drops below its clear threshold (and `cooldown_ms == 0` for `itl_guard`).
+* **Churn-aware prefix pressure (`KvStore::device_pressure`)** — a healthy LRU cache naturally fills to `90–98%` occupancy and does not empty on cooldown. Above the quiescent ceiling (`0.60 < PREFIX_CLEAR`), `device_pressure()` interpolates toward `used / (used + headroom)` by the wall-clock-decayed rate (`tau = 2.0 s`, hot threshold `2.0 ops/s`) of active spills, evictions, host restores, host reads, and growth refusals (or reports full occupancy immediately while D2H spills are in flight).
+* **Zero-reuse bypass (`PrefixReuseGate`)** — tracks rolling prompt-token reuse over a sliding window (`>= 4,096` tokens, resetting every `32,768` tokens). When reuse falls below `5%`, `prefix_pressure` is bypassed so zero-reuse traffic is not throttled to protect an unused cache, while hard `kv_used` stays enforced.
 
-* **`ItlTracker`** — asymmetric peak-envelope EWMA over wall-clock decode inter-token gaps (`gap_ms`):
-  * Fast attack (`ITL_EWMA_ATTACK = 0.18`) detects prefill-induced ITL spikes promptly.
-  * Moderate decay (`ITL_EWMA_DECAY = 0.04`) bridges brief decode pauses between prefills while clearing cleanly during post-burst cooldown.
-* **`PressureGuard`** — single-axis stateful hysteresis latch instantiated twice (`mem_guard` and `itl_guard`):
-  * Latches on overload (`kv_used >= 0.92` or churn-gated `prefix_pressure >= 0.90`; `observed_itl_ms > 1.10 * target` or `> 1.85 * target`).
-  * Tightens entry headroom while backed off (`PREFIX_ENTER 0.80 -> PREFIX_CLEAR 0.65`, `ITL_ENTER_RATIO 0.65 -> ITL_CLEAR_RATIO 0.50`).
-  * Clears only once the axis drops below its clear band (and `cooldown_ms == 0` for `itl_guard`).
+### 4.2 Wall-Clock Hysteresis (`decide_at`)
 
-`prefix_pressure` is sampled via `KvStore::device_pressure()` only when `PrefixReuseGate` observes `>= 5%` rolling prompt-token reuse (zero-reuse workloads bypass prefix throttling and rely on `kv_used`) and `queued > 0 || controller.in_elastic_burst()` to avoid taking the store lock and `cuMemGetInfo` on steady unqueued decode ticks. Because a healthy warm LRU cache naturally stays `90–98%` full even during quiet cooldowns, `KvStore::device_pressure()` is **churn-aware**: above the quiescent ceiling (`0.60 < PREFIX_CLEAR`), it interpolates toward full occupancy `used / (used + headroom)` by the wall-clock-decayed rate (`tau = 2.0 s`, hot threshold `2.0 ops/s`) of active spills, evictions, host restores, host reads, and growth refusals (or reports full occupancy immediately while D2H spills are in flight). This reacts in `< 50 ms` to burst thrashing while decaying cleanly below `0.65` during cooldown so admission re-arms automatically.
-
-### 4.2 Wall-Clock Dwell and Cooldown (`decide_at`)
-
-`RungController::decide_at(load, dt_ms)` drives all dwell, cooldown, and idle-narrowing timers from real elapsed wall time (`dt_ms`, clamped to `[1, 2000] ms` in `serve/mux.rs`) paired with small minimum tick floors so behavior is invariant across `5 ms/tick` (B200) through `150 ms/tick` (L4 / 64K chunked prefill):
+All dwell, cooldown, and idle-narrowing timers advance on real elapsed wall time (`dt_ms`, clamped to `[1, 2000] ms`) paired with minimum tick floors, keeping control dynamics invariant across fast-tick and slow-tick accelerators and context lengths:
 
 | Gate | Wall-Clock Threshold | Minimum Tick Floor |
 |---|---|---|
 | `throughput_dwelled()` | `200 ms` | `4 ticks` |
-| `min_dwelled()` (severe ITL & `LowLoad`) | `1600 ms` | `8 ticks` |
+| `min_dwelled()` (severe ITL / `LowLoad`) | `1600 ms` | `8 ticks` |
 | `BACKOFF_COOLDOWN_MS` | `6400 ms` | — |
 | `low_load_dwelled()` | `3200 ms` | `16 ticks` |
 
-`decide(load)` delegates to `decide_at(load, 25.0)` for deterministic unit tests.
+### 4.3 Five-Phase Decision Pipeline
 
-### 4.3 Unified Five-Phase Decision Pipeline
-
-`RungController::decide(load)` executes five ordered phases on every tick:
+Every call to `decide_at(load, dt_ms)` runs five ordered phases:
 
 ```mermaid
 flowchart LR
     P1["Phase 1<br/>evaluate_pressure<br/>+ burst ceiling"] --> P2["Phase 2<br/>Monotonic elastic drain<br/>(queued == 0)"]
     P2 --> P3["Phase 3<br/>try_contract<br/>(burst drop / severe ITL<br/>/ throughput)"]
     P3 -->|none| P4["Phase 4<br/>try_expand via<br/>can_expand_to<br/>(Backlog / Utilization)"]
-    P4 -->|none| P5["Phase 5<br/>Idle LowLoad narrow<br/>(128 ticks)"]
+    P4 -->|none| P5["Phase 5<br/>Idle LowLoad narrow"]
 ```
 
-1. **Phase 1 — Pressure & Burst Ceiling (`evaluate_pressure`)**:
-   * Updates `mem_guard` and `itl_guard`, producing a `PressureState` (`mem_headroom_ok`, `mem_overloaded`, `itl_headroom_ok`, `itl_overloaded`, `itl_severe`).
-   * Elastic burst above `nominal_idx` activates only when `elastic_cooldown == 0 && mem_headroom_ok && itl_headroom_ok && sustained_queue`, or stays held while `target > nominal_idx && occupied_extent > nominal_width && !itl_overloaded && !mem_overloaded`.
-   * Computes `demand_seat`, `seat` (`throughput_seat` or `+1`-rung burst step cap), and enforces **Invariant 2** (nominal steady-state floor under saturated demand when neither `itl_severe` nor `itl_guard.is_backed_off()`).
-2. **Phase 2 — Monotonic Elastic Burst Draining (Invariant 1)**:
-   * Whenever `target > nominal_idx && queued == 0`, shrinks `target` monotonically to `max(covering(occupied_extent), nominal_idx)` once `dwell_ticks >= THROUGHPUT_DWELL_TICKS (8)`.
+1. **Phase 1 — Pressure & Burst Ceiling (`evaluate_pressure`)**: computes `PressureState` (`mem_headroom_ok`, `kv_overloaded`, `prefix_overloaded`, `mem_overloaded`, `itl_headroom_ok`, `itl_overloaded`, `itl_severe`). Elastic burst above `nominal_idx` activates only when `!in_cooldown() && mem_headroom_ok && itl_headroom_ok && sustained_queue`, or remains held while `target > nominal_idx && occupied_extent > nominal_width && !itl_overloaded && !mem_overloaded`. Enforces the nominal steady-state floor under saturated demand unless ITL-constrained.
+2. **Phase 2 — Monotonic Elastic Drain (Invariant 1)**: when `target > nominal_idx && queued == 0`, contracts monotonically to `max(covering(occupied_extent), nominal_idx)` once `throughput_dwelled()`.
 3. **Phase 3 — Contraction (`try_contract`)**:
-   * **Elastic ceiling drop**: if `target > allowed_ceiling_idx` past dwell, latches the triggering guard + `BACKOFF_COOLDOWN_TICKS (256)` and steps down by 1 rung **only when settled** (`occupied_extent <= width(target)`).
-   * **Severe ITL escape below nominal**: if `itl_severe` (`observed_itl_ms > 1.85 * target`), `settled_at_target`, `target > itl_floor`, and `dwell_ticks >= MIN_DWELL_TICKS (64)`, latches `itl_guard` + cooldown and contracts by 1 rung. Here `itl_floor = max(min_seat, floor_covering(max(nominal_width / 2, 1)))`.
-   * **Throughput-optimal narrowing**: if measured `throughput_seat < demand_seat` and `< target` past dwell (disabled when `downstream.coupled()` for coupled speech/codec pipelines).
-4. **Phase 4 — Unified Expansion (`try_expand` → `can_expand_to`)**:
-   * Both `Backlog`/`Slo` and `Utilization` (`util >= 0.85`) step-ups funnel through the single authoritative gate `can_expand_to()`:
-     * **Hard KV overload block (`kv_overloaded`)**: `kv_used >= 0.92 && target > 0` blocks every expansion arm unconditionally across every model and modality.
-     * **Soft pressure ceiling (`expansion_pressure_capped`)**: when `itl_overloaded`, `itl_guard.is_backed_off()`, or (`nominal_seat.is_some()` && `itl_target_ms > 0` && `prefix_overloaded`), expansion is clamped to `dest <= itl_floor`. Above `itl_floor`, expansion is strictly blocked (preventing sawtooth oscillation and `Utilization` fallthrough under 90%+ prefix pressure); below `itl_floor`, cold-start and post-lull ramp-up up to `itl_floor` remains allowed so long-context prefills, slower GPUs, or warm-cache recovery never trap at narrow rungs. Models without ITL-governed hybrid tiers (`nominal_seat == None`, including TTS, ASR, and full-attention/MLA LLMs with `PLOW_VMM_PREFIX=1`, or offline batch runs with `itl_target_ms == None`) are never trapped by warm LRU `prefix_pressure` (which naturally sits at `90–98%`), stepping smoothly at `+1` rung per dwell while governed by `kv_used` (with elastic burst above `nominal_idx` still inhibited by `prefix_pressure >= 0.80`).
-     * **Anti-jump cap**: under elevated memory pressure (`!mem_headroom_ok && target > 0`), backlog expansion steps by at most `+1` rung per dwell interval.
-     * **Elastic gate**: destinations `> nominal_idx` require `elastic_cooldown == 0`, `mem_headroom_ok`, `itl_headroom_ok`, and `sustained_queue` (when invoked by backlog).
-5. **Phase 5 — Idle `LowLoad` Narrowing**:
-   * When `queued == 0`, `occupied_extent <= width(target) / 2`, `occupied_extent <= width(target - 1)`, and `utilization(target - 1) <= 0.60` for `NARROW_TICKS (128)` consecutive ticks and `dwell_ticks >= MIN_DWELL_TICKS (64)`, narrows by 1 rung toward `min_seat`.
+   * *Elastic drop*: when `target > allowed_ceiling_idx` past `throughput_dwelled()`, latches the triggering guard + `BACKOFF_COOLDOWN_MS` and steps down by 1 rung **only when settled** (`occupied_extent <= width(target)`).
+   * *Severe ITL escape*: when `itl_severe` (`> 1.85 * target`), settled, `target > itl_floor`, and `min_dwelled()`, latches `itl_guard` + cooldown and contracts by 1 rung. `itl_floor = max(min_seat, floor_covering(max(nominal_width / 2, 1)))`.
+   * *Throughput narrowing*: narrows toward `throughput_seat` if measured throughput beats `demand_seat` beyond hysteresis (disabled when a coupled downstream stage lags decode ticks).
+4. **Phase 4 — Unified Expansion (`try_expand` → `can_expand_to`)**: both `Backlog`/`Slo` and `Utilization` (`>= 0.85`) pass through one authoritative gate:
+   * *Hard KV exhaustion (`kv_overloaded`)*: `kv_used >= 0.92 && target > 0` blocks every expansion arm unconditionally.
+   * *Soft pressure ceiling (`expansion_pressure_capped`)*: when `itl_overloaded`, `itl_guard.is_backed_off()`, or (`nominal_seat.is_some() && itl_target_ms > 0 && prefix_overloaded`), expansion is clamped to `dest <= itl_floor`. Above `itl_floor`, expansion is strictly blocked; below `itl_floor`, cold-start and post-lull recovery up to `itl_floor` remains permitted.
+   * *Anti-jump cap*: under elevated memory pressure (`!mem_headroom_ok && target > 0`), expansion steps by at most `+1` rung per dwell interval.
+   * *Elastic gate*: destinations `> nominal_idx` require `!in_cooldown()`, `mem_headroom_ok`, `itl_headroom_ok`, and `sustained_queue` (for backlog).
+5. **Phase 5 — Idle `LowLoad` Narrowing**: when `queued == 0`, `occupied_extent <= width(target) / 2`, `occupied_extent <= width(target - 1)`, and `utilization(target - 1) <= 0.60` for `low_load_dwelled() && min_dwelled()`, narrows by 1 rung toward `min_seat`.
 
-### 4.4 Stability Invariants
+### 4.4 Core Control Invariants
 
-| Invariant | Mechanism | Why it matters |
+| Invariant | Enforcement | Guarantee |
 |---|---|---|
-| **Monotonic Burst Draining** | Phase 2 tracks `max(covering(occupied_extent), nominal_idx)` on `queued == 0` | Prevents slot leaks and sawtooth re-expansion while draining burst slots. |
-| **Nominal Steady-State Floor** | Saturated queue holds `seat >= nominal_idx` unless ITL-constrained | Prevents spurious narrowing under load from noisy step timing. |
-| **Actuator-Settling Anti-Windup** | Contraction requires `occupied_extent <= width(target)` | Eliminates control-loop windup where stale ITL from wider active slots triggers cascading step-downs before existing requests drain. |
-| **Single Expansion Gate** | Both `Backlog` and `Utilization` call `can_expand_to()` | Guarantees no secondary trigger can bypass `mem_overloaded`, `itl_guard`, or `elastic_cooldown`. |
-| **Symmetric ITL Floor** | `itl_floor = max(min_seat, floor_covering(nominal / 2))` shared by `try_contract` and `try_expand` | Contraction stops at `itl_floor`, ITL-capped expansion stops at `itl_floor`: the two arms meet monotonically and cannot cross or starve at width 1–2. |
-
-### 4.5 ITL Target Resolution
-
-In `crates/plowrt/src/serve/mux.rs`:
-
-```text
-itl_target_ms = explicit_tbt_slo
-             ?? (nominal_rung.is_some() && pf_itl_budget_ms > 0 ? Some(pf_itl_budget_ms) : None)
-```
-
-* An explicit `--tbt-slo-ms` (`PLOW_TBT_SLO_MS`) governs **any** model and hardware target.
-* When a memory-derived or operator-configured `nominal_rung` governs elastic burst and `PLOW_PF_ITL_BUDGET_MS > 0`, ITL governance remains active under both `auto` and `throughput` objectives so bursts cannot latch into prefix eviction.
-* Unconstrained full-attention/MLA/large-VRAM configurations (`nominal_rung = None`) stay unthrottled for pure throughput unless `--tbt-slo-ms` is configured; setting `PLOW_PF_ITL_BUDGET_MS=0` disables inferred ITL gating for offline batch runs.
+| **Monotonic Burst Draining** | Phase 2 tracks `max(covering(occupied_extent), nominal_idx)` on empty queue | No burst slot leaks or re-expansion while draining |
+| **Nominal Steady-State Floor** | Saturated queue holds `seat >= nominal_idx` unless ITL-constrained | No spurious narrowing from noisy step samples |
+| **Actuator-Settling Anti-Windup** | Contraction requires `occupied_extent <= width(target)` | Prevents cascading step-downs on stale ITL from draining wider batches |
+| **Single Expansion Gate** | `Backlog`, `Slo`, and `Utilization` all call `can_expand_to()` | No secondary trigger can bypass KV, ITL, prefix, or cooldown guards |
+| **Symmetric ITL Floor** | Shared `itl_floor = max(min_seat, floor_covering(nominal / 2))` | Contraction and ITL-capped expansion meet monotonically without crossing or starving at narrow rungs |
+| **Hard vs Soft Memory Separation** | `kv_overloaded` blocks all rungs; `prefix_overloaded` caps only ITL-governed hybrid tiers above `itl_floor` | Warm LRU caches never trap dynamic-KV or post-lull engines |
 
 ---
 
-## 5. Per-Tick Step Planning, Objectives, and Backpressure
+## 5. Per-Engine Policy, Step Planning, and Backpressure
 
-### 5.1 Per-Engine Serving Objective (`PolicyState` in `policy.rs`)
+### 5.1 Per-Engine Serving Objective (`PolicyState`)
 
-`PLOW_OBJECTIVE` (`--objective latency|throughput|auto`, default `auto`) derives tick-level policies without per-mechanism flag sprawl. Each engine mux owns its own `PolicyState` instance (zero global atomic cross-talk across co-resident ASR/LLM/TTS engines or DP ranks):
+Each engine mux owns a `PolicyState` driven by `--objective auto|latency|throughput` (`PLOW_OBJECTIVE`). Under `auto`, `Realtime -> HighConcurrency` enters immediately on `width >= 8 || queued >= 2 || kv_used >= 0.90` and returns only after `CALM_MS = 5000 ms` continuously at `width <= 4 && queued == 0 && kv_used < 0.75`. A parallel `wide_prefill` hysteresis gate toggles packed prefill between the per-request cap and the full compiled ladder on overflow demand (`overflow_rows >= top_rows || kv_used >= 0.90`).
 
-* Under `auto`, `policy.observe()` switches `Realtime -> HighConcurrency` immediately when `width >= 8 || queued >= 2 || kv_used >= 0.90`, and returns to `Realtime` only after `CALM_MS = 5000 ms` continuously at `width <= 4 && queued == 0 && kv_used < 0.75`.
-* `policy.observe_prefill()` switches prefill launch width between the per-request cap (`Realtime`) and full compiled ladder (`HighConcurrency`) on overflow demand (`overflow_rows >= top_rows || kv_used >= 0.90`, calming after `5000 ms` with `queued == 0 && kv_used < 0.75`).
-* Derived switches on `PolicyState`: `decode_k()` (multistep quantum), `adaptive_packing()` (`queue_pack_rows` in `Realtime`), `cache_aware_admission()` (`cache_first` in `HighConcurrency`), `fast_probe()` (1-sample widest-rung probe in `HighConcurrency`), `queue_ttl_ms()` (disabled in `HighConcurrency`), plus startup-level `co_sched()` (`Deadline` vs `Rr` for co-resident engines).
-* Elastic burst ceiling uses `PLOW_DECODE_MAX_RUNG` directly and elastic wait threshold derives from `slo_ms.clamp(100.0, 500.0)` (`PLOW_DECODE_ELASTIC_RUNG` and `PLOW_DECODE_ELASTIC_WAIT_MS` are retired).
+From `PolicyState`, each engine derives its multistep decode quantum (`decode_k`), adaptive vs full prefill packing (`adaptive_packing`), cache-aware admission (`cache_aware_admission`), widest-rung fast probing (`fast_probe`), and queue TTL (`queue_ttl_ms`).
 
-### 5.2 Backend-Neutral Step Planner (`sched::step::plan`)
+### 5.2 Configuration Surface Reduction
 
-Each tick executes one unified token-budgeted plan:
+Host scheduling minimizes operator knobs by deriving secondary thresholds from physical capacity and user-facing contracts:
 
-1. **Decode-first admission**: every live decode row is admitted first (1 row each). On unified token-batch backends (`decode_rows_join_prefill = true`, [17 — Unified Token Batch](17-unified-token-batch.md)), decode rows ride the prefill launch and are deducted from the same row budget.
-2. **Prefill ordering**: candidates are prioritized by `shortest_first_key(remaining, waited, aging)` — requests past the aging threshold run oldest-first (starvation-free), while younger prompts run shortest-remaining-prefill-first so a 32K–128K prompt does not head-of-line block short prompts.
-3. **Span packing**: `queue_pack_rows` (`j * r < (n - j) * chunk_cost`) packs short prompts when amortizing launch overhead beats delaying earlier prompts, while letting prompts `>= bound` fill a full bucket chunk cleanly.
-4. **Decode service EWMA hygiene**: ticks that ran prefill (`did_prefill == true`) are excluded from `RungStat::service_ms` (`service_sample`), preventing chunked-prefill latency from poisoning decode rung throughput estimates.
+* **Primary contracts**: `--objective`, `--slo-ms`, `--tbt-slo-ms` / `--ttft-slo-ms`, `--max-queued-requests`, and hard capacity bounds (`PLOW_DECODE_MAX_RUNG`, `PLOW_DECODE_NOMINAL_RUNG`, `PLOW_PF_ITL_BUDGET_MS`).
+* **Derived internally**: elastic burst ceiling (`decode_max_rung`), elastic wait threshold (`slo_ms.clamp(100, 500)`), adaptive KV output reservations (`256` normal / `64` soft), and open-loop CoDel shedding (`target_ms = max(24 * slo_ms, 6000 ms)`, `sojourn = 2 s`).
+* **Retired knobs (`RETIRED_ENV`)**: `PLOW_DECODE_ELASTIC_RUNG`, `PLOW_DECODE_ELASTIC_WAIT_MS`, `PLOW_SHED_QUEUE_DEPTH`, `PLOW_KV_RESERVE_OUTPUT_TOKENS`, `PLOW_KV_SOFT_RESERVE_OUTPUT_TOKENS`.
 
-### 5.3 CoDel Overload Shedding (`CodelQueueGuard`)
+### 5.3 Backend-Neutral Step Planner (`sched::step::plan`)
 
-When `max_queued_requests == 0` (auto mode), `CodelQueueGuard` protects queue latency under open-loop overload:
+Each tick budgets one unified row count:
 
-* **Arm condition**: `queued >= admission_limit.max(1)` **and** `live + queued > capacity` **and** `oldest_wait_ms >= max(24 * slo_ms, 6000 ms)` sustained for `sojourn = 2 s`.
-* **Clear condition**: clears with hysteresis when `oldest_wait_ms < 0.75 * target_ms`, `queued < admission_limit`, or `live + queued <= capacity`.
-* Requiring `live + queued > capacity` guarantees that closed-loop benchmarks (`c <= capacity`), even with multi-second 64K–128K prefills, never trip false HTTP `429` responses.
+1. **Decode-first admission**: all live decode rows are admitted first; on unified token-batch backends ([17 — Unified Token Batch](17-unified-token-batch.md)), decode rows ride the prefill launch and share its row budget.
+2. **SRPF with starvation aging (`shortest_first_key`)**: requests waiting past the aging bound run oldest-first; younger prompts run shortest-remaining-prefill-first so long prompts do not head-of-line block short prompts.
+3. **Cost-aware packing (`queue_pack_rows`)**: amortizes fixed launch cost across short prompts while allowing prompts at or above the launch cap to fill whole compiled buckets.
+4. **Decode EWMA hygiene**: ticks that executed prefill are excluded from decode `RungStat::service_ms` (`service_sample`).
 
----
+### 5.4 Open-Loop CoDel Backpressure (`CodelQueueGuard`)
 
-## 6. Cross-Model, Cross-Hardware, and Context-Size Impact
-
-| Axis | Configuration | Nominal Ceiling (`auto_nominal_slots`) | Active Governing Constraints | Key Behavior / Caveats |
-|---|---|---|---|---|
-| **Hybrid sliding + global** (e.g. Gemma-4 E4B / 12B / 26B / 31B) | H100 80 GiB (`ring=1088` or `2048`), prefix cache on | `<= 20%` usable VRAM (`48` at ring=1088, `32` at ring=2048 on 26B; `32` on 31B) | `auto_nominal_slots` + `KvStore::device_pressure()` + `ItlTracker` (`itl_floor = nominal / 2`) | Preserves `>= 80%` HBM prefix cache; contracts cleanly without windup under 2x–3x burst. |
-| **Small-VRAM GPUs** (L4 24 GiB, L40S 48 GiB) | Hybrid 12B / E4B | Tight Tier 1 (`~12` on L4 12B, `~24` on L4 E4B) | `auto_nominal_slots` + `itl_floor` cold-start ramp + `KvBudget` | Symmetric `itl_floor` prevents slower hardware from stalling at width 1–2 on cold start while protecting prefix VRAM. |
-| **Large-VRAM GPUs** (B200 192 GiB, H200 141 GiB) | Hybrid 26B (`packet_batch = 128`) | `None` when `128 * per_slot <= 20%` usable room (`23.8 GiB / 158 GiB = 15%`) | `KvBudget`, `prefix_pressure`; ITL gating active when `--tbt-slo-ms` or `PLOW_DECODE_NOMINAL_RUNG` is set | Full 128-slot concurrency leaves `> 130 GiB` for prefix cache; zero unintended throttling. |
-| **Pure full-attention GQA / MLA** (Llama, Qwen, DeepSeek, GLM, Kimi) | `ring_slot_charge == 0` on NVIDIA or AMD | `None` (unconstrained by ring tier) | `KvBudget` (`kv_used`), `mem_overloaded` (`>= 0.92`), optional `--tbt-slo-ms` | No fixed per-slot ring tax; dynamic VMM/KV reservation bounds concurrency cleanly by actual sequence length. |
-| **Recurrent hybrid** (GDN / KDA / Mamba) | Fixed state + full KV | `None` (`ring_slot_charge == 0`) | `KvBudget` + `occupied_extent` (no slot compaction across recurrent state gaps) | `occupied_extent` covers highest live slot index so recurrent state stays pinned per slot. |
-| **TTS + codec / vocoder** (e.g. Veena, Orpheus, Chatterbox, Fish-S2, Maya2, Qwen3-TTS) | `serve/mux.rs` + `DownstreamCredit`; most recipes set `PLOW_VMM_PREFIX=1` | `None` (`ring_slot_charge == 0`) | `set_throughput(false)` when `downstream.coupled()`, `DownstreamCredit` (`full()` / `urgent()`), `KvBudget` (`kv_used`) | Warm LRU speaker-prompt cache (`prefix_pressure >= 0.90`) never traps rungs after `LowLoad`; codec lag never falsely narrows `192 -> 16`; first-chunk handoff keeps device priority at `live <= 4`. |
-| **ASR — causal & streaming RNNT / VAD** (e.g. Qwen3-ASR, Nemotron-RNNT) | Causal ASR via `serve/mux.rs` (`PLOW_VMM_PREFIX=1`); streaming RNNT/VAD via `asr/serving/{listen,realtime}.rs` | `None` (`ring_slot_charge == 0`) | Causal ASR: `RungController` + `KvBudget`; RNNT/VAD: dedicated `asr_partial_duty` / `asr_encode_hold_ms` queues | Warm LRU prefix cache never traps causal ASR rungs; streaming RNNT and VAD do not share `RungController` and are completely isolated. |
-| **Multimodal vision / audio LLMs** (e.g. Gemma-4 E4B / 12B / 26B with encoders) | Encoder runs pre-prefill, emitting soft tokens + overlay rows into `serve/mux.rs` | Same as hybrid backbone (`<= 20%` Tier 1) | `ItlTracker` + `MIN_DWELL_TICKS (64)` + symmetric `itl_floor` + `KvBudget` | Single-request encoder bursts do not trigger false contractions (`1.85x` over 64 ticks); cold-start ramp to `itl_floor` prevents narrow-rung starvation during heavy media encoding. |
-| **Co-resident Voice** (ASR + LLM + TTS on 1 GPU) | `CoSched::Deadline` (default under `auto` / `latency`) or `CoSched::Rr` (`throughput` / AMD) | Per-engine independent mux & `RungController` | Turn arbitration prioritizes ASR finals, LLM TTFT, and TTS first-audio (`downstream.urgent()`); `kv_budget_cap` shares VRAM | Transient co-tenant GPU turns are filtered by `MIN_DWELL_TICKS (64)` and actuator-settling anti-windup so co-resident LLM decode rungs stay stable. |
-| **AMD CDNA3/4** (MI300X 192 GiB, MI350X 288 GiB) | `exec/amd.rs` (`SharedPrefix`) | `None` (CUDA `GpuMemoryBudget` only today) | `RungController`, `KvBudget` (`kv_used`), `ItlTracker`, `CodelQueueGuard`, `policy` (`AMD_LATENCY_K = 4`) | Shares identical `RungController` and step planner; AMD block-store `device_pressure()` joins once B2 migrates off snapshots. |
-| **Multi-GPU TP > 1** | Sharded weights + KV heads | Scales `>= TPx` automatically | Per-rank `ring_slot_charge` shrinks `1/TP` while `usable_room_bytes` grows | Higher nominal concurrency per rank without manual retuning. |
-| **Multi-GPU DP > 1** | Independent mux per rank (`serve/dp.rs`) | Per-rank | Each rank exports `kv_used_milli`, `decode_occupied_extent`, queue depth | DP router steers new requests away from KV-hot or queue-saturated ranks. |
-| **Short / Medium context** (`512–8K`) | Prefix-heavy multi-turn chat | Binding on hybrid models (`Tier 1 <= 20%`) | `prefix_pressure` + `ItlTracker` + `cache_first` admission | High prefix hit rate (`78–88%` under 2x–2.5x load) dominates latency and throughput. |
-| **Long context** (`32K–128K`) | Chunked prefill + large VMM KV | Dynamic `KvBudget` takes over above load-time `request_bytes` | `kv_used >= 0.92` halts rung widening; `itl_floor` prevents cold-start starvation during 140 ms prefill chunks; `CodelQueueGuard` never false-sheds `c <= capacity` | SRPF + aging prevents a 128K prompt from starving concurrent short prompts while `KvBudget` prevents OOM before admission. |
+When `max_queued_requests == 0`, `CodelQueueGuard` sheds excess arrivals with `HTTP 429` + `Retry-After: 1` only when `queued >= admission_limit.max(1)`, `live + queued > capacity`, and `oldest_wait_ms >= max(24 * slo_ms, 6000 ms)` continuously for `2 s` (clearing with `0.75×` hysteresis). Requiring `live + queued > capacity` guarantees closed-loop workloads (`c <= capacity`), including multi-second long-context prefills, never experience false shedding.
 
 ---
 
-## 7. Verification and Regression Protection
+## 6. Behavior Across Architectural, Hardware, and Workload Regimes
 
-Host-scheduler invariants are guarded by three complementary layers:
+| Regime | Governing Mechanism | Key Architectural Behavior |
+|---|---|---|
+| **Hybrid sliding-window + global attention** | `auto_nominal_slots` (`Tier 1 <= 20%`) + churn-aware `device_pressure()` + `ItlTracker` | Preserves `>= 80%` hot device prefix cache under burst; contracts monotonically with anti-windup and re-arms automatically on cooldown. |
+| **Dynamic-only KV (full-attention / MLA)** | `KvBudget` (`kv_used`), `kv_overloaded` (`>= 0.92`), optional `--tbt-slo-ms` | `auto_nominal_slots = None`; concurrency is bounded strictly by live sequence rows; warm LRU prefix caches never trap rungs. |
+| **Recurrent-state mixers** | `KvBudget` + non-compacting `occupied_extent` | Decode rungs cover the highest live slot index so per-slot recurrent state stays pinned without relocation. |
+| **Coupled multi-stage pipelines (e.g. backbone + downstream decoder/vocoder)** | `set_throughput(false)` + `DownstreamCredit` (`full()` / `urgent()`) | Disables throughput-based narrowing so downstream stage lag cannot collapse wide rungs; urgent first-chunk handoffs retain low-load device priority. |
+| **Dedicated streaming pipelines (non-mux)** | Stage-local queues and duty-cycle schedulers | Decoupled from `RungController`; unaffected by decode-rung or prefix-cache state. |
+| **Encoder-fed multimodal inputs** | `ItlTracker` + `min_dwelled()` (`1600 ms`) + symmetric `itl_floor` | Single-request encoder spikes do not trigger spurious contractions; cold-start ramp to `itl_floor` prevents narrow-rung starvation. |
+| **Co-resident multi-engine sharing** | Per-engine `PolicyState` & `RungController` + `CoSched::Deadline` / `Rr` | Engines never cross-contaminate objective class or prefill width; transient co-tenant turns are absorbed by wall-clock dwell and anti-windup. |
+| **Memory-tight vs memory-abundant accelerators** | `GpuMemoryBudget` + `decide_at(dt_ms)` wall-clock timers | Tight VRAM auto-scales Tier 1 down proportionally; abundant VRAM leaves `nominal = None` unconstrained; dwell/cooldown stay constant in wall seconds regardless of tick speed. |
+| **Tensor / Data Parallelism (`TP > 1`, `DP > 1`)** | Per-rank `GpuMemoryBudget` (`TP`); rank load export (`DP`) | `TP` reduces per-rank ring charge and expands free room, scaling nominal concurrency automatically; `DP` routes arrivals away from KV-hot or queue-saturated ranks. |
+| **Prefix-heavy vs zero-reuse vs long-context workloads** | `PrefixReuseGate` + churn-aware `device_pressure()` + `KvBudget` + SRPF aging | Prefix-heavy traffic gets full Tier-2 protection; zero-reuse traffic (`< 5%` hit rate) bypasses prefix throttling; long-context traffic transitions seamlessly to `KvBudget` (`kv_used`) without head-of-line blocking short prompts or tripping false CoDel 429s. |
 
-1. **Formal Lean 4 Contracts (`scripts/lean_correctness_ci.sh`)**:
-   * `kv_budget.v1` (`Plow.KvBudget`): proves Tier 0–3 non-overlap, host-RAM reserve compliance, zero-ring safety, and spill-headroom bounds — fed directly by real `GpuMemoryBudget::compute` + `auto_nominal_slots` outputs across H100, L4, B200, and MI350X shapes (`dst_real_budget_outputs_satisfy_lean_kv_budget_contract`).
-   * `mux_sched.v1` (`Plow.MuxSched`): proves Monotonic Burst Draining, Nominal Steady-State Floor, dwell/hysteresis bounds, and objective ITL preservation — fed directly by real `RungController::decide` transition traces (`dst_real_rung_controller_traces_satisfy_lean_mux_sched_contract`).
-   * `kv_tier_trace.v1` (`Plow.KvTier`): proves exact `reclaimable_slots` accounting and DMA/hold safety across `KvStore` execution traces.
-2. **CPU-Only Deterministic Simulation Tests (`crates/plowrt/src/sched/sim_tests.rs`, `memory/kv_store.rs`)**:
-   * Multi-GPU/model Tier-1 budget matrix (H100, L4, B200, MI350X, TP scaling, full-attention vs hybrid).
-   * Closed-loop actuator-lag burst simulator and **16-seed randomized multi-wave chaos simulator** (`72,000+` ticks across random Poisson arrivals, bimodal short/long prompts, multi-wave bursts, and warm-cache cooldowns) asserting bounded reversals, cooldown re-arming, and hardware-speed wall-clock invariance (`5 ms` / `25 ms` / `150 ms` ticks).
-   * `KvStore` churn-aware `device_pressure_at` test proving active spill/restore churn snaps to `>= 0.90` and decays cleanly below `0.65` on quiescent warm cache.
-   * Regression guards verifying `Utilization` cannot bypass `kv_overloaded` or `expansion_pressure_capped`, cold-start long-context/slow-HW never starves below `itl_floor`, warm LRU caches never trap TTS/ASR/full-attention engines, and co-resident voice turns do not cause false LLM contractions.
-3. **Live Multi-Wave & Randomized Traffic Replay**:
-   * Production single-ramp (`0.88x -> 2.0x -> 2.5x -> 3.0x -> 0.88x`) and multi-wave + seeded Poisson micro-burst (`warm -> wave1 2.5x -> cool 0.5x -> random micro-bursts -> wave3 3.0x -> cool 0.6x`) sweeps with zero manual scheduler overrides verify ITL p50/p90/p99, prefix cache hit rate, cooldown re-arming, zero oscillation reversals, and clean `CodelQueueGuard` behavior.
+---
+
+## 7. Verification Architecture
+
+Scheduler invariants are guarded across three layers:
+
+1. **Formal Verification (Lean 4, `scripts/lean_correctness_ci.sh`)**:
+   * `kv_budget.v1` (`Plow.KvBudget`): verifies non-overlapping VRAM tiers, host reserve compliance, zero-ring safety, and spill headroom directly against `GpuMemoryBudget` outputs.
+   * `mux_sched.v1` (`Plow.MuxSched`): verifies Monotonic Burst Draining, Nominal Steady-State Floor, dwell/hysteresis bounds, and objective ITL preservation directly against `RungController` execution traces.
+   * `kv_tier_trace.v1` (`Plow.KvTier`): verifies `reclaimable_slots` accounting and DMA/hold safety across `KvStore` traces.
+   * `knobs_end_to_end`: verifies knob registry consistency, recipe compliance, and retired-knob enforcement.
+2. **CPU-Only Deterministic Simulation Tests (`crates/plowrt/src/sched/sim_tests.rs`, `memory/kv_store.rs`, `serve/policy.rs`)**:
+   * Multi-capacity/topology Tier-1 budget matrix, closed-loop actuator-lag burst tests, multi-seed randomized chaos simulation (Poisson arrivals, bimodal prompt lengths, multi-wave bursts and warm-LRU cooldowns), wall-clock tick-speed invariance, churn-aware pressure decay, per-engine `PolicyState` isolation, and zero-reuse bypass tests.
+3. **Live Multi-Wave & Randomized Traffic Validation**:
+   * End-to-end replay sweeps covering sustained ramps, multi-wave burst/cooldown cycles, and randomized micro-bursts with zero manual scheduler overrides to confirm bounded ITL, high prefix hit rate, clean cooldown re-arming, and zero oscillation reversals.

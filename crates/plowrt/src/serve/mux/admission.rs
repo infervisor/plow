@@ -208,17 +208,12 @@ pub(super) fn waiter_seatable(
         return false;
     }
     let pair = head.opts.speech.as_ref().is_some_and(|s| s.cfg.is_some());
-    let normal_reserve = crate::config::RuntimeConfig::get().kv_reserve_output_tokens() as usize;
-    let soft_reserve = crate::config::RuntimeConfig::get().kv_soft_reserve_output_tokens() as usize;
-    let effective_cap =
-        if soft_reserve > 0 && (normal_reserve == 0 || soft_reserve < normal_reserve) {
-            soft_reserve
-        } else {
-            normal_reserve
-        };
-    let want =
-        reserved_kv_rows_with_cap(head.prompt_ids.len(), head.gen.max_tokens, 0, effective_cap)
-            * (1 + pair as u64);
+    let want = reserved_kv_rows_with_cap(
+        head.prompt_ids.len(),
+        head.gen.max_tokens,
+        0,
+        crate::sched::admission::KV_SOFT_RESERVE_OUTPUT_TOKENS,
+    ) * (1 + pair as u64);
     kv_budget.is_none_or(|b| {
         let live = slots.iter().flatten().map(|s| {
             reserved_kv_rows_with_cap(
@@ -661,21 +656,16 @@ pub(super) fn admit_session(
     }
 
     let pair = job.opts.speech.as_ref().is_some_and(|s| s.cfg.is_some());
-    let normal_reserve = crate::config::RuntimeConfig::get().kv_reserve_output_tokens() as usize;
-    let soft_reserve = crate::config::RuntimeConfig::get().kv_soft_reserve_output_tokens() as usize;
+    let normal_reserve = crate::sched::admission::KV_RESERVE_OUTPUT_TOKENS;
+    let soft_reserve = crate::sched::admission::KV_SOFT_RESERVE_OUTPUT_TOKENS;
     let seq_upper =
         reserved_kv_rows_with_cap(job.prompt_ids.len(), job.gen.max_tokens, 0, normal_reserve)
             as i64;
     // A CFG pair holds two engine slots' KV.
     let want = seq_upper as u64 * (1 + pair as u64);
-    let soft_want = if soft_reserve > 0 && (normal_reserve == 0 || soft_reserve < normal_reserve) {
-        let soft_upper =
-            reserved_kv_rows_with_cap(job.prompt_ids.len(), job.gen.max_tokens, 0, soft_reserve)
-                as i64;
-        Some(soft_upper as u64 * (1 + pair as u64))
-    } else {
-        None
-    };
+    let soft_upper =
+        reserved_kv_rows_with_cap(job.prompt_ids.len(), job.gen.max_tokens, 0, soft_reserve) as i64;
+    let soft_want = Some(soft_upper as u64 * (1 + pair as u64));
     let lim = limit.min(slots.len());
     let session = job.opts.session.as_deref().map(|t| t.session.clone());
     let resume = job

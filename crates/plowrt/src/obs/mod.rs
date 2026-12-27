@@ -34,7 +34,7 @@ pub struct Metrics {
     /// Seated requests still waiting for their first token (prefill backlog), at the
     /// dispatcher's last loop top.
     pub prefill_waiting: AtomicU64,
-    /// Requests refused with 429 because the waiting queue was over `PLOW_SHED_QUEUE_DEPTH`.
+    /// Requests refused with 429 under CoDel overload backpressure.
     pub shed_queue: AtomicU64,
     /// λ and ρ scaled ×1000 (atomics are integer; f64 read back on export).
     /// ρ here is the QUEUEING utilization λ/μ from `sched::admission`, not a
@@ -229,7 +229,7 @@ impl Metrics {
              # HELP plowrt_prefill_waiting Seated requests still waiting for their first token.\n\
              # TYPE plowrt_prefill_waiting gauge\n\
              plowrt_prefill_waiting {}\n\
-             # HELP plowrt_shed_queue_total Requests refused with 429 over PLOW_SHED_QUEUE_DEPTH.\n\
+             # HELP plowrt_shed_queue_total Requests refused with 429 under CoDel overload backpressure.\n\
              # TYPE plowrt_shed_queue_total counter\n\
              plowrt_shed_queue_total {}\n\
              # HELP plowrt_admit_shed_total Live slots dropped by admission (predicted wait over SLO).\n\

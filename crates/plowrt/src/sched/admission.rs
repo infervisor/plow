@@ -388,13 +388,14 @@ pub fn output_token_reservation_with_cap(
     }
 }
 
+/// Default adaptive KV output-token reservation cap per admitted sequence.
+pub const KV_RESERVE_OUTPUT_TOKENS: usize = 256;
+/// Soft-admission KV output-token reservation cap when full reservation does not fit.
+pub const KV_SOFT_RESERVE_OUTPUT_TOKENS: usize = 64;
+
 #[inline]
 pub fn output_token_reservation(max_tokens: usize, generated_tokens: usize) -> usize {
-    output_token_reservation_with_cap(
-        max_tokens,
-        generated_tokens,
-        crate::config::RuntimeConfig::get().kv_reserve_output_tokens(),
-    )
+    output_token_reservation_with_cap(max_tokens, generated_tokens, KV_RESERVE_OUTPUT_TOKENS)
 }
 
 #[inline]
@@ -417,7 +418,7 @@ pub fn reserved_kv_rows(prompt_tokens: usize, max_tokens: usize, generated_token
         prompt_tokens,
         max_tokens,
         generated_tokens,
-        crate::config::RuntimeConfig::get().kv_reserve_output_tokens(),
+        KV_RESERVE_OUTPUT_TOKENS,
     )
 }
 
