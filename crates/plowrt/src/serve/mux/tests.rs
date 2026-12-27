@@ -509,7 +509,8 @@ fn codel_queue_guard_ignores_brief_spikes_and_recovers_with_hysteresis() {
         32,
         128
     ));
-    // Also recovers once total in-flight drops back within capacity.
+    // Also recovers once total in-flight drops below 0.75 * capacity (96), while holding across
+    // the exact capacity boundary (128) to prevent 1-request shedding flap.
     let t2 = t0 + std::time::Duration::from_secs(30);
     assert!(!g.update(t2, 7_000.0, 110, 32, 32, 128));
     assert!(g.update(
@@ -520,10 +521,18 @@ fn codel_queue_guard_ignores_brief_spikes_and_recovers_with_hysteresis() {
         32,
         128
     ));
-    assert!(!g.update(
+    assert!(g.update(
         t2 + std::time::Duration::from_secs(3),
         7_000.0,
         96,
+        32,
+        32,
+        128
+    ));
+    assert!(!g.update(
+        t2 + std::time::Duration::from_secs(4),
+        7_000.0,
+        64,
         32,
         32,
         128
@@ -4778,4 +4787,41 @@ fn prefix_reuse_gate_bypasses_zero_reuse_and_rearms_when_hits_return() {
     // Roll past 32,768 tokens to reset window, then transition to prefix-heavy traffic (50% hit).
     assert!(!gate.is_active(36_000, 100));
     assert!(gate.is_active(38_500, 2_600));
+}
+
+#[test]
+fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
+    let t0 = Instant::now();
+    let mut g = CodelQueueGuard::new(6_000.0);
+    // Arm past capacity (live=32, queued=120 => 152 > 128) for 2s sojourn.
+    assert!(!g.update(t0, 10_000.0, 120, 32, 32, 128));
+    assert!(g.update(
+        t0 + std::time::Duration::from_secs(2),
+        12_000.0,
+        120,
+        32,
+        32,
+        128
+    ));
+
+    // Crossing capacity by 1 request (live=31, queued=97 => 128 <= 128) while oldest_wait_ms is
+    // still 12s (> 0.75 * 6s) must NOT flap shedding off.
+    assert!(g.update(
+        t0 + std::time::Duration::from_secs(3),
+        12_000.0,
+        97,
+        32,
+        31,
+        128
+    ));
+
+    // Draining below 75% capacity (31 + 64 = 95 <= 96) clears shedding cleanly.
+    assert!(!g.update(
+        t0 + std::time::Duration::from_secs(4),
+        12_000.0,
+        64,
+        32,
+        31,
+        128
+    ));
 }

@@ -219,6 +219,89 @@ class RepoStructureTests(unittest.TestCase):
             f"Production recipes must never set PLOW_EMIT_REWRITE = \"0\": {bad_rewrite}",
         )
 
+    def test_host_scheduler_has_no_global_mutable_policy_state(self):
+        policy = (ROOT / "crates" / "plowrt" / "src" / "serve" / "policy.rs").read_text()
+        bad = [
+            name
+            for name in ("CLASS", "CALM_SINCE", "PF_WIDE", "PF_CALM_SINCE")
+            if re.search(rf"\bstatic\s+{name}\b", policy)
+        ]
+        self.assertEqual(
+            bad,
+            [],
+            "serve/policy.rs must keep per-engine PolicyState, not global mutable statics: "
+            + ", ".join(bad),
+        )
+
+    def test_host_scheduler_production_serve_uses_wall_clock_decide_at(self):
+        serve_dir = ROOT / "crates" / "plowrt" / "src" / "serve"
+        violations = []
+        for p in sorted(serve_dir.rglob("*.rs")):
+            if p.name == "tests.rs" or p.name.endswith("_tests.rs"):
+                continue
+            text = p.read_text()
+            prod = text.split("#[cfg(test)]", 1)[0]
+            if re.search(r"\.decide\s*\(\s*RungLoad\b", prod):
+                violations.append(p.relative_to(ROOT).as_posix())
+        self.assertEqual(
+            violations,
+            [],
+            "Production serve code must call RungController::decide_at(load, dt_ms), "
+            "not tick-only decide(load): " + ", ".join(violations),
+        )
+
+    def test_host_scheduler_core_invariants_and_lean_ci_wiring(self):
+        rungs = (ROOT / "crates" / "plowrt" / "src" / "sched" / "rungs.rs").read_text()
+        for required in (
+            "fn can_expand_to(",
+            "fn decide_at(",
+            "settled_at_target",
+            "fn itl_floor(",
+        ):
+            self.assertIn(
+                required,
+                rungs,
+                f"crates/plowrt/src/sched/rungs.rs missing core scheduler guard `{required}`",
+            )
+
+        lean_ci = (ROOT / "scripts" / "lean_correctness_ci.sh").read_text()
+        for required in (
+            "sched::sim_tests::dst_real_budget_outputs_satisfy_lean_kv_budget_contract",
+            "sched::sim_tests::dst_real_rung_controller_traces_satisfy_lean_mux_sched_contract",
+        ):
+            self.assertIn(
+                required,
+                lean_ci,
+                f"scripts/lean_correctness_ci.sh missing real-producer scheduler Lean test `{required}`",
+            )
+
+    def test_retired_scheduler_knobs_stay_retired(self):
+        retired_suffixes = (
+            "DECODE_ELASTIC_RUNG",
+            "DECODE_ELASTIC_WAIT_MS",
+            "SHED_QUEUE_DEPTH",
+            "KV_RESERVE_OUTPUT_TOKENS",
+            "KV_SOFT_RESERVE_OUTPUT_TOKENS",
+        )
+        knob_spec = (ROOT / "crates" / "plowrt" / "src" / "knob_spec.rs").read_text()
+        config_rs = (ROOT / "crates" / "plowrt" / "src" / "config.rs").read_text()
+        for suffix in retired_suffixes:
+            env_name = "PLOW_" + suffix
+            self.assertIn(
+                f'"{env_name}"',
+                knob_spec,
+                f"Retired scheduler knob {env_name} must remain listed in RETIRED_ENV",
+            )
+            self.assertIsNone(
+                re.search(rf'KnobSpec::new\([^;\n]*"{env_name}"', knob_spec),
+                f"Retired scheduler knob {env_name} must not be re-registered in knob_spec.rs",
+            )
+            self.assertNotIn(
+                f'"{env_name}"',
+                config_rs,
+                f"Retired scheduler knob {env_name} must not reappear in config.rs",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

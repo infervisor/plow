@@ -432,30 +432,39 @@ impl RungController {
     }
 
     fn evaluate_pressure(&mut self, load: RungLoad) -> PressureState {
+        let kv_used = if load.kv_used.is_finite() {
+            load.kv_used.max(0.0)
+        } else {
+            0.0
+        };
+        let prefix_pressure = if load.prefix_pressure.is_finite() {
+            load.prefix_pressure.max(0.0)
+        } else {
+            0.0
+        };
+        let observed_itl_ms = if load.observed_itl_ms.is_finite() {
+            load.observed_itl_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let itl_target_ms = load.itl_target_ms.filter(|t| t.is_finite() && *t > 0.0);
+
         self.mem_guard
-            .maybe_clear(load.prefix_pressure < PREFIX_CLEAR && load.kv_used < MEM_KV_CLEAR);
+            .maybe_clear(prefix_pressure < PREFIX_CLEAR && kv_used < MEM_KV_CLEAR);
         let prefix_entry_cap = self.mem_guard.entry_cap(PREFIX_ENTER, PREFIX_CLEAR);
-        let mem_headroom_ok =
-            load.kv_used < MEM_KV_ENTER && load.prefix_pressure < prefix_entry_cap;
-        let kv_overloaded = load.kv_used >= MEM_KV_OVERLOAD;
-        let prefix_overloaded = load.prefix_pressure >= PREFIX_OVERLOAD;
+        let mem_headroom_ok = kv_used < MEM_KV_ENTER && prefix_pressure < prefix_entry_cap;
+        let kv_overloaded = kv_used >= MEM_KV_OVERLOAD;
+        let prefix_overloaded = prefix_pressure >= PREFIX_OVERLOAD;
         let mem_overloaded = kv_overloaded || prefix_overloaded;
 
-        let itl_cleared = load
-            .itl_target_ms
-            .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * ITL_CLEAR_RATIO);
+        let itl_cleared = itl_target_ms.is_none_or(|t| observed_itl_ms <= t * ITL_CLEAR_RATIO);
         self.itl_guard
             .maybe_clear(!self.in_cooldown() && itl_cleared);
         let itl_entry_ratio = self.itl_guard.entry_cap(ITL_ENTER_RATIO, ITL_CLEAR_RATIO);
-        let itl_headroom_ok = load
-            .itl_target_ms
-            .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * itl_entry_ratio);
-        let itl_overloaded = load
-            .itl_target_ms
-            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * ITL_OVERLOAD_RATIO);
-        let itl_severe = load
-            .itl_target_ms
-            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * ITL_SEVERE_RATIO);
+        let itl_headroom_ok = itl_target_ms.is_none_or(|t| observed_itl_ms <= t * itl_entry_ratio);
+        let itl_overloaded =
+            itl_target_ms.is_some_and(|t| observed_itl_ms > t * ITL_OVERLOAD_RATIO);
+        let itl_severe = itl_target_ms.is_some_and(|t| observed_itl_ms > t * ITL_SEVERE_RATIO);
 
         PressureState {
             mem_headroom_ok,
@@ -865,11 +874,8 @@ impl RungController {
         if self.nominal_seat.is_some() && demand_seat <= nominal_idx {
             return demand_seat.max(self.min_seat);
         }
-        let demanded_capacity = if self.nominal_seat.is_some() && demand_seat <= nominal_idx {
-            capacity(demand_seat)
-        } else {
-            (demanded.min(self.rungs.width(demand_seat)) as f64) * 1000.0 / demand_step_ms
-        };
+        let demanded_capacity =
+            (demanded.min(self.rungs.width(demand_seat)) as f64) * 1000.0 / demand_step_ms;
         let min_candidate = if self.nominal_seat.is_some() {
             nominal_idx
         } else {

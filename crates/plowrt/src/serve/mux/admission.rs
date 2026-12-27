@@ -1174,12 +1174,14 @@ impl CodelQueueGuard {
         capacity: usize,
     ) -> bool {
         let floor = admission.max(1);
+        let total_inflight = live.saturating_add(queued);
         // Require total in-flight demand strictly above compiled engine capacity so closed-loop
         // `c <= capacity` workloads on any model (including slow long-context prefills) never
-        // trip false 429s, while open-loop overload past capacity arms cleanly.
-        let overloaded = queued >= floor
-            && live.saturating_add(queued) > capacity
-            && oldest_wait_ms >= self.target_ms;
+        // trip false 429s, while open-loop overload past capacity arms cleanly. Apply 25% capacity
+        // hysteresis on clear so shedding does not flap around `live + queued == capacity`.
+        let overloaded =
+            queued >= floor && total_inflight > capacity && oldest_wait_ms >= self.target_ms;
+        let capacity_clear = (capacity.saturating_mul(3)) / 4;
         if overloaded {
             let since = *self.above_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= self.sojourn {
@@ -1187,10 +1189,12 @@ impl CodelQueueGuard {
             }
         } else if oldest_wait_ms < self.target_ms * 0.75
             || queued < floor
-            || live.saturating_add(queued) <= capacity
+            || total_inflight <= capacity_clear
         {
             self.above_since = None;
             self.shedding = false;
+        } else if !self.shedding && total_inflight <= capacity {
+            self.above_since = None;
         }
         self.shedding
     }

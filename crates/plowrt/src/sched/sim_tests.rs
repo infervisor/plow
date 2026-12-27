@@ -1133,3 +1133,47 @@ fn dst_wall_clock_invariance_across_hw_tick_speeds() {
         );
     }
 }
+
+#[test]
+fn dst_non_finite_telemetry_never_corrupts_controller_state() {
+    let rungs = DecodeRungs::new(&[1, 4, 8, 16, 32, 48, 64], 64).unwrap();
+    let mut ctrl = RungController::new(rungs)
+        .with_nominal_max(Some(32))
+        .with_elastic_max(Some(64));
+
+    let poison = RungLoad {
+        occupied_extent: 8,
+        queued: 16,
+        oldest_wait_ms: f64::NAN,
+        arrival_rps: f64::INFINITY,
+        mean_output_tokens: f64::NAN,
+        slo_ms: f64::NAN,
+        kv_used: f64::NAN,
+        prefix_pressure: f64::INFINITY,
+        observed_itl_ms: f64::NAN,
+        itl_target_ms: Some(f64::NAN),
+    };
+    for &dt in &[f64::NAN, f64::INFINITY, -10.0, 0.0, 25.0] {
+        let d = ctrl.decide_at(poison, dt);
+        assert!(d.admission < 7);
+        assert!((1..=64).contains(&ctrl.admission_limit()));
+    }
+
+    // Controller must still respond normally to healthy load right after non-finite telemetry.
+    let healthy = RungLoad {
+        occupied_extent: 16,
+        queued: 16,
+        oldest_wait_ms: 40.0,
+        arrival_rps: 20.0,
+        mean_output_tokens: 45.0,
+        slo_ms: 250.0,
+        kv_used: 0.35,
+        prefix_pressure: 0.30,
+        observed_itl_ms: 20.0,
+        itl_target_ms: Some(60.0),
+    };
+    for _ in 0..16 {
+        ctrl.decide_at(healthy, 25.0);
+    }
+    assert_eq!(ctrl.admission_limit(), 32);
+}

@@ -161,7 +161,7 @@ Each tick budgets one unified row count:
 
 ### 5.4 Open-Loop CoDel Backpressure (`CodelQueueGuard`)
 
-When `max_queued_requests == 0`, `CodelQueueGuard` sheds excess arrivals with `HTTP 429` + `Retry-After: 1` only when `queued >= admission_limit.max(1)`, `live + queued > capacity`, and `oldest_wait_ms >= max(24 * slo_ms, 6000 ms)` continuously for `2 s` (clearing with `0.75×` hysteresis). Requiring `live + queued > capacity` guarantees closed-loop workloads (`c <= capacity`), including multi-second long-context prefills, never experience false shedding.
+When `max_queued_requests == 0`, `CodelQueueGuard` sheds excess arrivals with `HTTP 429` + `Retry-After: 1` only when `queued >= admission_limit.max(1)`, `live + queued > capacity`, and `oldest_wait_ms >= max(24 * slo_ms, 6000 ms)` continuously for `2 s`. Shedding clears with `0.75×` hysteresis on both wait (`< 0.75 * target_ms`) and in-flight capacity (`live + queued <= 0.75 * capacity`, or `queued < admission_limit`), preventing 1-request boundary flapping while guaranteeing closed-loop workloads (`c <= capacity`) never experience false shedding.
 
 ---
 
