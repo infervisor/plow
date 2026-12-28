@@ -913,6 +913,10 @@ pub trait SnapBlocks: Send + Sync {
     fn device_pressure(&self) -> f64 {
         0.0
     }
+    /// Deterministic clock-injected variant of [`Self::device_pressure`].
+    fn device_pressure_at(&self, _now: std::time::Instant) -> f64 {
+        self.device_pressure()
+    }
 }
 
 impl SnapStore {
@@ -2233,7 +2237,7 @@ impl VmmKv {
     /// A [`PrefixProbe`] for the serve layer's admission order (`None` without prefix reuse).
     pub fn prefix_probe(&self) -> Option<PrefixProbe> {
         self.prefix_reuse
-            .then(|| PrefixProbe(Arc::clone(&self.shared)))
+            .then(|| PrefixProbe(Arc::clone(&self.shared), Arc::from([])))
     }
 
     pub fn try_attach(&self, seq: usize, prompt: &[u32]) -> Result<Option<Attach>> {
@@ -3621,10 +3625,22 @@ impl VmmKv {
 }
 
 /// See [`VmmKv::prefix_probe`]: the cache's attachable rows for a prompt, read-only.
+///
+/// Multi-group pools (e.g. AMD `SharedPrefix` with separate tensor groups) attach their sibling
+/// pools via [`Self::with_siblings`] so [`Self::device_pressure_at`] aggregates occupancy and
+/// churn across every group while counting shared device headroom once.
 #[derive(Clone)]
-pub struct PrefixProbe(Arc<Shared>);
+pub struct PrefixProbe(Arc<Shared>, Arc<[Arc<Shared>]>);
 
 impl PrefixProbe {
+    /// Attach sibling VMM pools belonging to the same prefix cache so device-pressure reporting
+    /// aggregates `cache_bytes` and eviction churn across every tensor group.
+    pub fn with_siblings(mut self, siblings: impl IntoIterator<Item = PrefixProbe>) -> Self {
+        let extra: Vec<Arc<Shared>> = siblings.into_iter().map(|p| p.0).collect();
+        self.1 = Arc::from(extra);
+        self
+    }
+
     pub fn cached_rows(&self, prompt: &[u32]) -> u32 {
         cached_rows(&self.0, prompt)
     }
@@ -3647,47 +3663,83 @@ impl PrefixProbe {
 
     /// Churn-aware fraction of usable device prefix-store capacity currently occupied (`0.0..=1.0`).
     ///
-    /// Delegates to `block_store` when present; otherwise evaluates the pool's own `cache_bytes`
-    /// against `cache_min_free` (via `VmmOps::free_bytes`) or `cache_cap` through the shared
-    /// [`crate::memory::ChurnPressure`] estimator so backends without a block store get full
-    /// closed-loop pressure parity.
+    /// Delegates to `block_store` when present; otherwise aggregates `cache_bytes` and churn
+    /// across this pool and any attached sibling pools (counting device headroom once) through
+    /// the shared [`crate::memory::ChurnPressure`] estimator so backends without a block store
+    /// get full closed-loop pressure parity.
     pub fn device_pressure(&self) -> f64 {
         self.device_pressure_at(std::time::Instant::now())
     }
 
     pub fn device_pressure_at(&self, now: std::time::Instant) -> f64 {
-        let min_free = self.0.cache_min_free.load(Ordering::Relaxed);
-        let free = (min_free > 0).then(|| self.0.ops.free_bytes()).flatten();
+        let mut max_min_free = self.0.cache_min_free.load(Ordering::Relaxed);
+        for sib in self.1.iter() {
+            max_min_free = max_min_free.max(sib.cache_min_free.load(Ordering::Relaxed));
+        }
+        // Sample free device memory once outside all pool locks.
+        let free = (max_min_free > 0)
+            .then(|| {
+                std::iter::once(&self.0)
+                    .chain(self.1.iter())
+                    .find_map(|p| p.ops.free_bytes())
+            })
+            .flatten();
+
+        // Snapshot sibling pools without nesting locks.
+        let mut sib_used = 0u64;
+        let mut sib_churn = 0u64;
+        let mut sib_spilling = false;
+        let mut sib_cap = 0u64;
+        for sib in self.1.iter() {
+            let s_inner = sib.inner.lock();
+            sib_used = sib_used.saturating_add(s_inner.stats.cache_bytes);
+            sib_churn = sib_churn
+                .saturating_add(s_inner.stats.nodes_evicted)
+                .saturating_add(s_inner.stats.snapshots_evicted)
+                .saturating_add(s_inner.stats.snapshots_spilled)
+                .saturating_add(s_inner.stats.snapshots_restored)
+                .saturating_add(s_inner.stats.spill_fallbacks);
+            sib_spilling |= pending_spill_bytes(&s_inner) > 0;
+            sib_cap = sib_cap.saturating_add(sib.cache_cap);
+        }
+
         let mut inner = self.0.inner.lock();
         if let Some(bs) = inner.block_store.clone() {
             drop(inner);
-            return bs.device_pressure();
+            return bs.device_pressure_at(now);
         }
-        let used = inner.stats.cache_bytes;
-        if used == 0 {
-            return 0.0;
-        }
-        let headroom = if let Some(free) = free {
-            free.saturating_sub(min_free)
-        } else if self.0.cache_cap > 0 {
-            self.0.cache_cap.saturating_sub(used)
-        } else {
-            return 0.0;
-        };
-        let denom = used.saturating_add(headroom);
-        let occupancy = if denom == 0 {
-            0.0
-        } else {
-            (used as f64 / denom as f64).clamp(0.0, 1.0)
-        };
-        let churn = inner
-            .stats
-            .nodes_evicted
+
+        let used = sib_used.saturating_add(inner.stats.cache_bytes);
+        let churn = sib_churn
+            .saturating_add(inner.stats.nodes_evicted)
             .saturating_add(inner.stats.snapshots_evicted)
             .saturating_add(inner.stats.snapshots_spilled)
             .saturating_add(inner.stats.snapshots_restored)
             .saturating_add(inner.stats.spill_fallbacks);
-        let spilling = pending_spill_bytes(&inner) > 0;
+        let spilling = sib_spilling || pending_spill_bytes(&inner) > 0;
+        let cap_sum = sib_cap.saturating_add(self.0.cache_cap);
+
+        let occupancy = if used == 0 {
+            0.0
+        } else if let Some(free) = free {
+            let headroom = free.saturating_sub(max_min_free);
+            let denom = used.saturating_add(headroom);
+            if denom == 0 {
+                0.0
+            } else {
+                (used as f64 / denom as f64).clamp(0.0, 1.0)
+            }
+        } else if cap_sum > 0 {
+            let headroom = cap_sum.saturating_sub(used);
+            let denom = used.saturating_add(headroom);
+            if denom == 0 {
+                0.0
+            } else {
+                (used as f64 / denom as f64).clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
         inner.pressure.evaluate(now, occupancy, churn, spilling)
     }
 

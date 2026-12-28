@@ -34,6 +34,10 @@ impl ChurnPressure {
     pub(crate) const CHURN_HOT_PER_S: f64 = 2.0;
     const CHURN_CAP_PER_S: f64 = Self::CHURN_HOT_PER_S * 4.0;
     const CHURN_TAU_S: f64 = 2.0;
+    /// Gaps longer than `5 * CHURN_TAU_S` (where `exp(-5) < 0.007`) indicate sparse/unpolled
+    /// periods (e.g. quiet intervals with `queued == 0`). Re-baseline the counter window rather
+    /// than attributing historical churn accumulated across the idle span to a fresh burst.
+    const CHURN_STALE_S: f64 = Self::CHURN_TAU_S * 5.0;
 
     pub(crate) fn evaluate(
         &mut self,
@@ -45,7 +49,11 @@ impl ChurnPressure {
         let occupancy = occupancy.clamp(0.0, 1.0);
         if let Some(prev_at) = self.last_at {
             let dt = now.saturating_duration_since(prev_at).as_secs_f64();
-            if dt >= 0.05 {
+            if dt > Self::CHURN_STALE_S {
+                self.churn_ewma_per_s = 0.0;
+                self.last_at = Some(now);
+                self.prev_churn = churn;
+            } else if dt >= 0.05 {
                 let delta = churn.saturating_sub(self.prev_churn);
                 let rate = (delta as f64 / dt).min(Self::CHURN_CAP_PER_S);
                 let decay = (-dt / Self::CHURN_TAU_S).exp();
@@ -62,7 +70,7 @@ impl ChurnPressure {
         } else {
             self.last_at = Some(now);
             self.prev_churn = churn;
-            if churn > 0 {
+            if churn > 0 && occupancy > 0.0 {
                 self.churn_ewma_per_s = Self::CHURN_HOT_PER_S;
             }
         }

@@ -1063,7 +1063,7 @@ pub(super) fn gpu_prefill_batched_pass(
                     effective_itl_budget_ms(
                         f64::from(pf_itl_budget_ms()),
                         itl_owed_rows(slots, cap, withheld, queued_rows),
-                        budget_max,
+                        launch_cap,
                         pf_itl_force(),
                     )
                 })
@@ -1307,7 +1307,7 @@ pub(super) fn gpu_prefill_batched_pass(
                 effective_itl_budget_ms(
                     f64::from(pf_itl_budget_ms()),
                     itl_owed_rows(slots, cap, withheld, queued_rows),
-                    budget_max,
+                    launch_cap,
                     pf_itl_force(),
                 )
             })

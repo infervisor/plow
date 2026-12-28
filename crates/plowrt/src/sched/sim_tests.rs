@@ -479,7 +479,8 @@ fn dst_real_rung_controller_traces_satisfy_lean_mux_sched_contract() {
         .with_elastic_max(Some(128))
         .with_elastic_wait_ms(200.0);
 
-    let load = RungLoad {
+    let dt_ms = 125u64;
+    let base = RungLoad {
         occupied_extent: nom,
         queued: 48,
         oldest_wait_ms: 400.0,
@@ -491,42 +492,119 @@ fn dst_real_rung_controller_traces_satisfy_lean_mux_sched_contract() {
         observed_itl_ms: 20.0,
         itl_target_ms: Some(60.0),
     };
-    ctrl.decide(RungLoad {
-        oldest_wait_ms: 20.0,
-        ..load
-    });
+    // Warm up to nominal steady state before starting the Lean trace (Lean's State.init starts
+    // at `admitCap = nominal, rung = nominal`).
+    ctrl.decide_at(
+        RungLoad {
+            oldest_wait_ms: 20.0,
+            ..base
+        },
+        dt_ms as f64,
+    );
     assert_eq!(ctrl.admission_limit(), nom);
 
-    // Burst expand via real RungController.
-    for _ in 0..10 {
-        ctrl.decide(load);
-    }
-    let burst_cap = ctrl.admission_limit();
-    assert!(burst_cap > nom);
-
-    // Build Lean mux_sched.v1 trace from the real controller's observed burst & drain transitions.
+    // Record real tick-by-tick controller transitions: every `decide_at` emits `tick`, every
+    // observed admission increase emits `burst_expand` + `switch_rung` (upgrade), every
+    // admission emits `admit`, and during drain every completion + observed contraction emits
+    // `complete` + `switch_rung` (downgrade) with the actual elapsed ticks.
     let mut events = vec![
-        serde_json::json!({"op": "arrive", "n": burst_cap}),
-        serde_json::json!({"op": "burst_expand", "target_cap": burst_cap}),
-        serde_json::json!({"op": "admit", "n": burst_cap}),
-        serde_json::json!({"op": "enter_drain"}),
+        serde_json::json!({"op": "arrive", "n": 128}),
+        serde_json::json!({"op": "admit", "n": nom}),
     ];
+    let mut active = nom;
+    let mut queued = 128 - nom;
+    let mut observed_upgrades = 0usize;
+    let mut observed_downgrades = 0usize;
 
-    let mut active = burst_cap;
-    while active > nom {
-        let step = (active - nom).min(8);
-        active -= step;
-        for _ in 0..8 {
-            ctrl.decide(RungLoad {
+    // Phase 1: dwell at nominal steady state before burst arrives, then sustain backlog to drive
+    // elastic expansion via real `RungController::decide_at`.
+    for _ in 0..4 {
+        ctrl.decide_at(
+            RungLoad {
                 occupied_extent: active,
                 queued: 0,
                 oldest_wait_ms: 0.0,
-                ..load
-            });
+                ..base
+            },
+            dt_ms as f64,
+        );
+        events.push(serde_json::json!({"op": "tick", "dt_ms": dt_ms}));
+        assert_eq!(ctrl.admission_limit(), nom);
+    }
+
+    for _ in 0..16 {
+        let before = ctrl.admission_limit();
+        ctrl.decide_at(
+            RungLoad {
+                occupied_extent: active,
+                queued,
+                ..base
+            },
+            dt_ms as f64,
+        );
+        events.push(serde_json::json!({"op": "tick", "dt_ms": dt_ms}));
+        let after = ctrl.admission_limit();
+        if after > before {
+            observed_upgrades += 1;
+            events.push(serde_json::json!({"op": "burst_expand", "target_cap": after}));
+            events.push(serde_json::json!({
+                "op": "switch_rung",
+                "new_rung": after,
+                "pressure_pct": 10,
+                "upgrade": true
+            }));
+            let admit_n = (after - active).min(queued);
+            if admit_n > 0 {
+                events.push(serde_json::json!({"op": "admit", "n": admit_n}));
+                active += admit_n;
+                queued -= admit_n;
+            }
         }
+    }
+    assert!(
+        observed_upgrades >= 2 && active > nom,
+        "expected multi-step burst expansion, got upgrades={observed_upgrades} active={active}"
+    );
+
+    // Phase 2: queue drains; observe real monotonic contractions and dwell timing.
+    events.push(serde_json::json!({"op": "enter_drain"}));
+    while active > nom {
+        let step = (active - nom).min(8);
+        active -= step;
         events.push(serde_json::json!({"op": "complete", "n": step}));
+        for _ in 0..4 {
+            let before = ctrl.admission_limit();
+            ctrl.decide_at(
+                RungLoad {
+                    occupied_extent: active,
+                    queued: 0,
+                    oldest_wait_ms: 0.0,
+                    ..base
+                },
+                dt_ms as f64,
+            );
+            events.push(serde_json::json!({"op": "tick", "dt_ms": dt_ms}));
+            let after = ctrl.admission_limit();
+            assert!(
+                after <= before,
+                "draining controller must contract monotonically: {before} -> {after}"
+            );
+            if after < before {
+                observed_downgrades += 1;
+                events.push(serde_json::json!({
+                    "op": "switch_rung",
+                    "new_rung": after,
+                    "pressure_pct": 15,
+                    "upgrade": false
+                }));
+            }
+        }
     }
     assert_eq!(ctrl.admission_limit(), nom);
+    assert!(
+        observed_downgrades >= 2,
+        "expected multi-step monotonic drain contractions, got {observed_downgrades}"
+    );
 
     let payload = serde_json::json!({
         "schema": 1,

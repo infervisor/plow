@@ -1164,6 +1164,11 @@ impl CodelQueueGuard {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        self.above_since = None;
+        self.shedding = false;
+    }
+
     pub(super) fn update(
         &mut self,
         now: Instant,
@@ -1173,6 +1178,10 @@ impl CodelQueueGuard {
         live: usize,
         capacity: usize,
     ) -> bool {
+        if live == 0 && queued == 0 {
+            self.reset();
+            return false;
+        }
         let floor = admission.max(1);
         let total_inflight = live.saturating_add(queued);
         // Require total in-flight demand strictly above compiled engine capacity so closed-loop

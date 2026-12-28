@@ -2967,15 +2967,16 @@ impl KvStore {
         let free = self.ops.free_bytes();
         let mut inner = self.inner.lock();
         let used: u64 = inner.classes.iter().map(|c| c.device.used_bytes()).sum();
-        if used == 0 {
-            return 0.0;
-        }
-        let headroom = Self::headroom_locked(&inner, free);
-        let denom = used.saturating_add(headroom);
-        let occupancy = if denom == 0 {
+        let occupancy = if used == 0 {
             0.0
         } else {
-            (used as f64 / denom as f64).clamp(0.0, 1.0)
+            let headroom = Self::headroom_locked(&inner, free);
+            let denom = used.saturating_add(headroom);
+            if denom == 0 {
+                0.0
+            } else {
+                (used as f64 / denom as f64).clamp(0.0, 1.0)
+            }
         };
 
         let churn = inner

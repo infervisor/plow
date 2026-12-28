@@ -74,10 +74,15 @@ struct PrefixReuseGate {
 }
 
 impl PrefixReuseGate {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::from_counters(0, 0)
+    }
+
+    fn from_counters(base_computed: u64, base_cached: u64) -> Self {
         Self {
-            base_computed: 0,
-            base_cached: 0,
+            base_computed,
+            base_cached,
             active: true,
         }
     }
@@ -1642,7 +1647,10 @@ fn spawn_scoped(
         let mut last_decode_tick: Option<Instant> = None;
         let mut last_rung_decide: Option<Instant> = None;
         let mut itl_tracker = crate::sched::rungs::ItlTracker::default();
-        let mut prefix_reuse_gate = PrefixReuseGate::new();
+        let mut prefix_reuse_gate = PrefixReuseGate::from_counters(
+            metrics.serving.prompt_computed.load(Ordering::Relaxed),
+            metrics.serving.prompt_cached.load(Ordering::Relaxed),
+        );
         let mut codel = CodelQueueGuard::new((cfg.slo_ms * 24.0).max(6_000.0));
         let mut host_window = crate::obs::host::Window::default();
         let mut host_last_return: Option<Instant> = None;
@@ -1821,6 +1829,20 @@ fn spawn_scoped(
             if live == 0 && waiting.is_empty() {
                 metrics.decode_occupied_extent.store(0, Ordering::Relaxed);
                 metrics.decode_rung_actual.store(0, Ordering::Relaxed);
+                // Never park with CoDel shedding armed: if the last waiter disconnected or
+                // completed right before parking, HTTP ingress would otherwise reject every
+                // subsequent arrival with 429 indefinitely while the dispatcher sleeps.
+                codel.reset();
+                if overload_shed.swap(false, Ordering::Relaxed) {
+                    tracing::info!(
+                        shedding = false,
+                        oldest_wait_ms = 0u64,
+                        waiting = 0usize,
+                        live = 0usize,
+                        capacity,
+                        "mux CoDel overload backpressure cleared on idle"
+                    );
+                }
                 // Parking with the turn held would starve a co-tenant for as
                 // long as this model has nothing to do, which is unbounded.
                 turn.release();
@@ -1951,11 +1973,14 @@ fn spawn_scoped(
                 } else {
                     0.0
                 };
+                // Pass true elapsed wall time (no 2s cap) so long idle periods fully expire
+                // cooldown in `RungController::decide_at` (which clamps dwell accumulation
+                // separately while draining cooldown by actual elapsed time).
                 let dt_ms = last_rung_decide
                     .replace(now)
                     .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1e3)
                     .unwrap_or(25.0)
-                    .clamp(1.0, 2_000.0);
+                    .max(1.0);
                 let decision = controller.decide_at(
                     RungLoad {
                         occupied_extent,

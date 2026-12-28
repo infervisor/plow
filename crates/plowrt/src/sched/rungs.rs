@@ -514,7 +514,7 @@ impl RungController {
         if dest <= self.target || dest >= self.rungs.len() {
             return false;
         }
-        if p.kv_overloaded && self.target > 0 {
+        if p.kv_overloaded {
             return false;
         }
         if self.expansion_pressure_capped(load, p) && dest > itl_floor {
@@ -667,8 +667,11 @@ impl RungController {
         } else {
             DEFAULT_TICK_MS
         };
+        let dwell_dt_ms = dt_ms.min(2_000.0);
         self.dwell_ticks = self.dwell_ticks.saturating_add(1);
-        self.dwell_ms += dt_ms;
+        self.dwell_ms += dwell_dt_ms;
+        // Drain cooldown by actual elapsed wall time so long idle periods never leave stale
+        // cooldown behind, while dwell accumulation stays bounded per tick.
         self.cooldown_ms = (self.cooldown_ms - dt_ms).max(0.0);
         let actual = self.rungs.covering(load.occupied_extent);
         let widest_idx = self.rungs.len() - 1;
@@ -763,7 +766,7 @@ impl RungController {
             && self.utilization(self.target - 1, load) <= NARROW_UTIL
         {
             self.low_load_ticks = self.low_load_ticks.saturating_add(1);
-            self.low_load_ms += dt_ms;
+            self.low_load_ms += dwell_dt_ms;
             if self.low_load_dwelled() && self.min_dwelled() {
                 reason =
                     self.commit_target((self.target - 1).max(self.min_seat), RungReason::LowLoad);
@@ -2049,6 +2052,83 @@ mod tests {
             ..base
         });
         assert!(c.admission_limit() > 48);
+    }
+
+    #[test]
+    fn kv_overload_blocks_expansion_even_from_index_zero() {
+        let rungs = DecodeRungs::new(&[1, 4, 8, 16, 32], 32).unwrap();
+        let mut c = RungController::new(rungs).with_nominal_max(Some(16));
+        assert_eq!(c.admission_limit(), 1);
+        // Index 0 is a live rung: hard KV exhaustion (>= 0.92) must block expansion even from 0.
+        for _ in 0..20 {
+            c.decide(RungLoad {
+                occupied_extent: 1,
+                queued: 8,
+                oldest_wait_ms: 500.0,
+                arrival_rps: 10.0,
+                mean_output_tokens: 32.0,
+                slo_ms: 250.0,
+                kv_used: 0.95,
+                prefix_pressure: 0.0,
+                observed_itl_ms: 10.0,
+                itl_target_ms: Some(60.0),
+            });
+            assert_eq!(c.admission_limit(), 1);
+        }
+    }
+
+    #[test]
+    fn long_idle_gap_clears_cooldown_without_bypassing_dwell_ticks() {
+        let rungs = DecodeRungs::new(&[1, 4, 8, 16, 32, 64], 64).unwrap();
+        let mut c = RungController::new(rungs)
+            .with_nominal_max(Some(32))
+            .with_elastic_max(Some(64))
+            .with_elastic_wait_ms(200.0);
+        let healthy = RungLoad {
+            occupied_extent: 32,
+            queued: 20,
+            oldest_wait_ms: 400.0,
+            arrival_rps: 20.0,
+            mean_output_tokens: 32.0,
+            slo_ms: 250.0,
+            kv_used: 0.40,
+            prefix_pressure: 0.30,
+            observed_itl_ms: 20.0,
+            itl_target_ms: Some(60.0),
+        };
+        // Reach elastic burst (64), then trip memory overload to latch 6400 ms cooldown.
+        c.decide(RungLoad {
+            oldest_wait_ms: 20.0,
+            ..healthy
+        });
+        for _ in 0..10 {
+            c.decide(healthy);
+        }
+        assert_eq!(c.admission_limit(), 64);
+        for _ in 0..10 {
+            c.decide(RungLoad {
+                occupied_extent: 64,
+                prefix_pressure: 0.95,
+                ..healthy
+            });
+        }
+        assert_eq!(c.admission_limit(), 32);
+        assert!(c.in_cooldown());
+
+        // One single 10-second idle gap must fully expire the 6.4s cooldown (no 2s clamp leaving
+        // 4.4s of stale cooldown), so elastic burst re-arms immediately on the next burst tick.
+        c.decide_at(
+            RungLoad {
+                occupied_extent: 32,
+                queued: 20,
+                oldest_wait_ms: 400.0,
+                prefix_pressure: 0.30,
+                ..healthy
+            },
+            10_000.0,
+        );
+        assert!(!c.in_cooldown());
+        assert_eq!(c.admission_limit(), 64);
     }
 }
 

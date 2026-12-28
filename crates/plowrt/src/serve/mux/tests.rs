@@ -4807,6 +4807,37 @@ fn prefix_reuse_gate_bypasses_zero_reuse_and_rearms_when_hits_return() {
 }
 
 #[test]
+fn prefix_reuse_gate_from_counters_ignores_historical_baseline() {
+    // Dispatcher recreation starts from cumulative server counters (e.g. 100k historical zero-reuse
+    // computed tokens) without immediately tripping zero-reuse before new traffic arrives.
+    let mut gate = PrefixReuseGate::from_counters(100_000, 0);
+    assert!(gate.is_active(102_000, 0));
+    // New window with 50% hit rate stays active despite historical 100k computed baseline.
+    assert!(gate.is_active(104_000, 4_000));
+    // Subsequent zero-reuse traffic (> 4,096 new tokens) still bypasses once delta hit rate < 5%.
+    let mut gate2 = PrefixReuseGate::from_counters(100_000, 50_000);
+    assert!(!gate2.is_active(106_000, 50_000));
+}
+
+#[test]
+fn codel_clears_on_capacity_one_and_idle_reset() {
+    let t0 = Instant::now();
+    let mut g = CodelQueueGuard::new(6_000.0);
+    // Capacity=1: 1 live + 1 queued => total_inflight=2 > 1 arms after 2s sojourn.
+    assert!(!g.update(t0, 8_000.0, 1, 1, 1, 1));
+    assert!(g.update(t0 + std::time::Duration::from_secs(2), 10_000.0, 1, 1, 1, 1));
+    // When both live and queued reach 0 (idle), update and reset both clear shedding.
+    assert!(!g.update(t0 + std::time::Duration::from_secs(3), 10_000.0, 0, 1, 0, 1));
+    assert!(!g.shedding);
+
+    // Re-arm and verify explicit reset() before parking clears shedding immediately.
+    assert!(!g.update(t0 + std::time::Duration::from_secs(4), 8_000.0, 1, 1, 1, 1));
+    assert!(g.update(t0 + std::time::Duration::from_secs(6), 10_000.0, 1, 1, 1, 1));
+    g.reset();
+    assert!(!g.shedding);
+}
+
+#[test]
 fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
     let t0 = Instant::now();
     let mut g = CodelQueueGuard::new(6_000.0);

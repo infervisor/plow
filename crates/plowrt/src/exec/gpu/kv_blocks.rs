@@ -720,6 +720,10 @@ impl SnapBlocks for BlockServe {
     fn device_pressure(&self) -> f64 {
         self.store.device_pressure()
     }
+
+    fn device_pressure_at(&self, now: std::time::Instant) -> f64 {
+        self.store.device_pressure_at(now)
+    }
 }
 
 impl BlockServe {
