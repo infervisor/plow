@@ -333,6 +333,26 @@ class RepoStructureTests(unittest.TestCase):
                 f"crates/plowrt/src/sched/slo.rs must delegate to shared step::{shared}",
             )
 
+        mux_rs = (ROOT / "crates" / "plowrt" / "src" / "serve" / "mux.rs").read_text()
+        self.assertIn(
+            "codel.reset()",
+            mux_rs,
+            "crates/plowrt/src/serve/mux.rs must reset CoDel guard before parking idle",
+        )
+        self.assertIn(
+            "overload_shed.swap(false",
+            mux_rs,
+            "crates/plowrt/src/serve/mux.rs must clear overload_shed atomic before parking idle",
+        )
+        shared_pfx = (
+            ROOT / "crates" / "plowrt" / "src" / "exec" / "amd" / "shared_prefix.rs"
+        ).read_text()
+        self.assertIn(
+            "with_siblings",
+            shared_pfx,
+            "crates/plowrt/src/exec/amd/shared_prefix.rs must aggregate sibling VMM pools in prefix_probe()",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

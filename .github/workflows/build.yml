@@ -229,6 +229,9 @@ jobs:
       - name: Test engine host paths (cuda,hsa)
         if: runner.os == 'Linux'
         run: "cargo test --locked -p plowrt --features cuda,hsa --lib exec::"
+      - name: Test host scheduler, memory pressure, and CoDel invariants (cuda,hsa)
+        if: runner.os == 'Linux'
+        run: "cargo test --locked -p plowrt --features cuda,hsa --lib -- sched:: memory::budget memory::kv_store::tests::churn_aware memory::vmm::tests::vmm_device_pressure_ serve::policy serve::mux::tests::effective_itl_budget serve::mux::tests::itl_backlog serve::mux::tests::codel_ serve::mux::tests::prefix_reuse_gate knob"
       - name: Apple backends type-check
         if: runner.os == 'macOS'
         run: cargo check --locked -p plowrt --all-targets --features metal,ane
