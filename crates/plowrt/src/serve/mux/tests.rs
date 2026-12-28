@@ -544,8 +544,25 @@ fn codel_queue_guard_ignores_brief_spikes_and_recovers_with_hysteresis() {
 fn effective_itl_budget_yields_past_one_launch() {
     use super::effective_itl_budget_ms;
     assert_eq!(effective_itl_budget_ms(0.0, 1000, 4096, false), None);
+    assert_eq!(effective_itl_budget_ms(50.0, 1000, 0, false), None);
     assert_eq!(effective_itl_budget_ms(50.0, 4096, 4096, false), Some(50.0));
-    assert_eq!(effective_itl_budget_ms(50.0, 4097, 4096, false), None);
+    // Graduated relaxation across 2x and 4x backlog avoids a binary latency cliff.
+    assert_eq!(effective_itl_budget_ms(50.0, 4097, 4096, false), Some(75.0));
+    assert_eq!(effective_itl_budget_ms(50.0, 8192, 4096, false), Some(75.0));
+    assert_eq!(
+        effective_itl_budget_ms(50.0, 8193, 4096, false),
+        Some(100.0)
+    );
+    assert_eq!(
+        effective_itl_budget_ms(50.0, 16384, 4096, false),
+        Some(100.0)
+    );
+    assert_eq!(effective_itl_budget_ms(50.0, 16385, 4096, false), None);
+    // Overflow-safe saturating_mul on large budget_max.
+    assert_eq!(
+        effective_itl_budget_ms(50.0, usize::MAX, usize::MAX / 2, false),
+        Some(100.0)
+    );
     // Force holds base budget at any backlog.
     assert_eq!(effective_itl_budget_ms(50.0, 50000, 4096, true), Some(50.0));
 }

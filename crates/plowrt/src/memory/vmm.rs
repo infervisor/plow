@@ -1179,6 +1179,9 @@ struct Inner {
     drop_trigger: Trigger,
     /// The pressure trim's last [`VmmOps::free_bytes`] sample (the trace's pool gauge).
     free_sample: Option<(u64, std::time::Instant)>,
+    /// Churn-aware device pressure window for backends without an external `block_store`
+    /// (e.g. AMD `SharedPrefix` / standalone `VmmKv`).
+    pressure: crate::memory::ChurnPressure,
 }
 
 /// Run `f` with the trace's drop attribution set; the previous one is restored after, so a
@@ -1483,6 +1486,7 @@ impl VmmKv {
                 drop_mech: Mechanism::Other,
                 drop_trigger: Trigger::None,
                 free_sample: None,
+                pressure: crate::memory::ChurnPressure::default(),
             }),
             frontier: (0..batch).map(|_| AtomicU32::new(0)).collect(),
             generation: (0..batch).map(|_| AtomicU64::new(0)).collect(),
@@ -3641,10 +3645,50 @@ impl PrefixProbe {
         self.0.host_armed.load(Ordering::Relaxed)
     }
 
-    /// Fraction of usable device prefix-store capacity currently occupied (0.0..=1.0).
+    /// Churn-aware fraction of usable device prefix-store capacity currently occupied (`0.0..=1.0`).
+    ///
+    /// Delegates to `block_store` when present; otherwise evaluates the pool's own `cache_bytes`
+    /// against `cache_min_free` (via `VmmOps::free_bytes`) or `cache_cap` through the shared
+    /// [`crate::memory::ChurnPressure`] estimator so backends without a block store get full
+    /// closed-loop pressure parity.
     pub fn device_pressure(&self) -> f64 {
-        let store = self.0.inner.lock().block_store.clone();
-        store.map_or(0.0, |bs| bs.device_pressure())
+        self.device_pressure_at(std::time::Instant::now())
+    }
+
+    pub fn device_pressure_at(&self, now: std::time::Instant) -> f64 {
+        let min_free = self.0.cache_min_free.load(Ordering::Relaxed);
+        let free = (min_free > 0).then(|| self.0.ops.free_bytes()).flatten();
+        let mut inner = self.0.inner.lock();
+        if let Some(bs) = inner.block_store.clone() {
+            drop(inner);
+            return bs.device_pressure();
+        }
+        let used = inner.stats.cache_bytes;
+        if used == 0 {
+            return 0.0;
+        }
+        let headroom = if let Some(free) = free {
+            free.saturating_sub(min_free)
+        } else if self.0.cache_cap > 0 {
+            self.0.cache_cap.saturating_sub(used)
+        } else {
+            return 0.0;
+        };
+        let denom = used.saturating_add(headroom);
+        let occupancy = if denom == 0 {
+            0.0
+        } else {
+            (used as f64 / denom as f64).clamp(0.0, 1.0)
+        };
+        let churn = inner
+            .stats
+            .nodes_evicted
+            .saturating_add(inner.stats.snapshots_evicted)
+            .saturating_add(inner.stats.snapshots_spilled)
+            .saturating_add(inner.stats.snapshots_restored)
+            .saturating_add(inner.stats.spill_fallbacks);
+        let spilling = pending_spill_bytes(&inner) > 0;
+        inner.pressure.evaluate(now, occupancy, churn, spilling)
     }
 
     /// Queue the host → device restore of the boundary `prompt` would attach, so the attach

@@ -302,6 +302,37 @@ class RepoStructureTests(unittest.TestCase):
                 f"Retired scheduler knob {env_name} must not reappear in config.rs",
             )
 
+    def test_host_scheduler_shared_pressure_and_step_primitives(self):
+        mem_mod = (ROOT / "crates" / "plowrt" / "src" / "memory" / "mod.rs").read_text()
+        kv_store = (ROOT / "crates" / "plowrt" / "src" / "memory" / "kv_store.rs").read_text()
+        vmm = (ROOT / "crates" / "plowrt" / "src" / "memory" / "vmm.rs").read_text()
+        self.assertIn("struct ChurnPressure", mem_mod)
+        for name, text in (("kv_store.rs", kv_store), ("vmm.rs", vmm)):
+            self.assertIn(
+                "ChurnPressure",
+                text,
+                f"crates/plowrt/src/memory/{name} must use shared memory::ChurnPressure for backend parity",
+            )
+            self.assertNotIn(
+                "struct PressureWindow",
+                text,
+                f"crates/plowrt/src/memory/{name} must not duplicate ChurnPressure as PressureWindow",
+            )
+
+        tick_cost = (ROOT / "crates" / "plowrt" / "src" / "sched" / "tick_cost.rs").read_text()
+        slo = (ROOT / "crates" / "plowrt" / "src" / "sched" / "slo.rs").read_text()
+        self.assertIn("pub struct TickCost", tick_cost)
+        for shared in (
+            "effective_prefill_budget",
+            "candidate_order_key",
+            "isolated_launch",
+        ):
+            self.assertIn(
+                shared,
+                slo,
+                f"crates/plowrt/src/sched/slo.rs must delegate to shared step::{shared}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

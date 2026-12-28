@@ -3012,6 +3012,79 @@ fn pressure_eviction_evicts_below_the_static_cap_when_memory_is_short() {
     assert_eq!(ops.frees.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn vmm_device_pressure_is_churn_aware_without_block_store() {
+    let t0 = std::time::Instant::now();
+
+    // 1. Unconstrained pool (no cap, no pressure floor, no block_store) reports 0.0.
+    let ops_free = Arc::new(MockVmm::default());
+    let p_free = pool(ops_free);
+    let probe_free = p_free.prefix_probe().expect("prefix probe");
+    let a = prompt(17);
+    p_free.try_attach(0, &a).unwrap();
+    p_free.ensure_rows(0, 17).unwrap();
+    p_free.publish(0, &a, 192, |_| Ok(())).unwrap();
+    p_free.begin_seq(0);
+    assert_eq!(probe_free.device_pressure_at(t0), 0.0);
+
+    // 2. Static cache_cap (AMD SharedPrefix path without block_store): warm full cache stays at
+    // WARM_QUIESCENT_CAP (0.60) until evictions occur, rises sharply under churn, then decays.
+    let ops = Arc::new(MockVmm::default());
+    let p = pool_with_cap(ops.clone(), 448);
+    let probe = p.prefix_probe().expect("prefix probe");
+    p.try_attach(0, &a).unwrap();
+    p.ensure_rows(0, 17).unwrap();
+    p.publish(0, &a, 192, |_| Ok(())).unwrap();
+    p.begin_seq(0);
+    assert_eq!(p.stats().cache_bytes, 448);
+
+    let p_quiet = probe.device_pressure_at(t0);
+    assert!(
+        (p_quiet - 0.60).abs() < 1e-6,
+        "full quiescent VmmKv cache should cap at 0.60, got {p_quiet}"
+    );
+
+    // Publish a second distinct prompt to trigger eviction churn under the 448-byte cap.
+    let b: Vec<u32> = (500..517).collect();
+    p.try_attach(0, &b).unwrap();
+    p.ensure_rows(0, 17).unwrap();
+    p.publish(0, &b, 192, |_| Ok(())).unwrap();
+    p.begin_seq(0);
+    assert!(p.stats().nodes_evicted + p.stats().snapshots_evicted > 0);
+    assert_eq!(p.stats().cache_bytes, 448);
+
+    let p_churn = probe.device_pressure_at(t0 + std::time::Duration::from_millis(100));
+    assert!(
+        p_churn > 0.85,
+        "active VmmKv eviction churn must push pressure above 0.85, got {p_churn}"
+    );
+
+    let mut p_cool = p_churn;
+    for sec in 1..=12 {
+        p_cool = probe.device_pressure_at(t0 + std::time::Duration::from_secs(sec));
+    }
+    assert!(
+        p_cool <= 0.62,
+        "quiescent VmmKv cache must decay back toward 0.60, got {p_cool}"
+    );
+
+    // 3. Pressure-eviction mode uses free_bytes headroom over cache_min_free.
+    let ops_p = Arc::new(MockVmm::default());
+    let mut p_min = pool_with_cap(ops_p.clone(), 1 << 20);
+    p_min.enable_pressure_eviction(500);
+    *ops_p.free_bytes.lock().unwrap() = Some(948); // 448 headroom above floor
+    p_min.try_attach(0, &a).unwrap();
+    p_min.ensure_rows(0, 17).unwrap();
+    p_min.publish(0, &a, 192, |_| Ok(())).unwrap();
+    p_min.begin_seq(0);
+    let probe_p = p_min.prefix_probe().expect("prefix probe");
+    let p_half = probe_p.device_pressure_at(t0);
+    assert!(
+        (p_half - 0.5).abs() < 1e-6,
+        "448 used / (448 used + 448 headroom) should be 0.5, got {p_half}"
+    );
+}
+
 /// A graph instantiation that ran out of memory gets the cache back: `relieve` evicts while
 /// the device is short of floor + request, and reports when there was nothing to free.
 #[test]

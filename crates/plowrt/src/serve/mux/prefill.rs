@@ -711,10 +711,10 @@ pub(super) fn pf_itl_force() -> bool {
     crate::config::RuntimeConfig::get().pf_itl_force()
 }
 
-/// Backlog-gated ITL budget (ms): holds `base_ms` while owed rows fit one launch
-/// (`<= budget_max`) or `force` is set, and yields to full-launch throughput (`None`) once
-/// backlog exceeds one launch so prefill-bound bursts neither starve capacity nor chop long
-/// prompts into extra FP8-KV prefill chunks.
+/// Backlog-gated ITL budget (ms) with graduated relaxation: holds `base_ms` while owed rows fit
+/// one launch (`<= 1x budget_max`) or `force` is set, relaxes smoothly across `2x` (`1.5x base`)
+/// and `4x` (`2.0x base`) backlog tiers to avoid a binary latency cliff on micro-bursts, and
+/// yields to full-launch throughput (`None`) once sustained backlog exceeds `4x budget_max`.
 #[cfg(feature = "cuda")]
 pub(super) fn effective_itl_budget_ms(
     base_ms: f64,
@@ -727,6 +727,10 @@ pub(super) fn effective_itl_budget_ms(
     }
     if force || owed <= budget_max {
         Some(base_ms)
+    } else if owed <= budget_max.saturating_mul(2) {
+        Some(base_ms * 1.5)
+    } else if owed <= budget_max.saturating_mul(4) {
+        Some(base_ms * 2.0)
     } else {
         None
     }

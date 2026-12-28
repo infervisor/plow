@@ -18,7 +18,7 @@ The host scheduler decomposes into four timescales, each owned by a dedicated ab
 | **Seconds** | `RungController`, `PressureGuard`, `ItlTracker` | [`crates/plowrt/src/sched/rungs.rs`](../../crates/plowrt/src/sched/rungs.rs) | Selects `admission_limit` over the compiled `DecodeRungs` ladder under wall-clock dwell/cooldown and memory/ITL pressure. |
 | **Seconds** | `PolicyState` | [`crates/plowrt/src/serve/policy.rs`](../../crates/plowrt/src/serve/policy.rs) | Per-engine `Realtime` / `HighConcurrency` objective class and prefill launch-width state machine (no process-global cross-talk). |
 | **Seconds** | `CodelQueueGuard` | [`crates/plowrt/src/serve/mux/admission.rs`](../../crates/plowrt/src/serve/mux/admission.rs) | Open-loop queue-sojourn overload shedding (`HTTP 429` + `Retry-After: 1`). |
-| **Per tick** | `sched::step::plan`, `KvBudget`, `FairQueue` | [`crates/plowrt/src/sched/step.rs`](../../crates/plowrt/src/sched/step.rs), [`admission.rs`](../../crates/plowrt/src/sched/admission.rs), [`prefill.rs`](../../crates/plowrt/src/sched/prefill.rs) | Decode-first token budgeting, shortest-remaining-prefill-first with starvation aging, span packing, and hard KV admission. |
+| **Per tick** | `sched::step::plan`, `sched::slo`, `sched::tick_cost`, `KvBudget`, `FairQueue` | [`crates/plowrt/src/sched/step.rs`](../../crates/plowrt/src/sched/step.rs), [`slo.rs`](../../crates/plowrt/src/sched/slo.rs), [`tick_cost.rs`](../../crates/plowrt/src/sched/tick_cost.rs), [`admission.rs`](../../crates/plowrt/src/sched/admission.rs), [`prefill.rs`](../../crates/plowrt/src/sched/prefill.rs) | Decode-first token budgeting, online tick cost estimation, SRPF prefill packing, span admission, and hard KV budgeting. |
 | **Multi-engine** | `DeviceTurn` (`CoSched`), DP router | [`crates/plowrt/src/serve/cosched.rs`](../../crates/plowrt/src/serve/cosched.rs), [`dp.rs`](../../crates/plowrt/src/serve/dp.rs) | Co-resident device turn arbitration (`Free` / `Rr` / `Deadline`) and per-rank load export (`kv_used_milli`, extent). |
 | **Verification** | DST + Lean 4 contracts | [`crates/plowrt/src/sched/sim_tests.rs`](../../crates/plowrt/src/sched/sim_tests.rs), [`lean-plow/Plow/MuxSched.lean`](../../lean-plow/Plow/MuxSched.lean), [`lean-plow/Plow/KvBudget.lean`](../../lean-plow/Plow/KvBudget.lean) | Closed-loop chaos simulation and formal contract checks (`kv_budget.v1`, `mux_sched.v1`, `kv_tier_trace.v1`). |
 
@@ -82,7 +82,7 @@ nominal     = (slots < concurrency_cap) ? Some(slots) : None
 
 * **`ItlTracker`** — asymmetric peak-envelope EWMA over wall-clock decode inter-token gaps (`ITL_EWMA_ATTACK = 0.18`, `ITL_EWMA_DECAY = 0.04`): fast attack captures prefill-induced ITL spikes promptly; moderate decay bridges decode pauses between prefills while clearing cleanly during cooldown.
 * **`PressureGuard`** — single-axis stateful hysteresis latch instantiated once for memory/prefix (`mem_guard`) and once for ITL (`itl_guard`). Each guard latches on overload, tightens its re-entry band while backed off, and clears only once load drops below its clear threshold (and `cooldown_ms == 0` for `itl_guard`).
-* **Churn-aware prefix pressure (`KvStore::device_pressure`)** — a healthy LRU cache naturally fills to `90–98%` occupancy and does not empty on cooldown. Above the quiescent ceiling (`0.60 < PREFIX_CLEAR`), `device_pressure()` interpolates toward `used / (used + headroom)` by the wall-clock-decayed rate (`tau = 2.0 s`, hot threshold `2.0 ops/s`) of active spills, evictions, host restores, host reads, and growth refusals (or reports full occupancy immediately while D2H spills are in flight).
+* **Churn-aware prefix pressure (`ChurnPressure` across `KvStore` and `VmmKv`)** — a healthy LRU cache naturally fills to `90–98%` occupancy and does not empty on cooldown. Above the quiescent ceiling (`0.60 < PREFIX_CLEAR`), `device_pressure()` interpolates toward `used / (used + headroom)` by the wall-clock-decayed rate (`tau = 2.0 s`, hot threshold `2.0 ops/s`) of active spills, evictions, host restores, host reads, and refusals (or reports full occupancy immediately while D2H spills are in flight). Sharing `ChurnPressure` between `KvStore` (block-store backends) and `VmmKv` (standalone VMM / shared-prefix backends) guarantees closed-loop pressure parity across device backends.
 * **Zero-reuse bypass (`PrefixReuseGate`)** — tracks rolling prompt-token reuse over a sliding window (`>= 4,096` tokens, resetting every `32,768` tokens). When reuse falls below `5%`, `prefix_pressure` is bypassed so zero-reuse traffic is not throttled to protect an unused cache, while hard `kv_used` stays enforced.
 
 ### 4.2 Wall-Clock Hysteresis (`decide_at`)
@@ -150,14 +150,15 @@ Host scheduling minimizes operator knobs by deriving secondary thresholds from p
 * **Derived internally**: elastic burst ceiling (`decode_max_rung`), elastic wait threshold (`slo_ms.clamp(100, 500)`), adaptive KV output reservations (`256` normal / `64` soft), and open-loop CoDel shedding (`target_ms = max(24 * slo_ms, 6000 ms)`, `sojourn = 2 s`).
 * **Retired knobs (`RETIRED_ENV`)**: `PLOW_DECODE_ELASTIC_RUNG`, `PLOW_DECODE_ELASTIC_WAIT_MS`, `PLOW_SHED_QUEUE_DEPTH`, `PLOW_KV_RESERVE_OUTPUT_TOKENS`, `PLOW_KV_SOFT_RESERVE_OUTPUT_TOKENS`.
 
-### 5.3 Backend-Neutral Step Planner (`sched::step::plan`)
+### 5.3 Backend-Neutral Step Planner (`sched::step`, `sched::slo`, `sched::tick_cost`)
 
-Each tick budgets one unified row count:
+Each tick budgets one unified row count via shared primitives (`effective_prefill_budget`, `candidate_order_key`, `isolated_launch`):
 
 1. **Decode-first admission**: all live decode rows are admitted first; on unified token-batch backends ([17 — Unified Token Batch](17-unified-token-batch.md)), decode rows ride the prefill launch and share its row budget.
 2. **SRPF with starvation aging (`shortest_first_key`)**: requests waiting past the aging bound run oldest-first; younger prompts run shortest-remaining-prefill-first so long prompts do not head-of-line block short prompts.
-3. **Cost-aware packing (`queue_pack_rows`)**: amortizes fixed launch cost across short prompts while allowing prompts at or above the launch cap to fill whole compiled buckets.
-4. **Decode EWMA hygiene**: ticks that executed prefill are excluded from decode `RungStat::service_ms` (`service_sample`).
+3. **Cost-aware packing and graduated ITL budget (`queue_pack_rows`, `effective_itl_budget_ms`)**: amortizes fixed launch cost across short prompts while sizing riding prefill launches against a graduated backlog budget (`1.0×` up to `1×` launch cap, `1.5×` up to `2×`, `2.0×` up to `4×`, unbounded past `4×` unless forced), avoiding binary ITL cliffs on micro-bursts while yielding to full throughput under sustained saturation.
+4. **Online tick cost model and SLO planning (`sched::tick_cost`, `sched::slo`)**: online RLS launch/decode cost estimation (`TickCost`) and per-class upper-quantile error margins (`Quantile`) are isolated in `sched::tick_cost`, while `sched::slo::plan_tick` applies millisecond TBT/TTFT budgeting and EDF ordering directly over `sched::step`'s budget and candidate primitives.
+5. **Decode EWMA hygiene**: ticks that executed prefill are excluded from decode `RungStat::service_ms` (`service_sample`).
 
 ### 5.4 Open-Loop CoDel Backpressure (`CodelQueueGuard`)
 

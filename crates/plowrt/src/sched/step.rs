@@ -133,6 +133,40 @@ pub fn shortest_first_key(
     (1 << 63) | (rows << 32) | u64::from(younger)
 }
 
+/// Prefill row budget for one tick after applying the backend's step cap and charging
+/// decode rows when they share the prefill pass (`decode_rows_join_prefill`).
+pub(crate) fn effective_prefill_budget(backend: Backend, tick: Tick, decode_rows: usize) -> u32 {
+    let mut budget = tick.cap_rows.min(backend.step_budget);
+    if backend.decode_rows_join_prefill {
+        budget = budget.saturating_sub(u32::try_from(decode_rows).unwrap_or(u32::MAX));
+    }
+    budget
+}
+
+/// Whether `c` names a non-empty span for an in-bounds slot in `tick`.
+pub(crate) fn is_valid_candidate(tick: Tick, c: &Candidate) -> bool {
+    c.span.n_rows > 0 && (c.span.slot as usize) < tick.slots
+}
+
+/// Canonical FIFO / slot-rotation ordering key shared by `step::plan` and `slo::plan_tick`.
+pub(crate) fn candidate_order_key(tick: Tick, c: &Candidate) -> (usize, u64, usize) {
+    let slot = c.span.slot as usize;
+    if tick.rotate {
+        let slots = tick.slots.max(1);
+        ((slot + slots - tick.turn % slots) % slots, 0, slot)
+    } else {
+        (0, c.arrival, slot)
+    }
+}
+
+/// Build an isolated single-span launch of `rows` rows starting at `span.kv_row0`.
+pub(crate) fn isolated_launch(mut span: PrefillSpan, rows: u32) -> Launch {
+    span.row0 = 0;
+    span.n_rows = rows;
+    span.kv_len = span.kv_row0 + rows;
+    Launch { spans: vec![span] }
+}
+
 /// Plan one tick.
 ///
 /// `program_rows(program)` is the compiled row count of a packed program and
@@ -147,10 +181,7 @@ pub fn plan(
     program_span_limit: impl Fn(u32) -> u32,
 ) -> Plan {
     let decodes: Vec<u32> = decodes.into_iter().collect();
-    let mut budget = tick.cap_rows.min(backend.step_budget);
-    if backend.decode_rows_join_prefill {
-        budget = budget.saturating_sub(u32::try_from(decodes.len()).unwrap_or(u32::MAX));
-    }
+    let mut budget = effective_prefill_budget(backend, tick, decodes.len());
     let full_budget = budget;
     // No ladder to budget against: one launch per tick, as before the budget existed.
     let max_launches = if backend.step_budget == u32::MAX {
@@ -222,27 +253,13 @@ pub fn plan(
         };
         let pick = candidates
             .iter()
-            .filter(|c| c.span.n_rows > 0 && !taken(&advanced, &c.span) && fits(c))
-            .min_by_key(|c| {
-                if tick.rotate {
-                    let slot = c.span.slot as usize;
-                    (
-                        (slot + slots - tick.turn % slots.max(1)) % slots.max(1),
-                        0,
-                        slot,
-                    )
-                } else {
-                    (0, c.arrival as usize, c.span.slot as usize)
-                }
-            });
+            .filter(|c| is_valid_candidate(tick, c) && !taken(&advanced, &c.span) && fits(c))
+            .min_by_key(|c| candidate_order_key(tick, c));
         let Some(c) = pick else { break };
-        let mut span = c.span;
-        span.row0 = 0;
-        span.n_rows = span.n_rows.min(budget);
-        span.kv_len = span.kv_row0 + span.n_rows;
-        advanced.insert(span.slot as usize);
-        budget = budget.saturating_sub(span.n_rows.max(1));
-        launches.push(Launch { spans: vec![span] });
+        let launch = isolated_launch(c.span, c.span.n_rows.min(budget));
+        advanced.insert(c.span.slot as usize);
+        budget = budget.saturating_sub(launch.rows().max(1));
+        launches.push(launch);
     }
     Plan {
         decodes,

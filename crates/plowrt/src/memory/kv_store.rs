@@ -627,13 +627,6 @@ pub struct StoreStats {
     pub shrink_max_us: u64,
 }
 
-#[derive(Default)]
-struct PressureWindow {
-    last_at: Option<std::time::Instant>,
-    prev_churn: u64,
-    churn_ewma_per_s: f64,
-}
-
 struct Inner {
     classes: Vec<Class>,
     device_cap: u64,
@@ -682,7 +675,7 @@ struct Inner {
     host_arena: HostArena,
     tick: u64,
     stats: StoreStats,
-    pressure: PressureWindow,
+    pressure: crate::memory::ChurnPressure,
 }
 
 impl Inner {
@@ -903,7 +896,7 @@ impl KvStore {
                 host_arena: HostArena::default(),
                 tick: 0,
                 stats,
-                pressure: PressureWindow::default(),
+                pressure: crate::memory::ChurnPressure::default(),
             }),
             frees: parking_lot::Mutex::new(Vec::new()),
             deferred: std::sync::atomic::AtomicBool::new(false),
@@ -2971,11 +2964,6 @@ impl KvStore {
     }
 
     pub fn device_pressure_at(&self, now: std::time::Instant) -> f64 {
-        const WARM_QUIESCENT_CAP: f64 = 0.60;
-        const CHURN_HOT_PER_S: f64 = 2.0;
-        const CHURN_CAP_PER_S: f64 = CHURN_HOT_PER_S * 4.0;
-        const CHURN_TAU_S: f64 = 2.0;
-
         let free = self.ops.free_bytes();
         let mut inner = self.inner.lock();
         let used: u64 = inner.classes.iter().map(|c| c.device.used_bytes()).sum();
@@ -2997,35 +2985,8 @@ impl KvStore {
             .saturating_add(inner.stats.restores)
             .saturating_add(inner.stats.host_reads)
             .saturating_add(inner.stats.refusals);
-        if let Some(prev_at) = inner.pressure.last_at {
-            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
-            if dt >= 0.05 {
-                let delta = churn.saturating_sub(inner.pressure.prev_churn);
-                let rate = (delta as f64 / dt).min(CHURN_CAP_PER_S);
-                let decay = (-dt / CHURN_TAU_S).exp();
-                let next = if rate > inner.pressure.churn_ewma_per_s {
-                    let attack_decay = decay * 0.5;
-                    inner.pressure.churn_ewma_per_s * attack_decay + rate * (1.0 - attack_decay)
-                } else {
-                    inner.pressure.churn_ewma_per_s * decay + rate * (1.0 - decay)
-                };
-                inner.pressure.churn_ewma_per_s = next.min(CHURN_CAP_PER_S);
-                inner.pressure.last_at = Some(now);
-                inner.pressure.prev_churn = churn;
-            }
-        } else {
-            inner.pressure.last_at = Some(now);
-            inner.pressure.prev_churn = churn;
-            if churn > 0 {
-                inner.pressure.churn_ewma_per_s = CHURN_HOT_PER_S;
-            }
-        }
-
-        if occupancy <= WARM_QUIESCENT_CAP || inner.spilling_bytes > 0 {
-            return occupancy;
-        }
-        let churn_weight = (inner.pressure.churn_ewma_per_s / CHURN_HOT_PER_S).clamp(0.0, 1.0);
-        WARM_QUIESCENT_CAP + (occupancy - WARM_QUIESCENT_CAP) * churn_weight
+        let spilling = inner.spilling_bytes > 0;
+        inner.pressure.evaluate(now, occupancy, churn, spilling)
     }
 }
 
