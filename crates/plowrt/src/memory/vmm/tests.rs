@@ -3012,6 +3012,169 @@ fn pressure_eviction_evicts_below_the_static_cap_when_memory_is_short() {
     assert_eq!(ops.frees.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn vmm_device_pressure_is_churn_aware_without_block_store() {
+    let t0 = std::time::Instant::now();
+
+    // 1. Unconstrained pool (no cap, no pressure floor, no block_store) reports 0.0.
+    let ops_free = Arc::new(MockVmm::default());
+    let p_free = pool(ops_free);
+    let probe_free = p_free.prefix_probe().expect("prefix probe");
+    let a = prompt(17);
+    p_free.try_attach(0, &a).unwrap();
+    p_free.ensure_rows(0, 17).unwrap();
+    p_free.publish(0, &a, 192, |_| Ok(())).unwrap();
+    p_free.begin_seq(0);
+    assert_eq!(probe_free.device_pressure_at(t0), 0.0);
+
+    // 2. Static cache_cap (AMD SharedPrefix path without block_store): warm full cache stays at
+    // WARM_QUIESCENT_CAP (0.60) until evictions occur, rises sharply under churn, then decays.
+    let ops = Arc::new(MockVmm::default());
+    let p = pool_with_cap(ops.clone(), 448);
+    let probe = p.prefix_probe().expect("prefix probe");
+    p.try_attach(0, &a).unwrap();
+    p.ensure_rows(0, 17).unwrap();
+    p.publish(0, &a, 192, |_| Ok(())).unwrap();
+    p.begin_seq(0);
+    assert_eq!(p.stats().cache_bytes, 448);
+
+    let p_quiet = probe.device_pressure_at(t0);
+    assert!(
+        (p_quiet - 0.60).abs() < 1e-6,
+        "full quiescent VmmKv cache should cap at 0.60, got {p_quiet}"
+    );
+
+    // Publish a second distinct prompt to trigger eviction churn under the 448-byte cap.
+    let b: Vec<u32> = (500..517).collect();
+    p.try_attach(0, &b).unwrap();
+    p.ensure_rows(0, 17).unwrap();
+    p.publish(0, &b, 192, |_| Ok(())).unwrap();
+    p.begin_seq(0);
+    assert!(p.stats().nodes_evicted + p.stats().snapshots_evicted > 0);
+    assert_eq!(p.stats().cache_bytes, 448);
+
+    let p_churn = probe.device_pressure_at(t0 + std::time::Duration::from_millis(100));
+    assert!(
+        p_churn > 0.85,
+        "active VmmKv eviction churn must push pressure above 0.85, got {p_churn}"
+    );
+
+    let mut p_cool = p_churn;
+    for sec in 1..=12 {
+        p_cool = probe.device_pressure_at(t0 + std::time::Duration::from_secs(sec));
+    }
+    assert!(
+        p_cool <= 0.62,
+        "quiescent VmmKv cache must decay back toward 0.60, got {p_cool}"
+    );
+
+    // 3. Pressure-eviction mode uses free_bytes headroom over cache_min_free.
+    let ops_p = Arc::new(MockVmm::default());
+    let mut p_min = pool_with_cap(ops_p.clone(), 1 << 20);
+    p_min.enable_pressure_eviction(500);
+    *ops_p.free_bytes.lock().unwrap() = Some(948); // 448 headroom above floor
+    p_min.try_attach(0, &a).unwrap();
+    p_min.ensure_rows(0, 17).unwrap();
+    p_min.publish(0, &a, 192, |_| Ok(())).unwrap();
+    p_min.begin_seq(0);
+    let probe_p = p_min.prefix_probe().expect("prefix probe");
+    let p_half = probe_p.device_pressure_at(t0);
+    assert!(
+        (p_half - 0.5).abs() < 1e-6,
+        "448 used / (448 used + 448 headroom) should be 0.5, got {p_half}"
+    );
+
+    // 4. Stale sampling (>10s unpolled gap) resets historical churn instead of attributing old
+    // evictions to a new burst, and empty cache still advances baseline counters.
+    let mut cp = crate::memory::ChurnPressure::default();
+    assert_eq!(cp.evaluate(t0, 0.0, 0, false), 0.0);
+    // Empty cache advances baseline past 100 historical evictions.
+    assert_eq!(
+        cp.evaluate(t0 + std::time::Duration::from_secs(1), 0.0, 100, false),
+        0.0
+    );
+    // After a 30s unpolled gap with 50 historical evictions, a fresh burst starts quiescent (0.60).
+    let stale_p = cp.evaluate(t0 + std::time::Duration::from_secs(31), 0.95, 150, false);
+    assert!(
+        (stale_p - 0.60).abs() < 1e-6,
+        "stale >10s gap must re-baseline instead of attributing old churn, got {stale_p}"
+    );
+}
+
+#[test]
+fn vmm_device_pressure_aggregates_sibling_groups_and_forwards_clock() {
+    let t0 = std::time::Instant::now();
+    // Two VMM groups (e.g. AMD SharedPrefix krot + ckv) sharing device headroom once.
+    let ops = Arc::new(MockVmm::default());
+    let mut g0 = pool_with_cap(ops.clone(), 1 << 20);
+    let mut g1 = pool_with_cap(ops.clone(), 1 << 20);
+    g0.enable_pressure_eviction(500);
+    g1.enable_pressure_eviction(500);
+    // 448 bytes in g0 + 448 bytes in g1 = 896 used; 448 headroom above floor => 896 / (896 + 448) = 2/3.
+    *ops.free_bytes.lock().unwrap() = Some(948);
+    let a = prompt(17);
+    for g in [&g0, &g1] {
+        g.try_attach(0, &a).unwrap();
+        g.ensure_rows(0, 17).unwrap();
+        g.publish(0, &a, 192, |_| Ok(())).unwrap();
+        g.begin_seq(0);
+    }
+    let combined = g0
+        .prefix_probe()
+        .unwrap()
+        .with_siblings([g1.prefix_probe().unwrap()]);
+    let p_quiet = combined.device_pressure_at(t0);
+    // Quiescent occupancy is 2/3 (~0.667), capped at 0.60 until churn occurs.
+    assert!(
+        (p_quiet - 0.60).abs() < 1e-6,
+        "quiescent aggregated pressure should cap at 0.60, got {p_quiet}"
+    );
+    // Trigger eviction churn ONLY in sibling group g1 (group 0 untouched): combined pressure rises!
+    g1.reclaim_one();
+    // Re-publish in g1 so occupancy stays 2/3 while g1 has eviction churn.
+    let b: Vec<u32> = (500..517).collect();
+    g1.try_attach(0, &b).unwrap();
+    g1.ensure_rows(0, 17).unwrap();
+    g1.publish(0, &b, 192, |_| Ok(())).unwrap();
+    g1.begin_seq(0);
+    let p_sib_churn = combined.device_pressure_at(t0 + std::time::Duration::from_millis(100));
+    assert!(
+        p_sib_churn > 0.64,
+        "sibling group eviction churn must lift aggregated pressure toward 2/3, got {p_sib_churn}"
+    );
+
+    // P3: CUDA block_store path forwards synthetic `now` through `SnapBlocks::device_pressure_at`.
+    struct ClockBlocks {
+        origin: std::time::Instant,
+    }
+    impl SnapBlocks for ClockBlocks {
+        fn release(&self, _handle: u64) {}
+        fn spill(&self, _handle: u64) -> crate::memory::kv_store::SpillOutcome {
+            crate::memory::kv_store::SpillOutcome::Busy
+        }
+        fn restore(&self, _handle: u64) -> Result<bool> {
+            Ok(true)
+        }
+        fn reap(&self) {}
+        fn pending_spill_bytes(&self) -> u64 {
+            0
+        }
+        fn shrink(&self, _bytes: u64) -> u64 {
+            0
+        }
+        fn device_pressure_at(&self, now: std::time::Instant) -> f64 {
+            (now.saturating_duration_since(self.origin).as_secs_f64() / 10.0).clamp(0.0, 1.0)
+        }
+    }
+    let ops_bs = Arc::new(MockVmm::default());
+    let p_bs = pool(ops_bs);
+    p_bs.enable_block_store(Arc::new(ClockBlocks { origin: t0 }), true);
+    let probe_bs = p_bs.prefix_probe().unwrap();
+    assert!(
+        (probe_bs.device_pressure_at(t0 + std::time::Duration::from_secs(7)) - 0.7).abs() < 1e-6
+    );
+}
+
 /// A graph instantiation that ran out of memory gets the cache back: `relieve` evicts while
 /// the device is short of floor + request, and reports when there was nothing to free.
 #[test]

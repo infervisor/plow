@@ -281,9 +281,7 @@ impl NemotronCompileCfg {
             hf_dir: cfg.asr_hf_dir.clone(),
             prompt: cfg.asr_prompt.clone().unwrap_or_else(|| "en-US".into()),
             joint_batch: cfg.asr_joint_batch.unwrap_or(16),
-            trailing_encoder_frames: cfg
-                .asr_trailing_frames
-                .or_else(|| ada_mode.then_some(6)),
+            trailing_encoder_frames: cfg.asr_trailing_frames.or_else(|| ada_mode.then_some(6)),
             stream_rows: cfg.asr_stream_rows.or_else(|| ada_mode.then_some(8)),
             decode_batch: cfg.asr_decode_batch.unwrap_or(default_decode),
             stream_slots: cfg.asr_stream_slots.unwrap_or(default_slots),
@@ -1842,7 +1840,10 @@ mod tests {
         let fp32 = NemotronCompileCfg::from_emit_config(58, "sm_89", &fp32_emit).unwrap();
         assert_eq!(fp32.ada_prec, Some(AdaPrecision::Fp32));
         assert!(!fp32.ada_kv_f16);
-        assert_eq!(fp32.feature_frames, vec![300, 500, 700, 1000, 1400, 2000, 3000]);
+        assert_eq!(
+            fp32.feature_frames,
+            vec![300, 500, 700, 1000, 1400, 2000, 3000]
+        );
         assert_eq!(fp32.stream_slots, 1024);
         assert_eq!(fp32.stream_batch, 112);
         assert_eq!(fp32.stream_rows, Some(8));

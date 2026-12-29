@@ -19,9 +19,12 @@ pub mod prefill;
 pub mod ride;
 pub mod row_plan;
 pub mod rungs;
+#[cfg(test)]
+mod sim_tests;
 pub mod slo;
 pub mod spec;
 pub mod step;
+pub mod tick_cost;
 
 use crate::asset::{Bucket, ModelBundle, Phase};
 use crate::exec::counters::CounterPool;

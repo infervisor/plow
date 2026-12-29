@@ -14,6 +14,75 @@ pub mod tile_ref;
 pub mod vmm;
 pub mod weights;
 
+/// Churn-aware device prefix-cache pressure estimator shared across `KvStore` (CUDA block-store
+/// path) and `VmmKv` (AMD `SharedPrefix` / standalone VMM path).
+///
+/// A warm, healthy LRU cache naturally fills to 90–98% of its device cap without evicting active
+/// prefixes. Raw `occupancy = used / (used + headroom)` alone cannot distinguish a quiescent warm
+/// cache from an actively thrashing one. Above [`Self::WARM_QUIESCENT_CAP`], interpolate toward
+/// full occupancy using the wall-clock-decayed rate of churn events (or immediately report full
+/// occupancy while device-to-host spills are in flight).
+#[derive(Default)]
+pub(crate) struct ChurnPressure {
+    last_at: Option<std::time::Instant>,
+    prev_churn: u64,
+    churn_ewma_per_s: f64,
+}
+
+impl ChurnPressure {
+    pub(crate) const WARM_QUIESCENT_CAP: f64 = 0.60;
+    pub(crate) const CHURN_HOT_PER_S: f64 = 2.0;
+    const CHURN_CAP_PER_S: f64 = Self::CHURN_HOT_PER_S * 4.0;
+    const CHURN_TAU_S: f64 = 2.0;
+    /// Gaps longer than `5 * CHURN_TAU_S` (where `exp(-5) < 0.007`) indicate sparse/unpolled
+    /// periods (e.g. quiet intervals with `queued == 0`). Re-baseline the counter window rather
+    /// than attributing historical churn accumulated across the idle span to a fresh burst.
+    const CHURN_STALE_S: f64 = Self::CHURN_TAU_S * 5.0;
+
+    pub(crate) fn evaluate(
+        &mut self,
+        now: std::time::Instant,
+        occupancy: f64,
+        churn: u64,
+        spilling_active: bool,
+    ) -> f64 {
+        let occupancy = occupancy.clamp(0.0, 1.0);
+        if let Some(prev_at) = self.last_at {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt > Self::CHURN_STALE_S {
+                self.churn_ewma_per_s = 0.0;
+                self.last_at = Some(now);
+                self.prev_churn = churn;
+            } else if dt >= 0.05 {
+                let delta = churn.saturating_sub(self.prev_churn);
+                let rate = (delta as f64 / dt).min(Self::CHURN_CAP_PER_S);
+                let decay = (-dt / Self::CHURN_TAU_S).exp();
+                let next = if rate > self.churn_ewma_per_s {
+                    let attack_decay = decay * 0.5;
+                    self.churn_ewma_per_s * attack_decay + rate * (1.0 - attack_decay)
+                } else {
+                    self.churn_ewma_per_s * decay + rate * (1.0 - decay)
+                };
+                self.churn_ewma_per_s = next.min(Self::CHURN_CAP_PER_S);
+                self.last_at = Some(now);
+                self.prev_churn = churn;
+            }
+        } else {
+            self.last_at = Some(now);
+            self.prev_churn = churn;
+            if churn > 0 && occupancy > 0.0 {
+                self.churn_ewma_per_s = Self::CHURN_HOT_PER_S;
+            }
+        }
+
+        if occupancy <= Self::WARM_QUIESCENT_CAP || spilling_active {
+            return occupancy;
+        }
+        let churn_weight = (self.churn_ewma_per_s / Self::CHURN_HOT_PER_S).clamp(0.0, 1.0);
+        Self::WARM_QUIESCENT_CAP + (occupancy - Self::WARM_QUIESCENT_CAP) * churn_weight
+    }
+}
+
 use std::sync::Arc;
 
 use plow_asset::{KvPaging, MemEntry, MemoryMap};

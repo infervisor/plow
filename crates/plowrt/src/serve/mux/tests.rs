@@ -509,7 +509,8 @@ fn codel_queue_guard_ignores_brief_spikes_and_recovers_with_hysteresis() {
         32,
         128
     ));
-    // Also recovers once total in-flight drops back within capacity.
+    // Also recovers once total in-flight drops below 0.75 * capacity (96), while holding across
+    // the exact capacity boundary (128) to prevent 1-request shedding flap.
     let t2 = t0 + std::time::Duration::from_secs(30);
     assert!(!g.update(t2, 7_000.0, 110, 32, 32, 128));
     assert!(g.update(
@@ -520,10 +521,18 @@ fn codel_queue_guard_ignores_brief_spikes_and_recovers_with_hysteresis() {
         32,
         128
     ));
-    assert!(!g.update(
+    assert!(g.update(
         t2 + std::time::Duration::from_secs(3),
         7_000.0,
         96,
+        32,
+        32,
+        128
+    ));
+    assert!(!g.update(
+        t2 + std::time::Duration::from_secs(4),
+        7_000.0,
+        64,
         32,
         32,
         128
@@ -535,8 +544,25 @@ fn codel_queue_guard_ignores_brief_spikes_and_recovers_with_hysteresis() {
 fn effective_itl_budget_yields_past_one_launch() {
     use super::effective_itl_budget_ms;
     assert_eq!(effective_itl_budget_ms(0.0, 1000, 4096, false), None);
+    assert_eq!(effective_itl_budget_ms(50.0, 1000, 0, false), None);
     assert_eq!(effective_itl_budget_ms(50.0, 4096, 4096, false), Some(50.0));
-    assert_eq!(effective_itl_budget_ms(50.0, 4097, 4096, false), None);
+    // Graduated relaxation across 2x and 4x backlog avoids a binary latency cliff.
+    assert_eq!(effective_itl_budget_ms(50.0, 4097, 4096, false), Some(75.0));
+    assert_eq!(effective_itl_budget_ms(50.0, 8192, 4096, false), Some(75.0));
+    assert_eq!(
+        effective_itl_budget_ms(50.0, 8193, 4096, false),
+        Some(100.0)
+    );
+    assert_eq!(
+        effective_itl_budget_ms(50.0, 16384, 4096, false),
+        Some(100.0)
+    );
+    assert_eq!(effective_itl_budget_ms(50.0, 16385, 4096, false), None);
+    // Overflow-safe saturating_mul on large budget_max.
+    assert_eq!(
+        effective_itl_budget_ms(50.0, usize::MAX, usize::MAX / 2, false),
+        Some(100.0)
+    );
     // Force holds base budget at any backlog.
     assert_eq!(effective_itl_budget_ms(50.0, 50000, 4096, true), Some(50.0));
 }
@@ -1812,6 +1838,7 @@ fn tenants_are_seated_round_robin_within_a_class() {
         waiting.push_back((job, now - std::time::Duration::from_millis(100 - i as u64)));
     }
     let mut seated = Vec::new();
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
     for _ in 0..7 {
         let mut slots: Vec<Option<Slot>> = (0..1).map(|_| None).collect();
         drain_waiting_session(
@@ -1828,6 +1855,7 @@ fn tenants_are_seated_round_robin_within_a_class() {
             &mut Retention::off(),
             None,
             &mut fair,
+            &policy,
         );
         seated.push(slots[0].as_ref().unwrap().prompt_ids.len());
     }
@@ -3811,6 +3839,7 @@ fn cached_speech_tail_uses_native_decode_at_serving_widths() {
             0,
             &mut Vec::new(),
             &crate::obs::Metrics::default(),
+            &crate::serve::policy::PolicyState::new(crate::serve::policy::objective()),
         )
         .is_none());
         assert!(completed.is_empty() && unified.is_empty());
@@ -4763,4 +4792,105 @@ fn no_flash_leaves_kv_writes_empty() {
     execset.run_reference_traced_reuse(&program, &pool, &mut obs, &mut streams);
 
     assert!(obs.kv_writes.is_empty());
+}
+
+#[test]
+fn prefix_reuse_gate_bypasses_zero_reuse_and_rearms_when_hits_return() {
+    let mut gate = PrefixReuseGate::new();
+    // Warmup (< 4,096 tokens): stays active by default.
+    assert!(gate.is_active(2_000, 0));
+    // Zero-reuse window (8,000 computed, 100 cached = 1.2% < 5%): bypasses prefix pressure.
+    assert!(!gate.is_active(8_000, 100));
+    // Roll past 32,768 tokens to reset window, then transition to prefix-heavy traffic (50% hit).
+    assert!(!gate.is_active(36_000, 100));
+    assert!(gate.is_active(38_500, 2_600));
+}
+
+#[test]
+fn prefix_reuse_gate_from_counters_ignores_historical_baseline() {
+    // Dispatcher recreation starts from cumulative server counters (e.g. 100k historical zero-reuse
+    // computed tokens) without immediately tripping zero-reuse before new traffic arrives.
+    let mut gate = PrefixReuseGate::from_counters(100_000, 0);
+    assert!(gate.is_active(102_000, 0));
+    // New window with 50% hit rate stays active despite historical 100k computed baseline.
+    assert!(gate.is_active(104_000, 4_000));
+    // Subsequent zero-reuse traffic (> 4,096 new tokens) still bypasses once delta hit rate < 5%.
+    let mut gate2 = PrefixReuseGate::from_counters(100_000, 50_000);
+    assert!(!gate2.is_active(106_000, 50_000));
+}
+
+#[test]
+fn codel_clears_on_capacity_one_and_idle_reset() {
+    let t0 = Instant::now();
+    let mut g = CodelQueueGuard::new(6_000.0);
+    // Capacity=1: 1 live + 1 queued => total_inflight=2 > 1 arms after 2s sojourn.
+    assert!(!g.update(t0, 8_000.0, 1, 1, 1, 1));
+    assert!(g.update(t0 + std::time::Duration::from_secs(2), 10_000.0, 1, 1, 1, 1));
+    // When both live and queued reach 0 (idle), update and reset both clear shedding.
+    assert!(!g.update(t0 + std::time::Duration::from_secs(3), 10_000.0, 0, 1, 0, 1));
+    assert!(!g.shedding);
+
+    // Re-arm and verify explicit reset() before parking clears shedding immediately.
+    assert!(!g.update(t0 + std::time::Duration::from_secs(4), 8_000.0, 1, 1, 1, 1));
+    assert!(g.update(t0 + std::time::Duration::from_secs(6), 10_000.0, 1, 1, 1, 1));
+    g.reset();
+    assert!(!g.shedding);
+}
+
+#[test]
+fn codel_requires_continuous_overload_before_shedding() {
+    let mut g = CodelQueueGuard::new(6_000.0);
+    let start = Instant::now();
+    let mut update = |seconds, wait| {
+        g.update(
+            start + std::time::Duration::from_secs(seconds),
+            wait,
+            120,
+            32,
+            32,
+            128,
+        )
+    };
+    assert!(!update(0, 6_500.0));
+    assert!(!update(1, 5_500.0));
+    assert!(!update(2, 6_500.0));
+    assert!(update(4, 8_500.0));
+    assert!(update(5, 5_500.0));
+}
+
+#[test]
+fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
+    let t0 = Instant::now();
+    let mut g = CodelQueueGuard::new(6_000.0);
+    // Arm past capacity (live=32, queued=120 => 152 > 128) for 2s sojourn.
+    assert!(!g.update(t0, 10_000.0, 120, 32, 32, 128));
+    assert!(g.update(
+        t0 + std::time::Duration::from_secs(2),
+        12_000.0,
+        120,
+        32,
+        32,
+        128
+    ));
+
+    // Crossing capacity by 1 request (live=31, queued=97 => 128 <= 128) while oldest_wait_ms is
+    // still 12s (> 0.75 * 6s) must NOT flap shedding off.
+    assert!(g.update(
+        t0 + std::time::Duration::from_secs(3),
+        12_000.0,
+        97,
+        32,
+        31,
+        128
+    ));
+
+    // Draining below 75% capacity (31 + 64 = 95 <= 96) clears shedding cleanly.
+    assert!(!g.update(
+        t0 + std::time::Duration::from_secs(4),
+        12_000.0,
+        64,
+        32,
+        31,
+        128
+    ));
 }

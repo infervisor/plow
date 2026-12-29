@@ -21,7 +21,7 @@ fn examples_dir() -> PathBuf {
 
 fn verify_opts(out: PathBuf) -> Options {
     Options {
-        no_tuning: false,
+        no_tuning: true,
         tuning_db: None,
         gpu: "H100 SXM5".into(),
         num_gpus: 1,

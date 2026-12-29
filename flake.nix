@@ -626,7 +626,9 @@
           lean = pkgs.mkShell {
             name = "plow-lean";
             inputsFrom = [ self.devShells.${system}.ci ];
-            packages = [ pkgs.elan ];
+            # The approved Linux verifier is built with Lean's bundled Clang.
+            # Nixpkgs patches fresh elan installs to use the host GCC instead.
+            packages = [ (pkgs.elan.overrideAttrs { patches = []; }) ];
           };
 
           default = pkgs.mkShell {

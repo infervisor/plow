@@ -13,7 +13,6 @@
 //! rung ladder, KV admission) cannot follow a per-tick class; they take the throughput side under
 //! `auto`, so capacity is reserved for every slot.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -96,11 +95,166 @@ pub fn throughput_k() -> u32 {
 /// deferred read to amortise its host turnaround; every AMD latency recipe ran K = 4.
 const AMD_LATENCY_K: u32 = 4;
 
-static CLASS: AtomicU8 = AtomicU8::new(0);
-static SWITCHES: AtomicU64 = AtomicU64::new(0);
-/// When the window last became narrow (ms since `EPOCH`), or `NOT_CALM`.
-static CALM_SINCE: AtomicU64 = AtomicU64::new(NOT_CALM);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Per-engine serving-objective state. Each mux loop owns its own instance so co-resident models
+/// (e.g. ASR + LLM + TTS) and DP ranks never cross-contaminate `Realtime`/`HighConcurrency` or
+/// prefill launch width.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyState {
+    objective: Objective,
+    observed: Class,
+    calm_since: u64,
+    switches: u64,
+    pf_wide: bool,
+    pf_calm_since: u64,
+    pf_switches: u64,
+}
+
+impl PolicyState {
+    pub fn new(objective: Objective) -> Self {
+        Self {
+            objective,
+            observed: Class::Realtime,
+            calm_since: NOT_CALM,
+            switches: 0,
+            pf_wide: false,
+            pf_calm_since: NOT_CALM,
+            pf_switches: 0,
+        }
+    }
+
+    /// The class in force: fixed by a pinned objective, observed under `auto`.
+    #[inline]
+    pub fn class(&self) -> Class {
+        class_for(
+            self.objective,
+            u8::from(self.observed == Class::HighConcurrency),
+        )
+    }
+
+    /// One tick's observation. A no-op unless the objective is `auto`; `true` when the class
+    /// switched.
+    pub fn observe(&mut self, load: Load) -> bool {
+        if self.objective != Objective::Auto {
+            return false;
+        }
+        let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        self.observe_at(now, load)
+    }
+
+    fn observe_at(&mut self, now: u64, load: Load) -> bool {
+        if self.objective != Objective::Auto {
+            return false;
+        }
+        let current = self.observed;
+        let (next, calm) = decide(current, self.calm_since, now, load);
+        self.calm_since = calm;
+        if next == current {
+            return false;
+        }
+        self.observed = next;
+        self.switches += 1;
+        tracing::info!(
+            from = ?current,
+            to = ?next,
+            width = load.width,
+            queued = load.queued,
+            kv_used = load.kv_used,
+            switches = self.switches,
+            "serve objective: class switched"
+        );
+        true
+    }
+
+    /// Whether prefill launches may use the full ladder: fixed by a pinned objective, observed
+    /// under `auto`.
+    #[inline]
+    pub fn wide_prefill(&self) -> bool {
+        match self.objective {
+            Objective::Latency => false,
+            Objective::Throughput => true,
+            Objective::Auto => self.pf_wide,
+        }
+    }
+
+    /// Prefill rows per launch while requests decode: the full ladder (`top`) when wide, else the
+    /// per-request cap (`request`), the widest launch one prompt fills alone.
+    #[inline]
+    pub fn prefill_launch_rows(&self, request: usize, top: usize) -> usize {
+        if self.wide_prefill() {
+            top
+        } else {
+            request.min(top)
+        }
+    }
+
+    /// One tick's prefill observation. A no-op unless the objective is `auto`; `true` when the
+    /// width switched.
+    pub fn observe_prefill(&mut self, load: PrefillLoad) -> bool {
+        if self.objective != Objective::Auto || load.top_rows == 0 {
+            return false;
+        }
+        let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        self.observe_prefill_at(now, load)
+    }
+
+    fn observe_prefill_at(&mut self, now: u64, load: PrefillLoad) -> bool {
+        if self.objective != Objective::Auto || load.top_rows == 0 {
+            return false;
+        }
+        let wide = self.pf_wide;
+        let (next, calm) = decide_prefill(wide, self.pf_calm_since, now, load);
+        self.pf_calm_since = calm;
+        if next == wide {
+            return false;
+        }
+        self.pf_wide = next;
+        self.pf_switches += 1;
+        tracing::info!(
+            wide = next,
+            overflow_rows = load.overflow_rows,
+            queued = load.queued,
+            top_rows = load.top_rows,
+            kv_used = load.kv_used,
+            switches = self.pf_switches,
+            "serve objective: prefill width switched"
+        );
+        true
+    }
+
+    /// Decode steps per host sync for rows the lookahead pipeline does not carry.
+    #[inline]
+    pub fn decode_k(&self, amd: bool, token_group: usize) -> u32 {
+        let pinned = crate::config::RuntimeConfig::get().nv.multistep;
+        pinned.unwrap_or_else(|| decode_k_for(self.class(), amd, token_group))
+    }
+
+    /// Queue-sized prefill packing: active in `Realtime`, disabled in `HighConcurrency`.
+    #[inline]
+    pub fn adaptive_packing(&self) -> bool {
+        self.class() == Class::Realtime
+    }
+
+    /// Cache-aware admission (`serve::mux::cache_first`): active in `HighConcurrency`.
+    #[inline]
+    pub fn cache_aware_admission(&self) -> bool {
+        self.class() == Class::HighConcurrency
+    }
+
+    /// The rung fast probe: active in `HighConcurrency`.
+    #[inline]
+    pub fn fast_probe(&self) -> bool {
+        self.class() == Class::HighConcurrency
+    }
+
+    /// Queue TTL override: throughput never sheds a waiting request (`0`); latency keeps the
+    /// SLO-derived TTL.
+    #[inline]
+    pub fn queue_ttl_ms(&self) -> Option<f64> {
+        (self.class() == Class::HighConcurrency).then_some(0.0)
+    }
+}
 
 /// One tick's signals.
 #[derive(Clone, Copy, Debug, Default)]
@@ -147,60 +301,12 @@ pub fn objective() -> Objective {
     crate::config::RuntimeConfig::get().objective
 }
 
-/// The class in force: fixed by a pinned objective, observed under `auto`.
-pub fn class() -> Class {
-    class_for(objective(), CLASS.load(Ordering::Relaxed))
-}
-
 fn class_for(objective: Objective, observed: u8) -> Class {
     match (objective, observed) {
         (Objective::Latency, _) | (Objective::Auto, 0) => Class::Realtime,
         _ => Class::HighConcurrency,
     }
 }
-
-/// One tick's observation. A no-op unless the objective is `auto`; `true` when the class
-/// switched.
-pub fn observe(load: Load) -> bool {
-    if objective() != Objective::Auto {
-        return false;
-    }
-    let current = class_for(Objective::Auto, CLASS.load(Ordering::Relaxed));
-    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let (next, calm) = decide(current, CALM_SINCE.load(Ordering::Relaxed), now, load);
-    CALM_SINCE.store(calm, Ordering::Relaxed);
-    if next == current {
-        return false;
-    }
-    CLASS.store(u8::from(next == Class::HighConcurrency), Ordering::Relaxed);
-    let switches = SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
-    tracing::info!(
-        from = ?current,
-        to = ?next,
-        width = load.width,
-        queued = load.queued,
-        kv_used = load.kv_used,
-        switches,
-        "serve objective: class switched"
-    );
-    true
-}
-
-/// Prefill launch width. A packed launch wider than the per-request cap only ever packs several
-/// prompts, and every prompt in it finishes when the whole launch does: E4B 1000/128 c64/c128 ran
-/// TTFT p50 108/117 ms at the 2048-row cap and 248/261 ms on the full ladder, for +1/+2% tok/s
-/// and -10% TTFT p99 (the cold burst).
-/// The decode width cannot pick it (c64 is throughput by width), and neither can the prompt rows
-/// already seated: widening on four top rungs of them let each closed-loop wave of returning
-/// requests (36K rows) re-enter wide and stay synchronized, TTFT p50 550/690 ms. The throughput
-/// signals are demand the slots cannot seat: a widest launch of prompt rows queued with every
-/// slot taken, or KV pressure. Wide enters at once and narrows after `CALM_MS` with no request
-/// waiting at all and KV under the band: a dwell of 0.5 s on "every slot taken" alone flipped 12
-/// times in 26 s of a 48 req/s overload as single slots freed and refilled.
-
-static PF_WIDE: AtomicU8 = AtomicU8::new(0);
-static PF_SWITCHES: AtomicU64 = AtomicU64::new(0);
-static PF_CALM_SINCE: AtomicU64 = AtomicU64::new(NOT_CALM);
 
 /// One tick's prefill signals.
 #[derive(Clone, Copy, Debug, Default)]
@@ -239,64 +345,6 @@ fn decide_prefill(wide: bool, calm_since: u64, now: u64, load: PrefillLoad) -> (
     }
 }
 
-/// Whether prefill launches may use the full ladder: fixed by a pinned objective, observed under
-/// `auto`.
-pub fn wide_prefill() -> bool {
-    match objective() {
-        Objective::Latency => false,
-        Objective::Throughput => true,
-        Objective::Auto => PF_WIDE.load(Ordering::Relaxed) != 0,
-    }
-}
-
-/// Prefill rows per launch while requests decode: the full ladder (`top`) when wide, else the
-/// per-request cap (`request`), the widest launch one prompt fills alone.
-pub fn prefill_launch_rows(request: usize, top: usize) -> usize {
-    if wide_prefill() {
-        top
-    } else {
-        request.min(top)
-    }
-}
-
-/// One tick's prefill observation. A no-op unless the objective is `auto`; `true` when the width
-/// switched.
-pub fn observe_prefill(load: PrefillLoad) -> bool {
-    if objective() != Objective::Auto || load.top_rows == 0 {
-        return false;
-    }
-    let wide = PF_WIDE.load(Ordering::Relaxed) != 0;
-    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let (next, calm) = decide_prefill(wide, PF_CALM_SINCE.load(Ordering::Relaxed), now, load);
-    PF_CALM_SINCE.store(calm, Ordering::Relaxed);
-    if next == wide {
-        return false;
-    }
-    PF_WIDE.store(u8::from(next), Ordering::Relaxed);
-    let switches = PF_SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
-    tracing::info!(
-        wide = next,
-        overflow_rows = load.overflow_rows,
-        queued = load.queued,
-        top_rows = load.top_rows,
-        kv_used = load.kv_used,
-        switches,
-        "serve objective: prefill width switched"
-    );
-    true
-}
-
-/// Decode steps per host sync for rows the lookahead pipeline does not carry.
-///
-/// `PLOW_MULTISTEP` pins it. Otherwise latency on CUDA runs one token group per sync: a chat
-/// model one token — the 12B and 26B realtime cells measured K > 1 as a pure wave artifact (p99
-/// ITL = K x TPOT, TTFT and TPOT level) — and a speech model one codec frame, the unit its client
-/// consumes. AMD latency runs `AMD_LATENCY_K`; throughput runs `THROUGHPUT_K`.
-pub fn decode_k(amd: bool, token_group: usize) -> u32 {
-    let pinned = crate::config::RuntimeConfig::get().nv.multistep;
-    pinned.unwrap_or_else(|| decode_k_for(class(), amd, token_group))
-}
-
 fn decode_k_for(class: Class, amd: bool, token_group: usize) -> u32 {
     match class {
         Class::Realtime if amd => AMD_LATENCY_K,
@@ -311,31 +359,6 @@ pub fn decode_k_capacity() -> u32 {
         .nv
         .multistep
         .unwrap_or_else(throughput_k)
-}
-
-/// Queue-sized prefill packing: the oldest prompt runs whole and later ones join only while that
-/// is cheaper. It wins when a few prompts arrive together and loses when the queue is deep enough
-/// that filling the launch matters more.
-pub fn adaptive_packing() -> bool {
-    class() == Class::Realtime
-}
-
-/// Cache-aware admission (`serve::mux::cache_first`): with requests waiting for a slot, seat
-/// first the one that attaches the most cached prefix rows. Under latency rules there is no
-/// standing queue to reorder.
-pub fn cache_aware_admission() -> bool {
-    class() == Class::HighConcurrency
-}
-
-/// The rung fast probe: a cold backlog tries the widest rung after one sample instead of four.
-pub fn fast_probe() -> bool {
-    class() == Class::HighConcurrency
-}
-
-/// Queue TTL override: throughput never sheds a waiting request (`0`); latency keeps the
-/// SLO-derived TTL, so a starved request is rejected rather than left to age.
-pub fn queue_ttl_ms() -> Option<f64> {
-    (class() == Class::HighConcurrency).then_some(0.0)
 }
 
 /// How co-resident models share a device. `--co-sched` pins it. One model per process has nothing
@@ -566,5 +589,24 @@ mod tests {
             assert_eq!(o.to_string().parse::<Objective>(), Ok(o));
         }
         assert!("realtime".parse::<Objective>().is_err());
+    }
+
+    #[test]
+    fn per_engine_policy_states_are_isolated() {
+        let mut tts = PolicyState::new(Objective::Auto);
+        let mut llm = PolicyState::new(Objective::Auto);
+
+        // Busy TTS enters HighConcurrency and wide prefill; co-resident idle LLM stays Realtime.
+        assert!(tts.observe_at(100, load(32, 8, 0.2)));
+        assert!(tts.observe_prefill_at(100, pf(8192, 8, 0.2)));
+        assert_eq!(tts.class(), Class::HighConcurrency);
+        assert!(tts.wide_prefill());
+        assert_eq!(llm.class(), Class::Realtime);
+        assert!(!llm.wide_prefill());
+
+        // Idle LLM ticks never reset or calm down busy TTS.
+        assert!(!llm.observe_at(100 + CALM_MS, load(1, 0, 0.0)));
+        assert_eq!(tts.class(), Class::HighConcurrency);
+        assert_eq!(llm.class(), Class::Realtime);
     }
 }

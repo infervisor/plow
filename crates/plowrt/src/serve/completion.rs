@@ -478,12 +478,10 @@ async fn completions_with(
                     Some("server_overloaded"),
                     None,
                 );
-                if crate::config::RuntimeConfig::get().shed_queue_depth > 0 {
-                    r.headers_mut().insert(
-                        axum::http::header::RETRY_AFTER,
-                        axum::http::HeaderValue::from_static("1"),
-                    );
-                }
+                r.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("1"),
+                );
                 r
             }
             crate::serve::mux::SubmitError::Closed(_) => crate::serve::api_error(

@@ -1827,14 +1827,16 @@ mod tests {
     fn real_fft_plan_matches_complex_fft() {
         for n in [10usize, 14, 16, 400, 512, 1024] {
             let plan = RealFftPlan::new(n).expect("even n");
-            let mut planner = FftPlanner::<f32>::new();
+            let mut planner = FftPlanner::<f64>::new();
             let full = planner.plan_fft_forward(n);
             let input: Vec<f32> = (0..n)
                 .map(|i| ((i as f32 * 0.137).sin() * 0.7 - (i as f32 * 0.041).cos() * 0.3))
                 .collect();
-            let mut full_buf: Vec<Complex32> =
-                input.iter().map(|&x| Complex32::new(x, 0.0)).collect();
-            let mut full_scratch = vec![Complex32::ZERO; full.get_inplace_scratch_len()];
+            let mut full_buf: Vec<Complex64> = input
+                .iter()
+                .map(|&x| Complex64::new(f64::from(x), 0.0))
+                .collect();
+            let mut full_scratch = vec![Complex64::ZERO; full.get_inplace_scratch_len()];
             full.process_with_scratch(&mut full_buf, &mut full_scratch);
             let mut half_buf: Vec<Complex64> = input
                 .chunks_exact(2)
@@ -1843,13 +1845,15 @@ mod tests {
             let mut rfft_scratch = vec![Complex64::ZERO; plan.scratch_len()];
             let mut power = vec![0.0f32; n / 2 + 1];
             plan.process_power(&mut half_buf, &mut rfft_scratch, &mut power);
-            let mut worst = 0.0f32;
             for k in 0..=n / 2 {
                 let want = full_buf[k].norm_sqr();
-                let diff = (power[k] - want).abs() / want.max(1.0);
-                worst = worst.max(diff);
+                let diff = (f64::from(power[k]) - want).abs();
+                assert!(
+                    diff <= f64::from(f32::EPSILON) * want.max(1.0),
+                    "n={n} bin={k}: {} vs {want}",
+                    power[k]
+                );
             }
-            assert!(worst < 2e-5, "n={n} max rel diff {worst}");
         }
     }
 

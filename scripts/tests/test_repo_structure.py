@@ -219,6 +219,127 @@ class RepoStructureTests(unittest.TestCase):
             f"Production recipes must never set PLOW_EMIT_REWRITE = \"0\": {bad_rewrite}",
         )
 
+    def test_host_scheduler_has_no_global_mutable_policy_state(self):
+        policy = (ROOT / "crates" / "plowrt" / "src" / "serve" / "policy.rs").read_text()
+        bad = [
+            name
+            for name in ("CLASS", "CALM_SINCE", "PF_WIDE", "PF_CALM_SINCE")
+            if re.search(rf"\bstatic\s+{name}\b", policy)
+        ]
+        self.assertEqual(
+            bad,
+            [],
+            "serve/policy.rs must keep per-engine PolicyState, not global mutable statics: "
+            + ", ".join(bad),
+        )
+
+    def test_host_scheduler_production_serve_uses_wall_clock_decide_at(self):
+        serve_dir = ROOT / "crates" / "plowrt" / "src" / "serve"
+        violations = []
+        for p in sorted(serve_dir.rglob("*.rs")):
+            if p.name == "tests.rs" or p.name.endswith("_tests.rs"):
+                continue
+            text = p.read_text()
+            prod = text.split("#[cfg(test)]", 1)[0]
+            if re.search(r"\.decide\s*\(\s*RungLoad\b", prod):
+                violations.append(p.relative_to(ROOT).as_posix())
+        self.assertEqual(
+            violations,
+            [],
+            "Production serve code must call RungController::decide_at(load, dt_ms), "
+            "not tick-only decide(load): " + ", ".join(violations),
+        )
+
+    def test_host_scheduler_lean_ci_wiring(self):
+        lean_ci = (ROOT / "scripts" / "lean_correctness_ci.sh").read_text()
+        for required in (
+            "sched::sim_tests::dst_real_budget_outputs_satisfy_lean_kv_budget_contract",
+            "sched::sim_tests::dst_real_rung_controller_traces_satisfy_lean_mux_sched_contract",
+        ):
+            self.assertIn(
+                required,
+                lean_ci,
+                f"scripts/lean_correctness_ci.sh missing real-producer scheduler Lean test `{required}`",
+            )
+
+    def test_retired_scheduler_knobs_stay_retired(self):
+        retired_suffixes = (
+            "DECODE_ELASTIC_RUNG",
+            "DECODE_ELASTIC_WAIT_MS",
+            "SHED_QUEUE_DEPTH",
+            "KV_RESERVE_OUTPUT_TOKENS",
+            "KV_SOFT_RESERVE_OUTPUT_TOKENS",
+        )
+        knob_spec = (ROOT / "crates" / "plowrt" / "src" / "knob_spec.rs").read_text()
+        config_rs = (ROOT / "crates" / "plowrt" / "src" / "config.rs").read_text()
+        for suffix in retired_suffixes:
+            env_name = "PLOW_" + suffix
+            self.assertIn(
+                f'"{env_name}"',
+                knob_spec,
+                f"Retired scheduler knob {env_name} must remain listed in RETIRED_ENV",
+            )
+            self.assertIsNone(
+                re.search(rf'KnobSpec::new\([^;\n]*"{env_name}"', knob_spec),
+                f"Retired scheduler knob {env_name} must not be re-registered in knob_spec.rs",
+            )
+            self.assertNotIn(
+                f'"{env_name}"',
+                config_rs,
+                f"Retired scheduler knob {env_name} must not reappear in config.rs",
+            )
+
+    def test_host_scheduler_shared_pressure_and_step_primitives(self):
+        mem_mod = (ROOT / "crates" / "plowrt" / "src" / "memory" / "mod.rs").read_text()
+        kv_store = (ROOT / "crates" / "plowrt" / "src" / "memory" / "kv_store.rs").read_text()
+        vmm = (ROOT / "crates" / "plowrt" / "src" / "memory" / "vmm.rs").read_text()
+        self.assertIn("struct ChurnPressure", mem_mod)
+        for name, text in (("kv_store.rs", kv_store), ("vmm.rs", vmm)):
+            self.assertIn(
+                "ChurnPressure",
+                text,
+                f"crates/plowrt/src/memory/{name} must use shared memory::ChurnPressure for backend parity",
+            )
+            self.assertNotIn(
+                "struct PressureWindow",
+                text,
+                f"crates/plowrt/src/memory/{name} must not duplicate ChurnPressure as PressureWindow",
+            )
+
+        tick_cost = (ROOT / "crates" / "plowrt" / "src" / "sched" / "tick_cost.rs").read_text()
+        slo = (ROOT / "crates" / "plowrt" / "src" / "sched" / "slo.rs").read_text()
+        self.assertIn("pub struct TickCost", tick_cost)
+        for shared in (
+            "effective_prefill_budget",
+            "candidate_order_key",
+            "isolated_launch",
+        ):
+            self.assertIn(
+                shared,
+                slo,
+                f"crates/plowrt/src/sched/slo.rs must delegate to shared step::{shared}",
+            )
+
+        mux_rs = (ROOT / "crates" / "plowrt" / "src" / "serve" / "mux.rs").read_text()
+        self.assertIn(
+            "codel.reset()",
+            mux_rs,
+            "crates/plowrt/src/serve/mux.rs must reset CoDel guard before parking idle",
+        )
+        self.assertIn(
+            "overload_shed.swap(false",
+            mux_rs,
+            "crates/plowrt/src/serve/mux.rs must clear overload_shed atomic before parking idle",
+        )
+        shared_pfx = (
+            ROOT / "crates" / "plowrt" / "src" / "exec" / "amd" / "shared_prefix.rs"
+        ).read_text()
+        self.assertIn(
+            "with_siblings",
+            shared_pfx,
+            "crates/plowrt/src/exec/amd/shared_prefix.rs must aggregate sibling VMM pools in prefix_probe()",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

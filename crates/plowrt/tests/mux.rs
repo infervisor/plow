@@ -285,13 +285,11 @@ async fn address_space_resolves_kv_layer_bases_from_manifest() {
     assert_eq!(by_name, bases[0]);
 }
 
-/// KV OOM: the arena is sized for one slot's footprint; a burst of 4 concurrent
-/// requests must see the excess admissions rejected with an Oom error (not
-/// silently held).
+/// A second request must get OOM while the first holds the entire KV arena.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kv_oom_sheds_excess_requests() {
     use plowrt::serve::mux::{Job, MuxConfig};
-    use plowrt::serve::stream::{channel, StreamChunk};
+    use plowrt::serve::stream::StreamChunk;
     use plowrt::RuntimeError;
 
     let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -318,12 +316,10 @@ async fn kv_oom_sheds_excess_requests() {
         },
     );
 
-    // Submit two jobs back-to-back, each holding on to its receiver so KV
-    // stays allocated. Only one should get admitted; the second must Oom.
-    let mut receivers = Vec::new();
-    let mut oom_seen = false;
-    for i in 0..2 {
-        let (tx, mut rx) = channel();
+    // One channel entry is reserved for the terminal. Reading only the first
+    // token parks the four-token request before it can release its KV.
+    let submit = |i: usize| {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
         let job = Job {
             prompt_ids: format!("hi {i}").bytes().map(u32::from).collect(),
             gen: plowrt::serve::GenParams {
@@ -335,22 +331,19 @@ async fn kv_oom_sheds_excess_requests() {
             opts: Default::default(),
         };
         assert!(m.submit(job).is_ok());
-        // Peek at the very first chunk to distinguish admit vs OOM.
-        let first = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await;
-        match first {
-            Ok(Some(StreamChunk::Err(RuntimeError::Oom(_)))) => {
-                oom_seen = true;
-            }
-            Ok(Some(StreamChunk::Token { .. })) => {
-                receivers.push(rx);
-            }
-            other => panic!("unexpected first chunk from request {i}: {other:?}"),
-        }
-    }
-    assert!(
-        oom_seen,
-        "kv arena exhaustion should have rejected the second request"
-    );
+        rx
+    };
+    let timeout = std::time::Duration::from_secs(2);
+    let mut first = submit(0);
+    assert!(matches!(
+        tokio::time::timeout(timeout, first.recv()).await.unwrap(),
+        Some(StreamChunk::Token { .. })
+    ));
+    let mut second = submit(1);
+    assert!(matches!(
+        tokio::time::timeout(timeout, second.recv()).await.unwrap(),
+        Some(StreamChunk::Err(RuntimeError::Oom(_)))
+    ));
 }
 
 /// Dropping the client mid-stream must free the slot: the mux notices its
