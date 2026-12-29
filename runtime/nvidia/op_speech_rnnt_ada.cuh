@@ -1780,9 +1780,12 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_body(
     }
 }
 
+#if PLOW_SPEECH_ADA_F32
 /* High-intensity BM=64, BN=128, BK=32 (WM=2, WN=4 -> MT=2, NT=4) 3xBF16 Tensor Core FP32
  * fused RNNT joint+argmax. Streams ReLU(enc+pred) and W_out (F32) through 48 KB double-buffered
- * XOR-swizzled SMEM with zero bank conflicts, ~20 TF/s sustained, and register argmax. */
+ * XOR-swizzled SMEM with zero bank conflicts, ~20 TF/s sustained, and register argmax.
+ * Built only with the FP32 Ada kernels: it uses their `sp_f32_*` helpers
+ * (op_speech_ada_f32.cuh), which a BF16, FP8 or Q8 object does not include. */
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_big(
     void* __restrict__ out_ptr, const float* __restrict__ encoder,
     const float* __restrict__ predictor, const unsigned* __restrict__ row_index,
@@ -2035,6 +2038,7 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_big(
         __syncthreads();
     }
 }
+#endif /* PLOW_SPEECH_ADA_F32 */
 
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
@@ -2055,11 +2059,16 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_ada(
     const unsigned* row_slot = (const unsigned*)T[in->t[4]];
     const float* w_out = (const float*)T[in->t[5]];
     const float* b_out = (const float*)T[in->t[6]];
+#if PLOW_SPEECH_ADA_F32
     if (rows > 16u && K <= 640u && (K & 31u) == 0u) {
         sp_rnnt_joint_argmax_part_f32_big(out_ptr, encoder, predictor, row_index, row_slot,
                                           w_out, b_out, rows, V, K, n_splits, enc_rows, slots,
                                           is_dyn, slice, nblk, arena);
-    } else {
+    } else
+#endif
+    {
+        /* Strict FP32, any row count: the only F32 joint in an object built without the FP32
+         * Ada kernels. */
         sp_rnnt_joint_argmax_part_f32_body<16>(out_ptr, encoder, predictor, row_index, row_slot,
                                                w_out, b_out, rows, V, K, n_splits, enc_rows, slots,
                                                is_dyn, slice, nblk, arena);
