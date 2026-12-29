@@ -243,6 +243,7 @@ fn an_absent_or_unknown_gpu_falls_back_to_the_arch_not_to_gfx950() {
 fn the_tuning_cell_follows_the_target_and_matches_the_campaign_writer() {
     for (gpu, want) in [
         ("MI300X", "amd/gfx942/mi300x"),
+        ("MI325X", "amd/gfx942/mi325x"),
         ("MI350X", tunedb::GFX950_CELL),
     ] {
         set_amd_target(gpu);
@@ -253,6 +254,19 @@ fn the_tuning_cell_follows_the_target_and_matches_the_campaign_writer() {
             "{gpu}: reader and campaign writer must resolve the same cell"
         );
     }
+}
+
+#[test]
+fn gfx942_gemm_measurements_follow_sku_switches() {
+    let measurements = |gpu| {
+        set_amd_target(gpu);
+        super::gfx950_gemm_measurements()
+    };
+    let mi300 = measurements("MI300X");
+    let mi325 = measurements("MI325X");
+    assert!(!std::ptr::eq(mi300, mi325));
+    assert!(std::ptr::eq(mi300, measurements("MI300X")));
+    assert!(std::ptr::eq(mi325, measurements("MI325X")));
 }
 
 /// THE EMITTER FOLLOWS `--gpu`, and the tile it picks is one the part can actually hold.
