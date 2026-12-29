@@ -17,7 +17,7 @@ The host scheduler decomposes into four timescales, each owned by a dedicated ab
 | **Load time** | `GpuMemoryBudget` | [`crates/plowrt/src/memory/budget.rs`](../../crates/plowrt/src/memory/budget.rs) | Partitions post-load device memory into static, nominal working-set, prefix-cache, and burst tiers; derives `auto_nominal_slots`. |
 | **Seconds** | `RungController`, `PressureGuard`, `ItlTracker` | [`crates/plowrt/src/sched/rungs.rs`](../../crates/plowrt/src/sched/rungs.rs) | Selects `admission_limit` over the compiled `DecodeRungs` ladder under wall-clock dwell/cooldown and memory/ITL pressure. |
 | **Seconds** | `PolicyState` | [`crates/plowrt/src/serve/policy.rs`](../../crates/plowrt/src/serve/policy.rs) | Per-engine `Realtime` / `HighConcurrency` objective class and prefill launch-width state machine (no process-global cross-talk). |
-| **Seconds** | `CodelQueueGuard` | [`crates/plowrt/src/serve/mux/admission.rs`](../../crates/plowrt/src/serve/mux/admission.rs) | Open-loop queue-sojourn overload shedding (`HTTP 429` + `Retry-After: 1`). |
+| **Seconds** | `BurstPacer`, `CodelQueueGuard` | [`crates/plowrt/src/serve/mux/admission.rs`](../../crates/plowrt/src/serve/mux/admission.rs) | Paced admission, replica overflow and sustained overload protection. |
 | **Per tick** | `sched::step::plan`, `sched::slo`, `sched::tick_cost`, `KvBudget`, `FairQueue` | [`crates/plowrt/src/sched/step.rs`](../../crates/plowrt/src/sched/step.rs), [`slo.rs`](../../crates/plowrt/src/sched/slo.rs), [`tick_cost.rs`](../../crates/plowrt/src/sched/tick_cost.rs), [`admission.rs`](../../crates/plowrt/src/sched/admission.rs), [`prefill.rs`](../../crates/plowrt/src/sched/prefill.rs) | Decode-first token budgeting, online tick cost estimation, SRPF prefill packing, span admission, and hard KV budgeting. |
 | **Multi-engine** | `DeviceTurn` (`CoSched`), DP router | [`crates/plowrt/src/serve/cosched.rs`](../../crates/plowrt/src/serve/cosched.rs), [`dp.rs`](../../crates/plowrt/src/serve/dp.rs) | Co-resident device turn arbitration (`Free` / `Rr` / `Deadline`) and per-rank load export (`kv_used_milli`, extent). |
 | **Verification** | DST + Lean 4 contracts | [`crates/plowrt/src/sched/sim_tests.rs`](../../crates/plowrt/src/sched/sim_tests.rs), [`lean-plow/Plow/MuxSched.lean`](../../lean-plow/Plow/MuxSched.lean), [`lean-plow/Plow/KvBudget.lean`](../../lean-plow/Plow/KvBudget.lean) | Closed-loop chaos simulation and formal contract checks (`kv_budget.v1`, `mux_sched.v1`, `kv_tier_trace.v1`). |
@@ -30,13 +30,15 @@ Each loaded engine runs an independent multiplexer loop (`crates/plowrt/src/serv
 
 ```mermaid
 flowchart TD
-    ING["Ingress (HTTP / UDS)"] --> CODEL{"CodelQueueGuard<br/>live + queued > capacity<br/>& sojourn >= 2s?"}
-    CODEL -->|yes| SHED["HTTP 429 + Retry-After: 1"]
+    ING["Ingress (HTTP / UDS)"] --> CODEL{"Rank at ingress limit?"}
+    CODEL -->|yes| ROUTE{"Another eligible rank?"}
+    ROUTE -->|yes| ING
+    ROUTE -->|no| SHED["HTTP 429 + Retry-After: 1"]
     CODEL -->|no| WAIT["Waiting Queue<br/>(FairQueue + cache_first + KvBudget)"]
 
     WAIT --> OBS["Per-Tick Signals<br/>occupied_extent, queued, oldest_wait_ms,<br/>kv_used, prefix_pressure, ItlTracker"]
     OBS --> POL["Per-Engine PolicyState<br/>Realtime <-> HighConcurrency"]
-    OBS --> RC["RungController::decide_at<br/>5-phase admission_limit"]
+    OBS --> RC["RungController::decide_with_burst<br/>5-phase admission_limit"]
 
     POL --> PLAN["sched::step::plan<br/>Decode-first + SRPF prefill packing<br/>+ unified token-batch riders"]
     RC -->|admission_limit| WAIT
@@ -160,9 +162,15 @@ Each tick budgets one unified row count via shared primitives (`effective_prefil
 4. **Online tick cost model and SLO planning (`sched::tick_cost`, `sched::slo`)**: online RLS launch/decode cost estimation (`TickCost`) and per-class upper-quantile error margins (`Quantile`) are isolated in `sched::tick_cost`, while `sched::slo::plan_tick` applies millisecond TBT/TTFT budgeting and EDF ordering directly over `sched::step`'s budget and candidate primitives.
 5. **Decode EWMA hygiene**: ticks that executed prefill are excluded from decode `RungStat::service_ms` (`service_sample`).
 
-### 5.4 Open-Loop CoDel Backpressure (`CodelQueueGuard`)
+### 5.4 Open-loop backpressure
 
-When `max_queued_requests == 0`, `CodelQueueGuard` sheds excess arrivals with `HTTP 429` + `Retry-After: 1` only when `queued >= admission_limit.max(1)`, `live + queued > capacity`, and `oldest_wait_ms >= max(24 * slo_ms, 6000 ms)` continuously for `2 s`. Shedding clears with `0.75×` hysteresis on both wait (`< 0.75 * target_ms`) and in-flight capacity (`live + queued <= 0.75 * capacity`, or `queued < admission_limit`), preventing 1-request boundary flapping while guaranteeing closed-loop workloads (`c <= capacity`) never experience false shedding.
+With automatic queue sizing, a hybrid engine running the automatic objective can pace new requests when live plus queued demand exceeds compiled capacity. This requires a memory-derived nominal rung and a nonzero, unforced prefill ITL budget. Explicit latency targets and disaggregated prefill/decode keep their existing controls.
+
+* Every two seconds, `BurstPacer` estimates how many requests can finish during the remaining first-token budget. It reserves at least 600 ms of 1 s for prefill, using the engine's p90 prefill time if higher. The queue allows one to five waiters plus vacant seats. Existing requests drain normally. A full rank returns the job to the data-parallel router to try another eligible rank before responding with HTTP 429.
+* The controller probes one higher elastic rung after measuring completions, then requires more than 3% improvement to probe again. A drop above 10% requests a retreat. Memory, dwell and cooldown still apply. The decode gap EWMA blocks expansion above 100 ms and permits contraction below nominal above 120 ms. These thresholds guide admission and do not guarantee latency percentiles.
+* After two seconds without excess waiters or shedding, the normal limits return. An idle engine resets immediately.
+
+For other automatic queues, `CodelQueueGuard` sheds excess arrivals with `HTTP 429` + `Retry-After: 1` only when `queued >= admission_limit.max(1)`, `live + queued > capacity`, and `oldest_wait_ms >= max(24 * slo_ms, 6000 ms)` continuously for `2 s`. Shedding clears with `0.75×` hysteresis on both wait (`< 0.75 * target_ms`) and in-flight capacity (`live + queued <= 0.75 * capacity`, or `queued < admission_limit`), preventing 1-request boundary flapping while guaranteeing closed-loop workloads (`c <= capacity`) never experience false shedding.
 
 ---
 

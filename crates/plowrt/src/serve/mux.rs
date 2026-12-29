@@ -52,7 +52,7 @@ use crate::obs::Metrics;
 use crate::sched::admission::LoadEstimator;
 use crate::sched::batching::{cold_start_hold_ms, select_bucket};
 use crate::sched::multistep::MultiStep;
-use crate::sched::rungs::{DecodeRungs, RungController, RungLoad};
+use crate::sched::rungs::{BurstStep, DecodeRungs, RungController, RungLoad};
 use crate::serve::session::{Retention, Seat, SessionTicket};
 use crate::serve::stream::{ChunkSender, FinishReason, SpeechFrame, StreamChunk};
 
@@ -789,8 +789,8 @@ pub struct ModelMux {
     mapped_rows: bool,
     /// True only when the engine supports static slot-prefix resume (session `row_keys` needed).
     slot_resume_supported: bool,
-    /// Armed by the dispatcher's CoDel sustained-sojourn guard under prolonged queue overload.
-    overload_shed: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-rank queue credits. Zero closes ingress under CoDel, MAX removes the soft limit.
+    ingress_limit: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Channel room past [`ModelMux::queue_cap`] jobs, for control messages.
@@ -1000,18 +1000,11 @@ impl ModelMux {
         self.submit_arrived(job, arrived, None)
     }
 
-    /// Automatic CoDel sustained-sojourn backpressure: when the standing queue has stayed deeply
-    /// overloaded, shed excess arrivals with HTTP 429 + `Retry-After: 1` so a load balancer can
-    /// spill them and in-flight requests keep healthy TTFT and prefix-cache hits.
-    fn overload_shedding(&self, is_import: bool) -> bool {
-        !is_import && self.overload_shed.load(Ordering::Relaxed)
-    }
-
     /// Counts one request against [`Self::queue_cap`]; `false` (nothing counted) when it is full.
-    fn reserve_queue(&self) -> bool {
+    fn reserve_queue(&self, limit: usize) -> bool {
         let queued = &self.metrics.queued_requests;
         let mut n = queued.load(Ordering::Relaxed);
-        while n < self.queue_cap as u64 {
+        while n < self.queue_cap.min(limit) as u64 {
             match queued.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return true,
                 Err(now) => n = now,
@@ -1030,13 +1023,16 @@ impl ModelMux {
         if job.opts.import.is_none() {
             Metrics::inc(&self.metrics.requests);
         }
-        if self.overload_shedding(job.opts.import.is_some()) {
+        let limit = if job.opts.import.is_some() {
+            usize::MAX
+        } else {
+            self.ingress_limit.load(Ordering::Relaxed)
+        };
+        if !self.reserve_queue(limit) {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
-            Metrics::inc(&self.metrics.shed_queue);
-            return Err(SubmitError::Full(job));
-        }
-        if !self.reserve_queue() {
-            crate::serve::pd::refuse(&job, &self.metrics.rejected);
+            if limit < self.queue_cap {
+                Metrics::inc(&self.metrics.shed_queue);
+            }
             return Err(if self.tx.is_closed() {
                 SubmitError::Closed(job)
             } else {
@@ -1093,8 +1089,9 @@ impl ModelMux {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             return Err(SubmitError::Closed(job));
         }
-        if (job.opts.export.is_some() || job.opts.import.is_some())
-            && self.overload_shedding(job.opts.import.is_some())
+        if job.opts.export.is_some()
+            && job.opts.import.is_none()
+            && self.ingress_limit.load(Ordering::Relaxed) == 0
         {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             Metrics::inc(&self.metrics.shed_queue);
@@ -1106,7 +1103,7 @@ impl ModelMux {
                 crate::serve::pd::refuse(&job, &self.metrics.rejected);
                 return Err(SubmitError::Closed(job));
             }
-            if self.reserve_queue() {
+            if self.reserve_queue(usize::MAX) {
                 let urgent = job.opts.class != JobClass::Bulk;
                 trace_arrival(&job, arrived);
                 match self.tx.try_send(MuxMsg::Job(job, arrived)) {
@@ -1474,8 +1471,17 @@ fn spawn_scoped(
         cfg.max_queued_requests
     };
     let auto_codel = cfg.max_queued_requests == 0;
-    let overload_shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let overload_shed_handle = Arc::clone(&overload_shed);
+    let adaptive = auto_codel
+        && auto_nominal_rung.is_some()
+        && rt_cfg.objective == crate::serve::policy::Objective::Auto
+        && !rt_cfg.slo_targets().active()
+        && rt_cfg.pf_itl_budget_ms > 0
+        && !rt_cfg.pf_itl_force
+        && !state
+            .dp_rank(&slug)
+            .is_some_and(|(set, _)| set.pd.is_some());
+    let ingress_limit = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let ingress_limit_handle = Arc::clone(&ingress_limit);
     let (tx, mut rx) = mpsc::channel::<MuxMsg>(ingress_capacity + CONTROL_SLACK);
     tracing::info!(%slug, capacity, ingress_capacity, "mux capacity resolved");
     metrics
@@ -1651,6 +1657,7 @@ fn spawn_scoped(
             metrics.serving.prompt_computed.load(Ordering::Relaxed),
             metrics.serving.prompt_cached.load(Ordering::Relaxed),
         );
+        let mut pacer: Option<BurstPacer> = None;
         let mut codel = CodelQueueGuard::new((cfg.slo_ms * 24.0).max(6_000.0));
         let mut host_window = crate::obs::host::Window::default();
         let mut host_last_return: Option<Instant> = None;
@@ -1833,7 +1840,8 @@ fn spawn_scoped(
                 // completed right before parking, HTTP ingress would otherwise reject every
                 // subsequent arrival with 429 indefinitely while the dispatcher sleeps.
                 codel.reset();
-                if overload_shed.swap(false, Ordering::Relaxed) {
+                pacer = None;
+                if ingress_limit.swap(usize::MAX, Ordering::Relaxed) == 0 {
                     tracing::info!(
                         shedding = false,
                         oldest_wait_ms = 0u64,
@@ -1981,7 +1989,19 @@ fn spawn_scoped(
                     .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1e3)
                     .unwrap_or(25.0)
                     .max(1.0);
-                let decision = controller.decide_at(
+                // Protect closed-loop workloads up to compiled capacity. Once overloaded,
+                // use actual completions instead of cycling between all-open and all-closed.
+                if adaptive && pacer.is_none() && n.saturating_add(queued) > capacity {
+                    pacer = Some(BurstPacer::new(now, &metrics, before));
+                }
+                let burst = pacer
+                    .as_mut()
+                    .and_then(|p| p.observe(now, &metrics, before, queued));
+                if burst.is_none() && pacer.is_some() {
+                    pacer = None;
+                    ingress_limit.store(usize::MAX, Ordering::Relaxed);
+                }
+                let decision = controller.decide_with_burst(
                     RungLoad {
                         occupied_extent,
                         queued,
@@ -1995,6 +2015,7 @@ fn spawn_scoped(
                         itl_target_ms,
                     },
                     dt_ms,
+                    burst,
                 );
                 let admission = controller.admission_limit();
                 metrics
@@ -2022,7 +2043,7 @@ fn spawn_scoped(
                     .store(capacity as u64, Ordering::Relaxed);
                 capacity
             };
-            if auto_codel {
+            if auto_codel && pacer.is_none() {
                 let now = Instant::now();
                 let oldest_wait_ms = waiting
                     .front()
@@ -2039,7 +2060,7 @@ fn spawn_scoped(
                     capacity,
                 );
                 if now_shed != prev_shed {
-                    overload_shed.store(now_shed, Ordering::Relaxed);
+                    ingress_limit.store(if now_shed { 0 } else { usize::MAX }, Ordering::Relaxed);
                     tracing::info!(
                         shedding = now_shed,
                         oldest_wait_ms = oldest_wait_ms.round() as u64,
@@ -2215,6 +2236,12 @@ fn spawn_scoped(
             }
 
             let live = slots.iter().filter(|s| s.is_some()).count();
+            if let Some(p) = pacer.as_ref() {
+                ingress_limit.store(
+                    p.limit(admission_limit.saturating_sub(live)),
+                    Ordering::Relaxed,
+                );
+            }
             if live == 0 {
                 if !waiting.is_empty() {
                     turn.release();
@@ -2763,7 +2790,7 @@ fn spawn_scoped(
         prefix_block_rows,
         mapped_rows,
         slot_resume_supported: resume_supported,
-        overload_shed: overload_shed_handle,
+        ingress_limit: ingress_limit_handle,
     }
 }
 
@@ -2836,7 +2863,7 @@ pub(crate) fn scripted_mux(
         prefix_block_rows: 0,
         mapped_rows: false,
         slot_resume_supported: false,
-        overload_shed: Arc::default(),
+        ingress_limit: Arc::new(usize::MAX.into()),
     }
 }
 

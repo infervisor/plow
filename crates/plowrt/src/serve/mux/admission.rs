@@ -1144,6 +1144,90 @@ pub(super) fn live_kv_rows(slots: &[Option<Slot>]) -> impl Iterator<Item = SlotH
     slots.iter().filter_map(|s| s.as_ref()?.kv)
 }
 
+/// Once demand exceeds the entire engine, meter ingress in units of completed
+/// requests. Seating one waiter returns one credit, even under continuous load.
+pub(super) struct BurstPacer {
+    since: Instant,
+    last_pressure: Instant,
+    shed: u64,
+    completed: u64,
+    width: usize,
+    previous_rate: Option<f64>,
+    queue: usize,
+    step: BurstStep,
+}
+
+impl BurstPacer {
+    fn completions(metrics: &Metrics) -> u64 {
+        let [stop, length] = &metrics.serving.success;
+        stop.load(Ordering::Relaxed)
+            .saturating_add(length.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn new(now: Instant, metrics: &Metrics, width: usize) -> Self {
+        Self {
+            since: now,
+            last_pressure: now,
+            completed: Self::completions(metrics),
+            shed: metrics.shed_queue.load(Ordering::Relaxed),
+            width,
+            previous_rate: None,
+            queue: 1,
+            step: BurstStep::Hold,
+        }
+    }
+
+    pub(super) fn limit(&self, free: usize) -> usize {
+        free.saturating_add(self.queue)
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        now: Instant,
+        metrics: &Metrics,
+        width: usize,
+        queued: usize,
+    ) -> Option<BurstStep> {
+        let shed = metrics.shed_queue.load(Ordering::Relaxed);
+        if shed != self.shed || queued > self.queue {
+            self.last_pressure = now;
+            self.shed = shed;
+        } else if now.saturating_duration_since(self.last_pressure).as_secs() >= 2 {
+            return None;
+        }
+
+        // Never attribute completions from a previous width to a new probe.
+        if self.width != width {
+            if self.width > width {
+                self.previous_rate = None;
+            }
+            self.width = width;
+            self.since = now;
+            self.completed = Self::completions(metrics);
+            self.step = BurstStep::Hold;
+        }
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
+        if elapsed >= 2.0 {
+            let total = Self::completions(metrics);
+            let rate = total.saturating_sub(self.completed) as f64 / elapsed;
+            self.since = now;
+            self.completed = total;
+            // Leave at least 600 ms of a 1 s TTFT budget for prefill.
+            let prefill = metrics.serving.prefill.quantile_ms(90).unwrap_or(600.0);
+            let wait_ms = (1000.0 - prefill).clamp(0.0, 400.0);
+            self.queue = ((rate * wait_ms / 1000.0) as usize).clamp(1, 5);
+            self.step = match self.previous_rate {
+                Some(prev) if rate < prev * 0.9 => BurstStep::Retreat,
+                Some(prev) if rate <= prev * 1.03 => BurstStep::Hold,
+                _ if rate > 0.0 => BurstStep::Probe,
+                _ => BurstStep::Hold,
+            };
+            self.previous_rate = Some(rate);
+        }
+        Some(self.step)
+    }
+}
+
 /// CoDel-style sustained queue-sojourn backpressure: trips only when the standing queue head has
 /// waited >= `target_ms` continuously for `sojourn` with at least one full batch queued, and
 /// clears with 25% hysteresis once wait drops below `0.75 * target_ms` or queue drains.

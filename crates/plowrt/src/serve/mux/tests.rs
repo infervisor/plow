@@ -857,10 +857,89 @@ fn queued_test_mux(metrics: Arc<Metrics>, capacity: usize) -> (ModelMux, mpsc::R
             prefix_block_rows: 0,
             mapped_rows: false,
             slot_resume_supported: false,
-            overload_shed: Arc::default(),
+            ingress_limit: Arc::new(usize::MAX.into()),
         },
         rx,
     )
+}
+
+#[test]
+fn paced_queue_tracks_completions_prefill_and_recovery() {
+    use BurstStep::*;
+    let metrics = Metrics::default();
+    let now = Instant::now();
+    let at = |s| now + std::time::Duration::from_secs(s);
+    let mut p = BurstPacer::new(now, &metrics, 32);
+    assert_eq!(p.limit(3), 4);
+    metrics.serving.success[0].store(30, Ordering::Relaxed);
+    assert_eq!(p.observe(at(1), &metrics, 32, 10), Some(Hold));
+    assert_eq!(p.observe(at(2), &metrics, 32, 10), Some(Probe));
+    assert_eq!(p.limit(0), 5);
+    assert_eq!(p.observe(at(2), &metrics, 48, 10), Some(Hold));
+    metrics.serving.success[1].store(20, Ordering::Relaxed);
+    metrics
+        .serving
+        .prefill
+        .duration(std::time::Duration::from_secs(1));
+    assert_eq!(p.observe(at(4), &metrics, 48, 10), Some(Retreat));
+    assert_eq!(p.limit(0), 1);
+    metrics.shed_queue.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(p.observe(at(6), &metrics, 32, 0), Some(Hold));
+    assert_eq!(p.observe(at(8), &metrics, 32, 0), None);
+}
+
+#[test]
+fn paced_queue_returns_one_credit_per_seat() {
+    let metrics = Arc::new(Metrics::default());
+    let (mux, mut rx) = queued_test_mux(metrics.clone(), 10);
+    mux.ingress_limit.store(2, Ordering::Relaxed);
+    assert!(mux.submit(test_job()).is_ok());
+    assert!(mux.submit(test_job()).is_ok());
+    assert!(matches!(mux.submit(test_job()), Err(SubmitError::Full(_))));
+    assert_eq!(mux.pending(), 2);
+    note_dequeued(&rx.try_recv().unwrap(), &metrics);
+    assert!(mux.submit(test_job()).is_ok());
+    assert!(matches!(mux.submit(test_job()), Err(SubmitError::Full(_))));
+    assert_eq!(metrics.shed_queue.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn paced_overflow_retries_once_per_rank() {
+    use crate::serve::dp::{DpRouter, DpSet, RouteCfg};
+    let backend = Arc::new(crate::device::cpu::CpuBackend::new(1));
+    let execset = Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
+    let state = AppState::new(crate::orch::Registry::new(), execset);
+    let router = DpRouter::new(RouteCfg::default());
+    let _ = router.add(DpSet::new(
+        "m",
+        (0..2)
+            .map(|r| (r as u32, r, state.model_metrics(&format!("m#{r}"))))
+            .collect(),
+    ));
+    state.install_dp(router);
+    let (first, _rx0) = queued_test_mux(state.model_metrics("m#0"), 8);
+    let (second, _rx1) = queued_test_mux(state.model_metrics("m#1"), 8);
+    first.ingress_limit.store(1, Ordering::Relaxed);
+    second.ingress_limit.store(1, Ordering::Relaxed);
+    state.install_mux("m#0".into(), first.clone());
+    state.install_mux("m#1".into(), second.clone());
+    let set = state.dp_set("m").unwrap();
+    assert!(first.submit(test_job()).is_ok());
+    let submit = || {
+        state.submit_routed(
+            Some((set, 0)),
+            None,
+            &first,
+            test_job(),
+            Instant::now(),
+            None,
+        )
+    };
+    assert!(submit().await.is_ok());
+    assert_eq!(second.pending(), 1);
+    assert!(matches!(submit().await, Err(SubmitError::Full(_))));
+    assert_eq!(set.stats.retries.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
