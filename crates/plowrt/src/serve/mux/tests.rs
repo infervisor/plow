@@ -4838,6 +4838,27 @@ fn codel_clears_on_capacity_one_and_idle_reset() {
 }
 
 #[test]
+fn codel_requires_continuous_overload_before_shedding() {
+    let mut g = CodelQueueGuard::new(6_000.0);
+    let start = Instant::now();
+    let mut update = |seconds, wait| {
+        g.update(
+            start + std::time::Duration::from_secs(seconds),
+            wait,
+            120,
+            32,
+            32,
+            128,
+        )
+    };
+    assert!(!update(0, 6_500.0));
+    assert!(!update(1, 5_500.0));
+    assert!(!update(2, 6_500.0));
+    assert!(update(4, 8_500.0));
+    assert!(update(5, 5_500.0));
+}
+
+#[test]
 fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
     let t0 = Instant::now();
     let mut g = CodelQueueGuard::new(6_000.0);

@@ -1202,7 +1202,7 @@ impl CodelQueueGuard {
         {
             self.above_since = None;
             self.shedding = false;
-        } else if !self.shedding && total_inflight <= capacity {
+        } else if !self.shedding {
             self.above_since = None;
         }
         self.shedding
