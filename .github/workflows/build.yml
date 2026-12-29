@@ -21,7 +21,7 @@ jobs:
   #
   # The flake's GPU toolchains (ROCm, CUDA) and the package they build. No GPU
   # is needed: the drivers are `dlopen`ed at run time and nothing here runs a
-  # kernel. The validators and the workspace tests live in hosted-check.
+  # kernel. Repository checks run in fmt, workspace tests in hosted-check.
   nix-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -80,6 +80,8 @@ jobs:
         shell: nix develop .#lean --command bash -euo pipefail {0}
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v4
@@ -118,6 +120,9 @@ jobs:
         run: scripts/perf_gate_ci.sh "$BASE_SHA"
 
   fmt:
+    defaults:
+      run:
+        shell: nix develop .#ci --command bash -euo pipefail {0}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -126,34 +131,9 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
       - name: Validate workflows
-        run: nix develop .#ci --command actionlint
+        run: actionlint
       - name: Format
-        run: nix develop .#ci --command cargo fmt --all --check
-
-  # Hosted, sandboxed: safe for fork PRs. No GPU toolchain or driver required.
-  hosted-check:
-    name: hosted-check (${{ matrix.runner }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.runner }}
-    # The workspace tests alone take 45 minutes on these runners.
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: nix develop .#ci --command bash -euo pipefail {0}
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@v31
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: hosted-${{ matrix.runner }}-${{ hashFiles('flake.lock', 'flake.nix') }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: cargo fmt --all --check
       - name: Reject stale perf tool paths
         run: |
           old_path='perf-data/'"harness/"
@@ -176,6 +156,33 @@ jobs:
         run: |
           python3 scripts/check_recipe.py recipes/*/*/*.toml
           python3 scripts/render_recipe.py recipes/*/*/*.toml --check
+
+  # Hosted, sandboxed: safe for fork PRs. No GPU toolchain or driver required.
+  hosted-check:
+    name: hosted-check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    # The workspace tests alone take 45 minutes on these runners.
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: nix develop .#ci --command bash -euo pipefail {0}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: hosted-${{ matrix.runner }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Type-check
         run: cargo check --locked --workspace --all-targets
       - name: Test workspace
@@ -226,12 +233,9 @@ jobs:
             exit 1
           fi
           echo "plowrt links only base glibc/libgcc_s (CUDA/ROCm are dlopen-only)"
-      - name: Test engine host paths (cuda,hsa)
+      - name: Test runtime host paths (cuda,hsa)
         if: runner.os == 'Linux'
-        run: "cargo test --locked -p plowrt --features cuda,hsa --lib exec::"
-      - name: Test host scheduler, memory pressure, and CoDel invariants (cuda,hsa)
-        if: runner.os == 'Linux'
-        run: "cargo test --locked -p plowrt --features cuda,hsa --lib -- sched:: memory::budget memory::kv_store::tests::churn_aware memory::vmm::tests::vmm_device_pressure_ serve::policy serve::mux::tests::effective_itl_budget serve::mux::tests::itl_backlog serve::mux::tests::codel_ serve::mux::tests::prefix_reuse_gate knob"
+        run: cargo test --locked -p plowrt --features cuda,hsa --lib
       - name: Apple backends type-check
         if: runner.os == 'macOS'
         run: cargo check --locked -p plowrt --all-targets --features metal,ane

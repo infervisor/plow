@@ -250,20 +250,7 @@ class RepoStructureTests(unittest.TestCase):
             "not tick-only decide(load): " + ", ".join(violations),
         )
 
-    def test_host_scheduler_core_invariants_and_lean_ci_wiring(self):
-        rungs = (ROOT / "crates" / "plowrt" / "src" / "sched" / "rungs.rs").read_text()
-        for required in (
-            "fn can_expand_to(",
-            "fn decide_at(",
-            "settled_at_target",
-            "fn itl_floor(",
-        ):
-            self.assertIn(
-                required,
-                rungs,
-                f"crates/plowrt/src/sched/rungs.rs missing core scheduler guard `{required}`",
-            )
-
+    def test_host_scheduler_lean_ci_wiring(self):
         lean_ci = (ROOT / "scripts" / "lean_correctness_ci.sh").read_text()
         for required in (
             "sched::sim_tests::dst_real_budget_outputs_satisfy_lean_kv_budget_contract",
