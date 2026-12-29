@@ -1153,6 +1153,8 @@ pub(super) struct BurstPacer {
     completed: u64,
     width: usize,
     previous_rate: Option<f64>,
+    prefill: crate::obs::serving::LatencyWindow,
+    ttft: crate::obs::serving::LatencyWindow,
     queue: usize,
     step: BurstStep,
 }
@@ -1172,6 +1174,8 @@ impl BurstPacer {
             shed: metrics.shed_queue.load(Ordering::Relaxed),
             width,
             previous_rate: None,
+            prefill: metrics.serving.prefill.latency_window(),
+            ttft: metrics.serving.ttft.latency_window(),
             queue: 1,
             step: BurstStep::Hold,
         }
@@ -1204,6 +1208,8 @@ impl BurstPacer {
             self.width = width;
             self.since = now;
             self.completed = Self::completions(metrics);
+            self.prefill = metrics.serving.prefill.latency_window();
+            self.ttft = metrics.serving.ttft.latency_window();
             self.step = BurstStep::Hold;
         }
         let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
@@ -1213,9 +1219,21 @@ impl BurstPacer {
             self.since = now;
             self.completed = total;
             // Leave at least 600 ms of a 1 s TTFT budget for prefill.
-            let prefill = metrics.serving.prefill.quantile_ms(90).unwrap_or(600.0);
+            let prefill = metrics
+                .serving
+                .prefill
+                .window_quantile_ms(&mut self.prefill, 90)
+                .unwrap_or(600.0);
             let wait_ms = (1000.0 - prefill).clamp(0.0, 400.0);
-            self.queue = ((rate * wait_ms / 1000.0) as usize).clamp(1, 5);
+            let predicted = ((rate * wait_ms / 1000.0) as usize).clamp(1, 5);
+            // A mean completion rate can hide stalls behind long prefills.
+            let ttft = metrics.serving.ttft.window_quantile_ms(&mut self.ttft, 90);
+            let cap = match ttft {
+                Some(ms) if ms > 1000.0 => self.queue.saturating_sub(1).max(1),
+                Some(_) => self.queue + 1,
+                None => self.queue,
+            };
+            self.queue = predicted.min(cap);
             self.step = match self.previous_rate {
                 Some(prev) if rate < prev * 0.9 => BurstStep::Retreat,
                 Some(prev) if rate <= prev * 1.03 => BurstStep::Hold,

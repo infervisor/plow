@@ -874,7 +874,7 @@ fn paced_queue_tracks_completions_prefill_and_recovery() {
     metrics.serving.success[0].store(30, Ordering::Relaxed);
     assert_eq!(p.observe(at(1), &metrics, 32, 10), Some(Hold));
     assert_eq!(p.observe(at(2), &metrics, 32, 10), Some(Probe));
-    assert_eq!(p.limit(0), 5);
+    assert_eq!(p.limit(0), 1);
     assert_eq!(p.observe(at(2), &metrics, 48, 10), Some(Hold));
     metrics.serving.success[1].store(20, Ordering::Relaxed);
     metrics
@@ -886,6 +886,40 @@ fn paced_queue_tracks_completions_prefill_and_recovery() {
     metrics.shed_queue.fetch_add(1, Ordering::Relaxed);
     assert_eq!(p.observe(at(6), &metrics, 32, 0), Some(Hold));
     assert_eq!(p.observe(at(8), &metrics, 32, 0), None);
+}
+
+#[test]
+fn paced_queue_corrects_slow_windows_without_lifetime_bias() {
+    let metrics = Metrics::default();
+    let now = Instant::now();
+    let ms = std::time::Duration::from_millis;
+    for _ in 0..100 {
+        metrics.serving.prefill.duration(ms(1200));
+        metrics.serving.ttft.duration(ms(1400));
+    }
+    let mut p = BurstPacer::new(now, &metrics, 32);
+    for (i, (prefill, ttft, expected)) in [
+        (200, 700, 2),
+        (200, 700, 3),
+        (200, 1200, 2),
+        (200, 700, 3),
+        (200, 700, 4),
+        (200, 700, 5),
+        (200, 700, 5),
+        (900, 980, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for _ in 0..30 {
+            metrics.serving.prefill.duration(ms(prefill));
+            metrics.serving.ttft.duration(ms(ttft));
+        }
+        metrics.serving.success[0].fetch_add(30, Ordering::Relaxed);
+        p.observe(now + ms((i as u64 + 1) * 2000), &metrics, 32, 10);
+        assert_eq!(p.limit(0), expected);
+    }
+    assert!(metrics.serving.ttft.quantile_ms(90).unwrap() > 1000.0);
 }
 
 #[test]
