@@ -97,7 +97,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.elan
-          key: elan-${{ runner.os }}-${{ hashFiles('lean-plow/lean-toolchain') }}
+          key: elan-upstream-${{ runner.os }}-${{ hashFiles('lean-plow/lean-toolchain') }}
       # Build the pinned plow_verify, audit every endpoint's acceptance theorems
       # for sorry/unapproved axioms, check the binary against
       # lean-plow/approved-verifiers.json, and run the explicit list of ignored
