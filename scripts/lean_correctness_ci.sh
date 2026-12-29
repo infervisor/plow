@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Required CPU lean-correctness lane: build the pinned verifier, audit its acceptance theorems,
 # check its identity against lean-plow/approved-verifiers.json, then run the explicit list of
-# ignored CPU-verifier tests. Every listed suite must execute at least one test: a renamed or
+# ignored CPU-verifier tests. Every listed test must execute: a renamed or
 # deleted test fails here instead of silently leaving the lane.
 #
 #   nix develop --command scripts/lean_correctness_ci.sh
@@ -56,11 +56,17 @@ for suite in "${suites[@]}"; do
   tests=${suite#* -- }
   expected=$(wc -w <<<"$tests")
   # shellcheck disable=SC2086
-  out=$(cargo test $cargo_args -- --ignored --exact $tests 2>&1) || { echo "$out"; echo "FAIL: $cargo_args"; fail=1; continue; }
+  out=$(cargo test --locked $cargo_args -- --ignored --exact $tests 2>&1) || {
+    echo "$out"
+    awk '/panicked at .*\.rs:[0-9]+/ || /signal: [0-9]+/ {print "::error::" $0}' <<<"$out"
+    echo "::error::Verifier suite failed ($cargo_args)"
+    fail=1
+    continue
+  }
   ran=$(grep -E '^test result:' <<<"$out" | sed -E 's/.* ([0-9]+) passed.*/\1/' | awk '{s+=$1} END {print s+0}')
   if [ "$ran" -ne "$expected" ]; then
     echo "$out"
-    echo "FAIL: $cargo_args ran $ran of $expected listed tests"
+    echo "::error::$cargo_args ran $ran of $expected listed tests"
     fail=1
   else
     echo "ok: $cargo_args ($ran tests)"

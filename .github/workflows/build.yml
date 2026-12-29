@@ -186,7 +186,12 @@ jobs:
       - name: Type-check
         run: cargo check --locked --workspace --all-targets
       - name: Test workspace
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace --no-fail-fast 2>&1 | awk '
+            { print }
+            /^test [[:alnum:]_:]+ \.\.\. FAILED$/ { print "::error::Failed test " $2 }
+            /panicked at .*\.rs:[0-9]+/ { print "::error::" $0 }
+          '
       - name: CPU runtime
         run: cargo test --locked -p plowrt --no-default-features --features cpu
       # `serve` performs no network I/O, and that is the property the whole
