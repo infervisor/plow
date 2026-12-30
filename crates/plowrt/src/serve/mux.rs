@@ -63,6 +63,46 @@ use crate::Result;
 
 mod admission;
 mod delivery;
+
+/// Rolling prompt-token prefix hit-rate detector. When a workload exhibits < 5% prefix reuse over
+/// a recent window (>= 4,096 prompt tokens), `prefix_pressure` is bypassed so zero-reuse traffic
+/// is not throttled to protect an unused cache while `kv_used` still enforces hard VRAM safety.
+struct PrefixReuseGate {
+    base_computed: u64,
+    base_cached: u64,
+    active: bool,
+}
+
+impl PrefixReuseGate {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::from_counters(0, 0)
+    }
+
+    fn from_counters(base_computed: u64, base_cached: u64) -> Self {
+        Self {
+            base_computed,
+            base_cached,
+            active: true,
+        }
+    }
+
+    fn is_active(&mut self, computed: u64, cached: u64) -> bool {
+        const MIN_WINDOW_TOKENS: u64 = 4_096;
+        const RESET_WINDOW_TOKENS: u64 = 32_768;
+        let dc = computed.saturating_sub(self.base_computed);
+        let dh = cached.saturating_sub(self.base_cached);
+        let total = dc.saturating_add(dh);
+        if total >= MIN_WINDOW_TOKENS {
+            self.active = dh.saturating_mul(20) >= total;
+            if total >= RESET_WINDOW_TOKENS {
+                self.base_computed = computed;
+                self.base_cached = cached;
+            }
+        }
+        self.active
+    }
+}
 mod prefill;
 mod sampling;
 mod speech_depth;
@@ -960,16 +1000,10 @@ impl ModelMux {
         self.submit_arrived(job, arrived, None)
     }
 
-    /// `PLOW_SHED_QUEUE_DEPTH` or automatic CoDel sustained-sojourn backpressure: when the
-    /// standing queue has stayed deeply overloaded, shed excess arrivals with HTTP 429 so a load
-    /// balancer can spill them and in-flight requests keep healthy TTFT and prefix-cache hits.
-    fn shed_queue_depth(&self, is_import: bool) -> bool {
-        let cap = crate::config::RuntimeConfig::process_get().shed_queue_depth;
-        if cap > 0 {
-            let waiting = self.metrics.queued_requests.load(Ordering::Relaxed)
-                + self.metrics.prefill_waiting.load(Ordering::Relaxed);
-            return waiting >= u64::from(cap);
-        }
+    /// Automatic CoDel sustained-sojourn backpressure: when the standing queue has stayed deeply
+    /// overloaded, shed excess arrivals with HTTP 429 + `Retry-After: 1` so a load balancer can
+    /// spill them and in-flight requests keep healthy TTFT and prefix-cache hits.
+    fn overload_shedding(&self, is_import: bool) -> bool {
         !is_import && self.overload_shed.load(Ordering::Relaxed)
     }
 
@@ -996,7 +1030,7 @@ impl ModelMux {
         if job.opts.import.is_none() {
             Metrics::inc(&self.metrics.requests);
         }
-        if self.shed_queue_depth(job.opts.import.is_some()) {
+        if self.overload_shedding(job.opts.import.is_some()) {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             Metrics::inc(&self.metrics.shed_queue);
             return Err(SubmitError::Full(job));
@@ -1060,7 +1094,7 @@ impl ModelMux {
             return Err(SubmitError::Closed(job));
         }
         if (job.opts.export.is_some() || job.opts.import.is_some())
-            && self.shed_queue_depth(job.opts.import.is_some())
+            && self.overload_shedding(job.opts.import.is_some())
         {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             Metrics::inc(&self.metrics.shed_queue);
@@ -1399,8 +1433,9 @@ fn spawn_scoped(
     #[cfg(not(feature = "cuda"))]
     let auto_nominal_rung: Option<u32> = None;
     let nominal_rung = rt_cfg.decode_nominal_rung.or(auto_nominal_rung);
-    let elastic_rung = rt_cfg.decode_elastic_rung.or(rt_cfg.decode_max_rung);
-    let elastic_wait_ms = rt_cfg.decode_elastic_wait_ms as f64;
+    let elastic_rung = rt_cfg.decode_max_rung;
+    let elastic_wait_ms = cfg.slo_ms.clamp(100.0, 500.0);
+    let mut policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
     let explicit_tbt_slo = rt_cfg.tbt_slo_ms.filter(|&t| t > 0.0);
     // Honor an explicit `tbt_slo_ms` on every model; when a memory-derived or operator nominal
     // ceiling governs elastic burst and `pf_itl_budget_ms > 0`, keep closed-loop ITL governance
@@ -1424,7 +1459,7 @@ fn spawn_scoped(
                             .with_nominal_max(nominal_rung.map(|w| w as usize))
                             .with_elastic_max(elastic_rung.map(|w| w as usize))
                             .with_elastic_wait_ms(elastic_wait_ms)
-                            .with_fast_probe(crate::serve::policy::fast_probe()),
+                            .with_fast_probe(policy.fast_probe()),
                     )
                 }
                 Ok(_) => None,
@@ -1610,7 +1645,12 @@ fn spawn_scoped(
         let mut first_before = 0usize;
         let mut load = LoadEstimator::default();
         let mut last_decode_tick: Option<Instant> = None;
-        let mut observed_itl_ms: f64 = 0.0;
+        let mut last_rung_decide: Option<Instant> = None;
+        let mut itl_tracker = crate::sched::rungs::ItlTracker::default();
+        let mut prefix_reuse_gate = PrefixReuseGate::from_counters(
+            metrics.serving.prompt_computed.load(Ordering::Relaxed),
+            metrics.serving.prompt_cached.load(Ordering::Relaxed),
+        );
         let mut codel = CodelQueueGuard::new((cfg.slo_ms * 24.0).max(6_000.0));
         let mut host_window = crate::obs::host::Window::default();
         let mut host_last_return: Option<Instant> = None;
@@ -1789,6 +1829,20 @@ fn spawn_scoped(
             if live == 0 && waiting.is_empty() {
                 metrics.decode_occupied_extent.store(0, Ordering::Relaxed);
                 metrics.decode_rung_actual.store(0, Ordering::Relaxed);
+                // Never park with CoDel shedding armed: if the last waiter disconnected or
+                // completed right before parking, HTTP ingress would otherwise reject every
+                // subsequent arrival with 429 indefinitely while the dispatcher sleeps.
+                codel.reset();
+                if overload_shed.swap(false, Ordering::Relaxed) {
+                    tracing::info!(
+                        shedding = false,
+                        oldest_wait_ms = 0u64,
+                        waiting = 0usize,
+                        live = 0usize,
+                        capacity,
+                        "mux CoDel overload backpressure cleared on idle"
+                    );
+                }
                 // Parking with the turn held would starve a co-tenant for as
                 // long as this model has nothing to do, which is unbounded.
                 turn.release();
@@ -1866,7 +1920,7 @@ fn spawn_scoped(
             metrics
                 .kv_used_milli
                 .store((kv_used * 1000.0) as u64, Ordering::Relaxed);
-            if crate::serve::policy::observe(crate::serve::policy::Load {
+            if policy.observe(crate::serve::policy::Load {
                 width: occupied_extent,
                 queued,
                 kv_used,
@@ -1874,13 +1928,11 @@ fn spawn_scoped(
                 Metrics::inc(&metrics.serve_mode_switches);
             }
             metrics.serve_mode.store(
-                u64::from(
-                    crate::serve::policy::class() == crate::serve::policy::Class::HighConcurrency,
-                ),
+                u64::from(policy.class() == crate::serve::policy::Class::HighConcurrency),
                 Ordering::Relaxed,
             );
             if let Some(rc) = rung_controller.as_mut() {
-                rc.set_fast_probe(crate::serve::policy::fast_probe());
+                rc.set_fast_probe(policy.fast_probe());
             }
 
             let admission_limit = if let Some(controller) = rung_controller.as_mut() {
@@ -1906,28 +1958,44 @@ fn spawn_scoped(
                     .map(|(_, arrived)| now.saturating_duration_since(*arrived).as_secs_f64() * 1e3)
                     .unwrap_or(0.0);
                 controller.set_throughput(!downstream.coupled());
-                let prefix_pressure = if queued > 0 || controller.in_elastic_burst() {
-                    prefix_probe.as_ref().map_or(0.0, |p| p.device_pressure())
-                } else {
-                    0.0
-                };
+                let reuse_active = prefix_reuse_gate.is_active(
+                    metrics.serving.prompt_computed.load(Ordering::Relaxed),
+                    metrics.serving.prompt_cached.load(Ordering::Relaxed),
+                );
+                let prefix_pressure =
+                    if reuse_active && (queued > 0 || controller.in_elastic_burst()) {
+                        prefix_probe.as_ref().map_or(0.0, |p| p.device_pressure())
+                    } else {
+                        0.0
+                    };
                 let cur_itl_ms = if last_decode_tick.is_some() {
-                    observed_itl_ms
+                    itl_tracker.ms()
                 } else {
                     0.0
                 };
-                let decision = controller.decide(RungLoad {
-                    occupied_extent,
-                    queued,
-                    oldest_wait_ms,
-                    arrival_rps: load.lambda.rate(now),
-                    mean_output_tokens,
-                    slo_ms: cfg.slo_ms,
-                    kv_used,
-                    prefix_pressure,
-                    observed_itl_ms: cur_itl_ms,
-                    itl_target_ms,
-                });
+                // Pass true elapsed wall time (no 2s cap) so long idle periods fully expire
+                // cooldown in `RungController::decide_at` (which clamps dwell accumulation
+                // separately while draining cooldown by actual elapsed time).
+                let dt_ms = last_rung_decide
+                    .replace(now)
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1e3)
+                    .unwrap_or(25.0)
+                    .max(1.0);
+                let decision = controller.decide_at(
+                    RungLoad {
+                        occupied_extent,
+                        queued,
+                        oldest_wait_ms,
+                        arrival_rps: load.lambda.rate(now),
+                        mean_output_tokens,
+                        slo_ms: cfg.slo_ms,
+                        kv_used,
+                        prefix_pressure,
+                        observed_itl_ms: cur_itl_ms,
+                        itl_target_ms,
+                    },
+                    dt_ms,
+                );
                 let admission = controller.admission_limit();
                 metrics
                     .decode_rung_admission
@@ -1996,14 +2064,14 @@ fn spawn_scoped(
                     ceiling,
                     waiting.iter().map(|(job, _)| job.prompt_ids.len()),
                 );
-                crate::serve::policy::observe_prefill(crate::serve::policy::PrefillLoad {
+                policy.observe_prefill(crate::serve::policy::PrefillLoad {
                     overflow_rows,
                     queued: waiting.len() + rx.len(),
                     top_rows,
                     kv_used,
                 });
                 metrics.prefill_launch_rows.store(
-                    pf_launch_rows(request_rows, top_rows).0 as u64,
+                    pf_launch_rows(request_rows, top_rows, &policy).0 as u64,
                     Ordering::Relaxed,
                 );
             }
@@ -2027,6 +2095,7 @@ fn spawn_scoped(
                     &mut retention,
                     prefix_probe.as_ref(),
                     &mut fair,
+                    &policy,
                 );
             }
             let idle = slots[..admission_limit]
@@ -2141,6 +2210,7 @@ fn spawn_scoped(
                     &mut retention,
                     prefix_probe.as_ref(),
                     &mut fair,
+                    &policy,
                 );
             }
 
@@ -2252,7 +2322,7 @@ fn spawn_scoped(
                 1
             } else if cfg.multi_step {
                 #[cfg(any(feature = "cuda", feature = "hsa"))]
-                let device_quantum = crate::serve::policy::decode_k(false, token_group);
+                let device_quantum = policy.decode_k(false, token_group);
                 #[cfg(not(any(feature = "cuda", feature = "hsa")))]
                 let device_quantum = 0;
 
@@ -2384,6 +2454,7 @@ fn spawn_scoped(
             let t_service_start = Instant::now();
             let host_timed = crate::obs::host::on();
             let batch_delivery = crate::config::RuntimeConfig::process_get().tick_delivery;
+            let policy_for_tick = policy;
             let tick = move || {
                 let t_body = host_timed.then(|| (Instant::now(), crate::obs::host::waited_ns()));
                 let out = TickDelivery::run(batch_delivery, || {
@@ -2403,6 +2474,7 @@ fn spawn_scoped(
                         co_scheduled,
                         quantum_cut,
                         std::time::Duration::from_secs_f64(queue_aging_ms(cfg.slo_ms) / 1e3),
+                        policy_for_tick,
                     )
                 });
                 let elapsed = t_body.map_or(0, |(t, waits)| {
@@ -2543,23 +2615,14 @@ fn spawn_scoped(
                             let gap_ms = t_returned.saturating_duration_since(prev).as_secs_f64()
                                 * 1e3
                                 / p.steps.get() as f64;
-                            // Asymmetric tracker: fast attack (0.18) on ITL spikes so overload
-                            // pulls width back promptly; moderate decay (0.10) so isolated
-                            // in-budget prefill chunks do not pin the envelope above the 0.65
-                            // elastic-burst gate across dozens of healthy decode steps.
-                            if observed_itl_ms <= 0.0 {
-                                observed_itl_ms = gap_ms;
-                            } else {
-                                let alpha = if gap_ms > observed_itl_ms { 0.18 } else { 0.10 };
-                                observed_itl_ms += alpha * (gap_ms - observed_itl_ms);
-                            }
+                            itl_tracker.observe(gap_ms);
                         }
                         last_decode_tick = Some(t_returned);
                     }
                     if !slots.iter().flatten().any(|s| !s.needs_prefill()) {
                         last_decode_tick = None;
                         if slots.iter().all(Option::is_none) {
-                            observed_itl_ms = 0.0;
+                            itl_tracker.reset();
                         }
                     }
                     // Retired this tick (one may have ended on its first output), crossed its

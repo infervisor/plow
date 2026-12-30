@@ -78,11 +78,15 @@ pub(super) fn pf_interleave_rows() -> usize {
 /// top: bounding only the prompt rows ran 2048 of them + 3 riders as a 4096-row launch (E4B c64,
 /// 31 of 98 launches; tok/s -14%).
 #[cfg(feature = "cuda")]
-pub(super) fn pf_launch_rows(request: usize, top: usize) -> (usize, usize) {
+pub(super) fn pf_launch_rows(
+    request: usize,
+    top: usize,
+    policy: &crate::serve::policy::PolicyState,
+) -> (usize, usize) {
     match crate::config::RuntimeConfig::get().pf_interleave {
         Some(_) => (pf_interleave_rows().min(top), top),
         None => {
-            let rows = crate::serve::policy::prefill_launch_rows(request, top);
+            let rows = policy.prefill_launch_rows(request, top);
             (rows, rows)
         }
     }
@@ -707,10 +711,10 @@ pub(super) fn pf_itl_force() -> bool {
     crate::config::RuntimeConfig::get().pf_itl_force()
 }
 
-/// Backlog-gated ITL budget (ms): holds `base_ms` while owed rows fit one launch
-/// (`<= budget_max`) or `force` is set, and yields to full-launch throughput (`None`) once
-/// backlog exceeds one launch so prefill-bound bursts neither starve capacity nor chop long
-/// prompts into extra FP8-KV prefill chunks.
+/// Backlog-gated ITL budget (ms) with graduated relaxation: holds `base_ms` while owed rows fit
+/// one launch (`<= 1x budget_max`) or `force` is set, relaxes smoothly across `2x` (`1.5x base`)
+/// and `4x` (`2.0x base`) backlog tiers to avoid a binary latency cliff on micro-bursts, and
+/// yields to full-launch throughput (`None`) once sustained backlog exceeds `4x budget_max`.
 #[cfg(feature = "cuda")]
 pub(super) fn effective_itl_budget_ms(
     base_ms: f64,
@@ -723,6 +727,10 @@ pub(super) fn effective_itl_budget_ms(
     }
     if force || owed <= budget_max {
         Some(base_ms)
+    } else if owed <= budget_max.saturating_mul(2) {
+        Some(base_ms * 1.5)
+    } else if owed <= budget_max.saturating_mul(4) {
+        Some(base_ms * 2.0)
     } else {
         None
     }
@@ -979,6 +987,7 @@ pub(super) fn gpu_prefill_batched_pass(
     queued_rows: usize,
     spans: &mut Vec<smallvec::SmallVec<[u32; 8]>>,
     metrics: &crate::obs::Metrics,
+    policy: &crate::serve::policy::PolicyState,
 ) -> Option<crate::DeviceErrorInfo> {
     use crate::exec::gpu::PfBatchReq;
 
@@ -1019,7 +1028,7 @@ pub(super) fn gpu_prefill_batched_pass(
     let (launch_cap, launch_max) = if row_body_max.is_some() || (cold && !bounded_tick) {
         (budget_max, budget_max)
     } else {
-        let (cap, max) = pf_launch_rows(e.pf_request_max_rows(), budget_max);
+        let (cap, max) = pf_launch_rows(e.pf_request_max_rows(), budget_max, policy);
         if decode_rows > 0 && crate::config::RuntimeConfig::get().pf_interleave.is_none() {
             (cap.min(4096), max.min(4096))
         } else {
@@ -1030,7 +1039,7 @@ pub(super) fn gpu_prefill_batched_pass(
     // rows to later candidates in the same launch.
     let chunk_cap = pf_chunk_rows().min(e.pf_request_max_rows());
     let stage = e.pf_stage_rows();
-    let adaptive = crate::serve::policy::adaptive_packing();
+    let adaptive = policy.adaptive_packing();
     let overlap = unified && compact && pf_admit_overlap();
     let probe = if overlap { e.vmm_prefix_probe() } else { None };
     let mut window: Vec<WindowAdmit> = Vec::new();
@@ -1054,7 +1063,7 @@ pub(super) fn gpu_prefill_batched_pass(
                     effective_itl_budget_ms(
                         f64::from(pf_itl_budget_ms()),
                         itl_owed_rows(slots, cap, withheld, queued_rows),
-                        budget_max,
+                        launch_cap,
                         pf_itl_force(),
                     )
                 })
@@ -1298,7 +1307,7 @@ pub(super) fn gpu_prefill_batched_pass(
                 effective_itl_budget_ms(
                     f64::from(pf_itl_budget_ms()),
                     itl_owed_rows(slots, cap, withheld, queued_rows),
-                    budget_max,
+                    launch_cap,
                     pf_itl_force(),
                 )
             })

@@ -64,6 +64,8 @@ int cuMemUnmap(void) { return 0; }
 int cuMemSetAccess(void) { return 0; }
 int cuMemcpyDtoD_v2(void) { return 0; }
 int cuStreamCreate(void) { return 0; }
+int cuStreamCreateWithPriority(void **s, unsigned flags, int priority) { *s=(void *)ctx; return 0; }
+int cuCtxGetStreamPriorityRange(int *least, int *greatest) { *least=0; *greatest=-1; return 0; }
 int cuStreamDestroy_v2(void) { return 0; }
 int cuStreamSynchronize(void) { return 0; }
 int cuStreamWriteValue32(void) { return 0; }

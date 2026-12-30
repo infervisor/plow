@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Required CPU lean-correctness lane: build the pinned verifier, audit its acceptance theorems,
 # check its identity against lean-plow/approved-verifiers.json, then run the explicit list of
-# ignored CPU-verifier tests. Every listed suite must execute at least one test: a renamed or
+# ignored CPU-verifier tests. Every listed test must execute: a renamed or
 # deleted test fails here instead of silently leaving the lane.
 #
 #   nix develop --command scripts/lean_correctness_ci.sh
@@ -47,7 +47,7 @@ suites=(
   "-p plowc --test lean_verify_negative -- verifier_rejects_unordered_byte_overlap stripping_waits_alone_is_not_a_corruption"
   "-p plowc --test lean_verify_wire -- accepts_valid_round_trip accepts_empty_program rejects_encode_frames_diverges_from_raw rejects_length_mismatch rejects_truncated_stream json_u8_boundary_round_trips_through_lean abstract_framing_shape_matches_packet_body_ordering"
   "-p plowc --lib -- qualify::tests::selected_gemm_receipt_reconstructs_wire_after_packet_hash_changes qualify::tests::logical_effect_receipt_is_reconstructed_from_loaded_packet qualify::tests::packet_receipts_replay_and_reject_tampering qualify::tests::layout_receipt_is_reconstructed_from_loaded_packet qualify::tests::complete_receipts_qualify_and_substituted_evidence_does_not qualify::tests::emitted_speech_fusion_sites_meet_the_lean_preconditions"
-  "-p plowrt --features cuda,hsa --lib -- memory::vmm::ring_tests::vmm_ring_driver_traces_satisfy_the_lean_lifecycle_model memory::kv_store::tests::kv_store_lifecycle_traces_satisfy_lean_kv_tier_model memory::vmm::tests::kv_budget_host_default_satisfies_lean_model exec::gpu::lib_attention::tests::paged_table_pad_satisfies_the_lean_envelope"
+  "-p plowrt --features cuda,hsa --lib -- memory::vmm::ring_tests::vmm_ring_driver_traces_satisfy_the_lean_lifecycle_model memory::kv_store::tests::kv_store_lifecycle_traces_satisfy_lean_kv_tier_model memory::vmm::tests::kv_budget_host_default_satisfies_lean_model exec::gpu::lib_attention::tests::paged_table_pad_satisfies_the_lean_envelope sched::sim_tests::dst_real_budget_outputs_satisfy_lean_kv_budget_contract sched::sim_tests::dst_real_rung_controller_traces_satisfy_lean_mux_sched_contract"
 )
 
 fail=0
@@ -56,11 +56,17 @@ for suite in "${suites[@]}"; do
   tests=${suite#* -- }
   expected=$(wc -w <<<"$tests")
   # shellcheck disable=SC2086
-  out=$(cargo test $cargo_args -- --ignored --exact $tests 2>&1) || { echo "$out"; echo "FAIL: $cargo_args"; fail=1; continue; }
+  out=$(cargo test --locked $cargo_args -- --ignored --exact $tests 2>&1) || {
+    echo "$out"
+    awk '/panicked at .*\.rs:[0-9]+/ || /signal: [0-9]+/ {print "::error::" $0}' <<<"$out"
+    echo "::error::Verifier suite failed ($cargo_args)"
+    fail=1
+    continue
+  }
   ran=$(grep -E '^test result:' <<<"$out" | sed -E 's/.* ([0-9]+) passed.*/\1/' | awk '{s+=$1} END {print s+0}')
   if [ "$ran" -ne "$expected" ]; then
     echo "$out"
-    echo "FAIL: $cargo_args ran $ran of $expected listed tests"
+    echo "::error::$cargo_args ran $ran of $expected listed tests"
     fail=1
   else
     echo "ok: $cargo_args ($ran tests)"

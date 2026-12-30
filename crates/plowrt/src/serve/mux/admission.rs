@@ -113,8 +113,15 @@ pub(super) fn queue_aging_ms(slo_ms: f64) -> f64 {
 
 /// Wait after which a queued request is shed: never under the throughput class, else derived.
 #[inline]
+pub(super) fn queue_ttl_ms_for(slo_ms: f64, policy: &crate::serve::policy::PolicyState) -> f64 {
+    queue_ttl_with(slo_ms, policy.queue_ttl_ms())
+}
+
+#[cfg(test)]
+#[inline]
 pub(super) fn queue_ttl_ms(slo_ms: f64) -> f64 {
-    queue_ttl_with(slo_ms, crate::serve::policy::queue_ttl_ms())
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
+    queue_ttl_ms_for(slo_ms, &policy)
 }
 
 /// `Some(ms <= 0)` never sheds.
@@ -141,14 +148,27 @@ pub(super) enum Queued {
 /// The queue-entry policy, kept pure so the two ways a waiting request leaves without running
 /// are decided in one place.
 #[inline]
-pub(super) fn queue_verdict(closed: bool, waited_ms: f64, slo_ms: f64, class: JobClass) -> Queued {
+pub(super) fn queue_verdict_for(
+    closed: bool,
+    waited_ms: f64,
+    slo_ms: f64,
+    class: JobClass,
+    policy: &crate::serve::policy::PolicyState,
+) -> Queued {
     if closed {
         Queued::Disconnected
-    } else if waited_ms > queue_ttl_ms(slo_ms) * class.ttl_scale() {
+    } else if waited_ms > queue_ttl_ms_for(slo_ms, policy) * class.ttl_scale() {
         Queued::Expired
     } else {
         Queued::Retry
     }
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn queue_verdict(closed: bool, waited_ms: f64, slo_ms: f64, class: JobClass) -> Queued {
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
+    queue_verdict_for(closed, waited_ms, slo_ms, class, &policy)
 }
 
 /// Whether the decode quantum drops to one step. Prefill is pending, so the next chunk must not
@@ -188,17 +208,12 @@ pub(super) fn waiter_seatable(
         return false;
     }
     let pair = head.opts.speech.as_ref().is_some_and(|s| s.cfg.is_some());
-    let normal_reserve = crate::config::RuntimeConfig::get().kv_reserve_output_tokens() as usize;
-    let soft_reserve = crate::config::RuntimeConfig::get().kv_soft_reserve_output_tokens() as usize;
-    let effective_cap =
-        if soft_reserve > 0 && (normal_reserve == 0 || soft_reserve < normal_reserve) {
-            soft_reserve
-        } else {
-            normal_reserve
-        };
-    let want =
-        reserved_kv_rows_with_cap(head.prompt_ids.len(), head.gen.max_tokens, 0, effective_cap)
-            * (1 + pair as u64);
+    let want = reserved_kv_rows_with_cap(
+        head.prompt_ids.len(),
+        head.gen.max_tokens,
+        0,
+        crate::sched::admission::KV_SOFT_RESERVE_OUTPUT_TOKENS,
+    ) * (1 + pair as u64);
     kv_budget.is_none_or(|b| {
         let live = slots.iter().flatten().map(|s| {
             reserved_kv_rows_with_cap(
@@ -358,6 +373,7 @@ pub(super) fn drain_waiting(
     kv_budget: Option<crate::sched::admission::KvBudget>,
     downstream_full: bool,
 ) {
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
     drain_waiting_session(
         waiting,
         slots,
@@ -372,6 +388,7 @@ pub(super) fn drain_waiting(
         &mut Retention::off(),
         None,
         &mut Fair::default(),
+        &policy,
     )
 }
 
@@ -390,14 +407,16 @@ pub(super) fn drain_waiting_session(
     retention: &mut Retention,
     prefix: Option<&crate::memory::vmm::PrefixProbe>,
     fair: &mut Fair,
+    policy: &crate::serve::policy::PolicyState,
 ) {
     waiting.retain(|(job, arrived)| {
         let class = job.opts.class;
-        match queue_verdict(
+        match queue_verdict_for(
             job.respond.is_closed(),
             waited_ms(now, *arrived),
             slo_ms,
             class,
+            policy,
         ) {
             Queued::Retry => true,
             Queued::Disconnected => {
@@ -414,7 +433,7 @@ pub(super) fn drain_waiting_session(
                     .try_send(StreamChunk::Err(crate::RuntimeError::Rejected(format!(
                         "queued {:.0} ms past the {:.0} ms queue TTL",
                         waited_ms(now, *arrived),
-                        queue_ttl_ms(slo_ms) * class.ttl_scale()
+                        queue_ttl_ms_for(slo_ms, policy) * class.ttl_scale()
                     ))));
                 false
             }
@@ -451,7 +470,7 @@ pub(super) fn drain_waiting_session(
     let aging = queue_aging_ms(slo_ms);
     // Attachable rows per waiter, once per pass: admissions within it barely move the cache.
     let probe = prefix.filter(|_| {
-        crate::serve::policy::cache_aware_admission()
+        policy.cache_aware_admission()
             && slots[..admission_limit.min(slots.len())]
                 .iter()
                 .any(Option::is_none)
@@ -637,21 +656,16 @@ pub(super) fn admit_session(
     }
 
     let pair = job.opts.speech.as_ref().is_some_and(|s| s.cfg.is_some());
-    let normal_reserve = crate::config::RuntimeConfig::get().kv_reserve_output_tokens() as usize;
-    let soft_reserve = crate::config::RuntimeConfig::get().kv_soft_reserve_output_tokens() as usize;
+    let normal_reserve = crate::sched::admission::KV_RESERVE_OUTPUT_TOKENS;
+    let soft_reserve = crate::sched::admission::KV_SOFT_RESERVE_OUTPUT_TOKENS;
     let seq_upper =
         reserved_kv_rows_with_cap(job.prompt_ids.len(), job.gen.max_tokens, 0, normal_reserve)
             as i64;
     // A CFG pair holds two engine slots' KV.
     let want = seq_upper as u64 * (1 + pair as u64);
-    let soft_want = if soft_reserve > 0 && (normal_reserve == 0 || soft_reserve < normal_reserve) {
-        let soft_upper =
-            reserved_kv_rows_with_cap(job.prompt_ids.len(), job.gen.max_tokens, 0, soft_reserve)
-                as i64;
-        Some(soft_upper as u64 * (1 + pair as u64))
-    } else {
-        None
-    };
+    let soft_upper =
+        reserved_kv_rows_with_cap(job.prompt_ids.len(), job.gen.max_tokens, 0, soft_reserve) as i64;
+    let soft_want = Some(soft_upper as u64 * (1 + pair as u64));
     let lim = limit.min(slots.len());
     let session = job.opts.session.as_deref().map(|t| t.session.clone());
     let resume = job
@@ -1150,6 +1164,11 @@ impl CodelQueueGuard {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        self.above_since = None;
+        self.shedding = false;
+    }
+
     pub(super) fn update(
         &mut self,
         now: Instant,
@@ -1159,13 +1178,19 @@ impl CodelQueueGuard {
         live: usize,
         capacity: usize,
     ) -> bool {
+        if live == 0 && queued == 0 {
+            self.reset();
+            return false;
+        }
         let floor = admission.max(1);
+        let total_inflight = live.saturating_add(queued);
         // Require total in-flight demand strictly above compiled engine capacity so closed-loop
         // `c <= capacity` workloads on any model (including slow long-context prefills) never
-        // trip false 429s, while open-loop overload past capacity arms cleanly.
-        let overloaded = queued >= floor
-            && live.saturating_add(queued) > capacity
-            && oldest_wait_ms >= self.target_ms;
+        // trip false 429s, while open-loop overload past capacity arms cleanly. Apply 25% capacity
+        // hysteresis on clear so shedding does not flap around `live + queued == capacity`.
+        let overloaded =
+            queued >= floor && total_inflight > capacity && oldest_wait_ms >= self.target_ms;
+        let capacity_clear = (capacity.saturating_mul(3)) / 4;
         if overloaded {
             let since = *self.above_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= self.sojourn {
@@ -1173,10 +1198,12 @@ impl CodelQueueGuard {
             }
         } else if oldest_wait_ms < self.target_ms * 0.75
             || queued < floor
-            || live.saturating_add(queued) <= capacity
+            || total_inflight <= capacity_clear
         {
             self.above_since = None;
             self.shedding = false;
+        } else if !self.shedding {
+            self.above_since = None;
         }
         self.shedding
     }

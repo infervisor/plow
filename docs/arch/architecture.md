@@ -48,6 +48,7 @@ duplicate them and is now an index only.
 | [27](27-kv-zero-copy.md) | **Zero-copy KV** | Shared pages for live and cached rows; measured results |
 | [28](28-library-attention.md) | **Library Attention** | Library attention kernels inside plowrt, per rung |
 | [29](29-techniques.md) | **Techniques** | Per technique: what the op computes, its packet ABI, kernels and objects, KV/state class, backends; backend parity table (§8) with the gap per backend |
+| [32](32-host-scheduler.md) | **Host Runtime Scheduler** | `plowrt` VRAM tier budgeting (`GpuMemoryBudget`), 5-phase adaptive decode-rung controller (`RungController`, `PressureGuard`, `ItlTracker`), objective policy, step planner, CoDel backpressure, cross-model/hardware/context matrix, and Lean/DST verification |
 
 ---
 

@@ -257,7 +257,9 @@ impl SharedPrefix {
     }
 
     pub fn prefix_probe(&self) -> Option<crate::memory::vmm::PrefixProbe> {
-        self.groups.first().and_then(|g| g.pool.prefix_probe())
+        let mut probes = self.groups.iter().filter_map(|g| g.pool.prefix_probe());
+        let primary = probes.next()?;
+        Some(primary.with_siblings(probes))
     }
 
     pub fn stats_handle(&self) -> Option<crate::memory::vmm::VmmStatsHandle> {

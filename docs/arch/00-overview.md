@@ -24,7 +24,8 @@
 | [13](13-prefill-chunking.md) | **Prefill Chunking** | Bucket ladder, the ragged tail, ragged-M |
 | [14](14-amd-arch-divergence.md) | **AMD Arch Divergence** | gfx942 vs gfx950: one tree, what forks, the tripwire |
 | [20](20-asr-pipelines.md) | **ASR Packet Pipelines** | Qwen causal and Nemotron RNNT compilation, runtime, batching and serving |
-| [architecture.md](architecture.md) | **Index / landing page** | Intro + linked table of contents, including chapters 15–28 |
+| [32](32-host-scheduler.md) | **Host Runtime Scheduler** | VRAM tier budgeting, adaptive decode-rung control, step planning, CoDel, cross-model/HW matrix |
+| [architecture.md](architecture.md) | **Index / landing page** | Intro + linked table of contents, including chapters 15–32 |
 
 ---
 

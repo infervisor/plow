@@ -1296,16 +1296,23 @@ impl ModelManager {
     /// Host CPUs on the socket of this group's first device (empty when unknown): where a DP
     /// rank's dispatcher thread runs.
     pub fn socket_cpus(&self) -> Vec<usize> {
-        self.device
-            .pci_bdf()
-            .and_then(|bdf| {
-                crate::exec::engine_affinity::socket_cpus_of_pci(
-                    Path::new("/sys"),
-                    &bdf.to_ascii_lowercase(),
-                )
-            })
-            .map(|(_, _, cpus)| cpus)
-            .unwrap_or_default()
+        #[cfg(any(feature = "hsa", feature = "cuda"))]
+        {
+            self.device
+                .pci_bdf()
+                .and_then(|bdf| {
+                    crate::exec::engine_affinity::socket_cpus_of_pci(
+                        Path::new("/sys"),
+                        &bdf.to_ascii_lowercase(),
+                    )
+                })
+                .map(|(_, _, cpus)| cpus)
+                .unwrap_or_default()
+        }
+        #[cfg(not(any(feature = "hsa", feature = "cuda")))]
+        {
+            Vec::new()
+        }
     }
 
     /// Device free/total bytes, for capacity reporting on the control plane.

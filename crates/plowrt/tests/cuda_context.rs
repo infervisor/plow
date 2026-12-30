@@ -44,15 +44,13 @@ fn dropping_other_gpu_allocation_does_not_invalidate_cached_context() {
 /// skipped one.
 fn setup() -> Option<std::sync::MutexGuard<'static, ()>> {
     static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let test = TEST.lock().unwrap();
+    let test = TEST.lock().unwrap_or_else(|e| e.into_inner());
     static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*READY.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("plow-cuda-context-{}", std::process::id()));
-        if std::fs::create_dir_all(&dir).is_err() {
-            return false;
-        }
+        std::fs::create_dir_all(&dir).expect("create mock CUDA build directory");
         let lib = dir.join("libmock_cuda.so");
-        let built = std::process::Command::new("cc")
+        let status = std::process::Command::new("cc")
             .args(["-shared", "-fPIC"])
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -60,11 +58,11 @@ fn setup() -> Option<std::sync::MutexGuard<'static, ()>> {
             ))
             .arg("-o")
             .arg(&lib)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !built {
-            return false;
+            .status();
+        match status {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => panic!("run cc for mock CUDA driver: {e}"),
+            Ok(status) => assert!(status.success(), "mock CUDA compilation failed: {status}"),
         }
         let mut cfg = plowrt::config::RuntimeConfig::get().clone();
         cfg.nv.libcuda = Some(lib.to_string_lossy().into_owned());
