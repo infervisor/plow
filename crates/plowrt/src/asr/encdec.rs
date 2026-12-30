@@ -522,25 +522,69 @@ impl PacketEncDecTranscriber {
         Ok(())
     }
 
+    /// Unified LLM-style ragged token batching across requests: packs active 1-token decode rows
+    /// together with contiguous multi-token prompt prefill runs `[slot.pos .. prompt_len)` into a
+    /// single `dec.B` launch up to `max_dec_batch` tokens.
     fn decode_step(&mut self, active_slots: &[usize]) -> Result<bool> {
-        let count = active_slots.len();
+        if active_slots.is_empty() {
+            return Ok(false);
+        }
+        let max_dec_batch = self
+            .dec_rungs
+            .last()
+            .map(|&(b, _)| b)
+            .unwrap_or(1)
+            .min(self.max_slots);
+
+        // (slot_idx, tok_id, pos, is_last_for_slot)
+        let mut entries: Vec<(usize, u32, usize, bool)> = Vec::with_capacity(max_dec_batch);
+
+        // 1. Always schedule already-decoding slots first (1 token/slot) so active streams never stall.
+        for &slot_idx in active_slots {
+            if entries.len() >= max_dec_batch {
+                break;
+            }
+            let slot = self.slots[slot_idx].as_ref().unwrap();
+            let prompt_len = slot
+                .prompt_override
+                .as_ref()
+                .map_or(self.prompt_ids.len(), Vec::len);
+            if slot.pos >= prompt_len {
+                entries.push((slot_idx, slot.last_token, slot.pos, true));
+            }
+        }
+
+        // 2. Pack contiguous prompt-prefill token runs from newly encoded slots into remaining capacity.
+        for &slot_idx in active_slots {
+            let budget = max_dec_batch.saturating_sub(entries.len());
+            if budget == 0 {
+                break;
+            }
+            let slot = self.slots[slot_idx].as_ref().unwrap();
+            let prompt = slot.prompt_override.as_deref().unwrap_or(&self.prompt_ids);
+            if slot.pos >= prompt.len() {
+                continue;
+            }
+            let rem = prompt.len() - slot.pos;
+            let take = rem.min(budget);
+            for k in 0..take {
+                let p = slot.pos + k;
+                entries.push((slot_idx, prompt[p], p, k + 1 == take));
+            }
+        }
+
+        let count = entries.len();
         if count == 0 {
             return Ok(false);
         }
         let (b_cap, dec_prog) = Self::pick_rung(&self.dec_rungs, count)?;
 
-        for (i, &slot_idx) in active_slots.iter().enumerate() {
+        for (i, &(slot_idx, tok, pos, _)) in entries.iter().enumerate() {
             let slot = self.slots[slot_idx].as_ref().unwrap();
-            let prompt = slot.prompt_override.as_deref().unwrap_or(&self.prompt_ids);
-            let tok = if slot.pos < prompt.len() {
-                prompt[slot.pos]
-            } else {
-                slot.last_token
-            };
             self.dec_tok_in_buf[i] = tok;
             self.dec_meta_buf[i] = SpeechEncDecDecMeta {
                 slot: slot_idx as u32,
-                pos: slot.pos as u32,
+                pos: pos as u32,
                 enc_len: slot.enc_len as u32,
                 active: 1,
             };
@@ -579,13 +623,16 @@ impl PacketEncDecTranscriber {
             std::slice::from_raw_parts(self.dec_tok_out_buf.as_ptr() as *const u32, count)
         };
         let mut any_finished = false;
-        for (i, &slot_idx) in active_slots.iter().enumerate() {
+        for (i, &(slot_idx, _, pos, is_last)) in entries.iter().enumerate() {
+            if !is_last {
+                continue;
+            }
             let slot = self.slots[slot_idx].as_mut().unwrap();
             let prompt_len = slot
                 .prompt_override
                 .as_ref()
                 .map_or(self.prompt_ids.len(), Vec::len);
-            slot.pos += 1;
+            slot.pos = pos + 1;
             if slot.pos >= prompt_len {
                 let tok = out_u32[i];
                 if tok == self.eos_id || slot.pos >= self.max_dec_per_slot {
