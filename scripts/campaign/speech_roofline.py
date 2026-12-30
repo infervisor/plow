@@ -11,6 +11,7 @@ arithmetic it actually runs (a DenseGemmF32 without its tensor-core flag is pric
 and its roofline time is max(bytes / BW, flops / peak).
 """
 import argparse, collections, json, math
+from pathlib import Path
 
 BW = 3.15e12
 PEAK = {"fp32": 47.6e12, "tf32": 389e12, "bf16": 803e12, "int8": 1600e12}
@@ -18,7 +19,7 @@ PEAK = {"fp32": 47.6e12, "tf32": 389e12, "bf16": 803e12, "int8": 1600e12}
 
 def apply_ceilings(path):
     global BW
-    c = json.load(open(path))
+    c = json.loads(Path(path).read_text())
     if "bw_gbps" in c:
         BW = float(c["bw_gbps"]) * 1e9
     if "fp32_tflops" in c:
@@ -34,7 +35,7 @@ def apply_ceilings(path):
 
 
 def load(path):
-    s = open(path).read()
+    s = Path(path).read_text()
     return json.loads(s[s.index("{\n"):])
 
 
@@ -139,6 +140,10 @@ def cost(inst, ctx):
         return g("S") * g("H") * 2 * 2, 0, "fp32"
     if op == "AttentionF32":
         b, q, kv, h, hw = g("batch", 1), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
+        if g("bias_head_stride") == 0x564F5800 and g("flags") == 0x201:
+            # VoxCPM bidirectional GQA uses i4/i5 for KV heads and head width.
+            nkv, dim = hw, g("in_stride")
+            return 2 * b * q * (2 * h + 2 * nkv) * dim, 4 * b * h * q * q * dim, "bf16"
         # v_col0 bit 31: fp16 operands/output; m16n8k16 fp16 tensor cores at q_rows >= 4 and q_rows * kv_rows >= 16
         # (useful FLOPs; aligned operands), FFMA below.
         if g("v_col0") >> 31:
@@ -167,6 +172,9 @@ def cost(inst, ctx):
             return b * (tail + new) * cz * 4 * 2, 0, "fp32"
         return b * tail * c * 4 * 2, 0, "fp32"
     if op == "RmsNormF32":
+        if g("flags") & 256:
+            width = g("group_width")
+            return 4 * width * (g("rows", 1) * g("groups", 1) + 1), 0, "bf16"
         return g("rows", 1) * g("groups", 1) * g("group_width", 0) * 4 * 2, 0, "fp32"
     if op == "RopeAxialF32":
         return g("rows", 1) * g("heads", 1) * g("head_width", 0) * 4 * 2, 0, "fp32"
@@ -176,6 +184,16 @@ def cost(inst, ctx):
         return g("rows") * g("channels") * g("frames") * 4 * 2, 0, "fp32"
     if op == "Q8GemmF32":
         m, n, k, p = g("M"), g("N"), g("K"), g("path")
+        # FP8-row GEMMs can also set the BF16 bit for their activations.
+        if p & 0x200 and not p & 0x80:
+            projections = 2 if g("activation") == 3 else 1
+            xbytes = m * k * (2 if p & 0x20 else 4)
+            ybytes = m * n * (2 if p & (0x40 | 0x1000) else 4)
+            # The disassembler only names t0..t3 for this opcode.
+            tensors = inst.get("raw", {}).get("t", [])
+            residual = len(tensors) > 4 and tensors[4] != 0xFFFF
+            extra = (4 * n if present(inst, "bias") else 0) + (ybytes if residual else 0)
+            return projections * n * k * 2 + xbytes + ybytes + extra, 2 * projections * m * n * k, "bf16"
         wbytes = n * (k // 32) * 34
         # path 0/1/2 = fp32; higher bits can mark bf16/int8 tensor-core paths if added
         prec = "int8" if (p & 16) else ("bf16" if (p & 8) else ("tf32" if (p & 4) else "fp32"))
@@ -222,6 +240,7 @@ def main():
     ap.add_argument("program", type=int)
     ap.add_argument("measure")
     ap.add_argument("--ctx", type=int, default=512)
+    ap.add_argument("--start", type=int, default=0, help="first instruction of a swept block (zero based)")
     ap.add_argument("--ceilings", help="calibrated ceilings JSON (perf-data/probes/<gpu>.json)")
     ap.add_argument("--label", default="")
     ap.add_argument("--json")
@@ -229,8 +248,11 @@ def main():
     if a.ceilings:
         apply_ceilings(a.ceilings)
     d = load(a.disasm)
-    rows = [json.loads(l) for l in open(a.measure) if l.startswith("{")]
+    with open(a.measure) as f:
+        rows = [json.loads(line) for line in f if line.startswith("{")]
     if rows and "role" in rows[0]:
+        if a.start:
+            ap.error("--start requires a cap sweep")
         # --each: one program per op; programs indexed by the measured program numbers.
         insts = [(d["programs"][r["program"]]["insts"][0], r["us"]) for r in rows]
         skeleton, total = 0.0, sum(u for _, u in insts)
@@ -242,7 +264,15 @@ def main():
         t = {r["cap"]: r[key] * scale for r in rows}
         skeleton = t.get(0, 0.0)
         total = t.get(-1, t.get(len(prog), max(t.values())))
-        ops = [(inst, max(t.get(n + 1, 0) - t.get(n, 0), 0.0)) for n, inst in enumerate(prog) if n + 1 in t and n in t]
+        if a.start:
+            if a.start < 0 or a.start not in t or a.start >= max(t):
+                ap.error("--start must be a measured cap before the end of the sweep")
+            if max(t) > len(prog) or any(n not in t for n in range(a.start, max(t))):
+                ap.error("the measured block needs consecutive instruction caps within the program")
+            total = t[max(t)] - t[a.start]
+            skeleton = 0.0
+        ops = [(inst, max(t[n + 1] - t[n], 0.0)) for n, inst in enumerate(prog)
+               if n >= a.start and n + 1 in t and n in t]
     per = collections.defaultdict(lambda: [0, 0.0, 0.0, 0.0, 0.0])
     out = []
     for inst, us in ops:
@@ -260,7 +290,8 @@ def main():
         print(f"{k:28s} {n:4d} {us:9.1f} {r:9.1f} {100 * r / max(us, 1e-9):6.1f} {by / max(us, 1e-9) / 1e3:7.0f} "
               f"{fl / max(us, 1e-9) / 1e6:8.2f} {100 * us / max(total, 1e-9):6.1f}")
     if a.json:
-        json.dump(dict(label=a.label, total_us=total, skeleton_us=skeleton, roof_us=roof_total, ops=out), open(a.json, "w"))
+        with open(a.json, "w") as f:
+            json.dump(dict(label=a.label, total_us=total, skeleton_us=skeleton, roof_us=roof_total, ops=out), f)
 
 
 if __name__ == "__main__":
