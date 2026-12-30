@@ -387,7 +387,7 @@ fn host_serve_bench() {
                     s.set_nodelay(true).unwrap();
                     let mut st = Stats::default();
                     while left
-                        .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                        .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
                         .is_ok()
                     {
                         one(&mut s, &req, stream, &mut st).await;

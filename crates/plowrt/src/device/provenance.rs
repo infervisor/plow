@@ -13,7 +13,7 @@ struct Lease {
 impl Lease {
     fn new() -> Arc<Self> {
         let id = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .expect("allocation provenance identity exhausted");
         Arc::new(Self {
             id,

@@ -56,7 +56,7 @@ impl KernargRetirement {
     pub(crate) fn new() -> Self {
         Self {
             queue: NEXT_QUEUE
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("kernarg queue identity exhausted"),
             issued: AtomicU64::new(0),
             published: AtomicU64::new(0),

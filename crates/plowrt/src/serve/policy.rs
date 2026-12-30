@@ -386,7 +386,7 @@ const UNSET: u8 = u8::MAX;
 pub fn set_co_sched(mode: crate::serve::cosched::CoSched) {
     use std::sync::atomic::Ordering;
     let free = crate::serve::cosched::CoSched::Free as u8;
-    let _ = CO_SCHED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+    let _ = CO_SCHED.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
         (cur == UNSET || cur == free).then_some(mode as u8)
     });
 }

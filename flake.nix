@@ -28,6 +28,7 @@
       # allowUnfree is for the CUDA toolchain only (nvcc's EULA); ROCm is free.
       # The insecure-package allowance is exactly the optional vllm baseline
       # shell (nixpkgs flags this release; it never enters a plow build).
+      rustVersion = "1.101.0";
       pkgsFor = system:
         let
           pkgsBase = import nixpkgs {
@@ -38,7 +39,7 @@
               permittedInsecurePackages = [ "python3.13-vllm-0.27.0" ];
             };
           };
-          rustPkg = pkgsBase.rust-bin.stable."1.99.0".default.override {
+          rustPkg = pkgsBase.rust-bin.stable.${rustVersion}.default.override {
             extensions = [ "rust-src" "rustfmt" "clippy" ];
           };
           rustPlatform = pkgsBase.makeRustPlatform {
@@ -543,37 +544,53 @@
               ++ lib.optionals isDarwin [ "metal" ] ++ [ "cpu" "dist" ];
           };
         }
-        // lib.optionalAttrs (system == "x86_64-linux") {
-          # A fully static, CPU-only runtime. `docs/BUILD.md` already establishes
-          # why this cannot be the default: a `crt-static` binary cannot `dlopen`,
-          # so a static GPU build makes the GPU path dead code. It exists for
-          # hosts where a glibc floor is the problem and no GPU is the answer.
-          plowrt-release-static = mkRelease {
-            features = [ "dist" ];
-            target = "x86_64-unknown-linux-musl";
-            rustPlatform = pkgs.pkgsStatic.rustPlatform;
-            suffix = "-static";
-          };
+        // lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            mkTargetRustPlatform = targetPkgs: target:
+              let
+                toolchain = pkgs.rust-bin.stable.${rustVersion}.default.override {
+                  targets = [ target ];
+                };
+              in
+              targetPkgs.makeRustPlatform {
+                cargo = toolchain;
+                rustc = toolchain;
+              };
+            rustPlatformStatic = mkTargetRustPlatform pkgs.pkgsStatic "x86_64-unknown-linux-musl";
+            rustPlatformAarch64 = mkTargetRustPlatform pkgs.pkgsCross.aarch64-multiplatform "aarch64-unknown-linux-gnu";
+          in
+          {
+            # A fully static, CPU-only runtime. `docs/BUILD.md` already establishes
+            # why this cannot be the default: a `crt-static` binary cannot `dlopen`,
+            # so a static GPU build makes the GPU path dead code. It exists for
+            # hosts where a glibc floor is the problem and no GPU is the answer.
+            plowrt-release-static = mkRelease {
+              features = [ "dist" ];
+              target = "x86_64-unknown-linux-musl";
+              rustPlatform = rustPlatformStatic;
+              suffix = "-static";
+            };
 
-          # The aarch64 Linux release, cross-built here so one CI runner
-          # publishes every Linux triple of a version from one commit.
-          plowrt-release-aarch64 = mkRelease {
-            features = [ "cuda" "hsa" "cpu" "dist" ];
-            target = "aarch64-unknown-linux-gnu";
-            rustPlatform = pkgs.pkgsCross.aarch64-multiplatform.rustPlatform;
-          };
+            # The aarch64 Linux release, cross-built here so one CI runner
+            # publishes every Linux triple of a version from one commit.
+            plowrt-release-aarch64 = mkRelease {
+              features = [ "cuda" "hsa" "cpu" "dist" ];
+              target = "aarch64-unknown-linux-gnu";
+              rustPlatform = rustPlatformAarch64;
+            };
 
-          # Cross-built from x86_64-linux; tests can't run on the build host.
-          plowrt-aarch64 = pkgs.pkgsCross.aarch64-multiplatform.rustPlatform.buildRustPackage {
-            pname = "plowrt-aarch64";
-            version = cargoVersion;
-            inherit src cargoLock;
-            buildFeatures = [ "cuda" "hsa" ];
-            cargoBuildFlags = [ "--package" "plowrt" ];
-            doCheck = false;
-            postInstall = "mv $out/bin/plowrt $out/bin/plowrt-aarch64";
-          };
-        });
+            # Cross-built from x86_64-linux; tests can't run on the build host.
+            plowrt-aarch64 = rustPlatformAarch64.buildRustPackage {
+              pname = "plowrt-aarch64";
+              version = cargoVersion;
+              inherit src cargoLock;
+              buildFeatures = [ "cuda" "hsa" ];
+              cargoBuildFlags = [ "--package" "plowrt" ];
+              doCheck = false;
+              postInstall = "mv $out/bin/plowrt $out/bin/plowrt-aarch64";
+            };
+          }
+        ));
 
       apps = forAll (system: {
         default = {

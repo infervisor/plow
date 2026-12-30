@@ -38,7 +38,7 @@ impl RetirementSlot {
     pub(crate) fn new() -> Self {
         Self {
             id: NEXT_SLOT
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .expect("retirement identity exhausted"),
             generation: 0,
             state: State::Ready,
