@@ -109,9 +109,30 @@ impl Out {
 
 /// JSON string escaping (no quotes), as `serde_json` writes it.
 pub fn escape_into(dst: &mut String, s: &str) {
+    #[cfg(feature = "stringzilla")]
+    if s.len() >= 32 {
+        use stringzilla::sz;
+        const ESCAPES: sz::Byteset = {
+            let mut set = sz::Byteset::from_bytes(b"\"\\");
+            let mut i = 0;
+            while i < 32 {
+                set.add_u8(i);
+                i += 1;
+            }
+            set
+        };
+        match sz::find_byteset(s, ESCAPES) {
+            Some(i) => return escape_from(dst, s, i),
+            None => return dst.push_str(s),
+        }
+    }
+    escape_from(dst, s, 0)
+}
+
+fn escape_from(dst: &mut String, s: &str, start: usize) {
     let b = s.as_bytes();
     let mut run = 0;
-    for (i, &c) in b.iter().enumerate() {
+    for (i, &c) in b.iter().enumerate().skip(start) {
         let esc: &str = match c {
             b'"' => "\\\"",
             b'\\' => "\\\\",
@@ -173,6 +194,7 @@ pub fn parser(spec: &ParseSpec) -> Box<dyn Parser> {
 }
 
 /// Where the next marker begins.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Hit {
     /// A whole marker at this offset: (offset, marker index).
     At(usize, usize),
@@ -181,8 +203,24 @@ enum Hit {
 }
 
 fn scan(s: &str, markers: &[&str]) -> Hit {
+    #[cfg(feature = "stringzilla")]
+    if s.len() >= 32 {
+        if let Some((first, others)) = markers.split_first() {
+            // A partial marker at the chunk boundary also starts with this byte.
+            let lead = first.as_bytes()[0];
+            if s.as_bytes()[0] != lead && others.iter().all(|m| m.as_bytes()[0] == lead) {
+                return match stringzilla::sz::find(s, [lead]) {
+                    Some(i) => scan_from(s, markers, i),
+                    None => Hit::Need(s.len()),
+                };
+            }
+        }
+    }
+    scan_from(s, markers, 0)
+}
+
+fn scan_from(s: &str, markers: &[&str], mut i: usize) -> Hit {
     let b = s.as_bytes();
-    let mut i = 0;
     while i < b.len() {
         let c = b[i];
         if markers.iter().any(|m| m.as_bytes()[0] == c) {
@@ -1974,6 +2012,91 @@ impl Parser for Harmony {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_chunks_match_scalar_scan_and_serde() {
+        for n in [0, 1, 20, 21, 22, 29, 30, 31, 32, 33, 511] {
+            let prefix = "x".repeat(n);
+            for markers in [
+                &[DS_CALLS_BEGIN][..],
+                &["</parameter>", "</function>", "</tool_call>"],
+                &["[ARGS]", "<tag>"],
+                &["説明", "説", "話"],
+            ] {
+                for marker in markers {
+                    for end in marker.char_indices().map(|(i, _)| i).chain([marker.len()]) {
+                        let s = format!("{prefix}é{}", &marker[..end]);
+                        assert_eq!(scan(&s, markers), scan_from(&s, markers, 0));
+                    }
+                }
+            }
+            let s = format!("{prefix}<other>日本</function></parameter>");
+            assert_eq!(
+                scan(&s, &["</parameter>", "</function>"]),
+                Hit::At(n + "<other>日本".len(), 1)
+            );
+            for byte in (0..32).chain([b'"', b'\\', b'x', 127]) {
+                let s = format!("{prefix}日本{}😀", char::from(byte));
+                let mut out = String::from("args=\"");
+                escape_into(&mut out, &s);
+                assert_eq!(
+                    format!("{out}\""),
+                    format!("args={}", serde_json::to_string(&s).unwrap())
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "hf-tokenizer", feature = "stringzilla"))]
+    #[test]
+    #[ignore = "CPU-only, run in release with --nocapture"]
+    fn host_tool_microbench() {
+        use crate::serve::mux::host_bench::compare;
+        use std::hint::black_box;
+
+        for n in [4, 16, 32, 64, 128, 512, 4096] {
+            let plain = "text".repeat(n / 4);
+            let markup = "<x> ".repeat(n / 4);
+            let reps = 524_288 / n;
+            for (name, s, markers) in [
+                ("tool", &plain, &["<tool_call>"][..]),
+                ("tool_xml", &plain, &["</parameter>", "</function>"]),
+                ("tool_markup", &markup, &["<tool_call>"]),
+            ] {
+                compare(
+                    name,
+                    n,
+                    reps,
+                    || scan_from(black_box(s), markers, 0),
+                    || scan(black_box(s), markers),
+                );
+            }
+            for (name, s) in [
+                ("escape", plain.clone()),
+                ("escape_late", format!("{}\n", &plain[..n - 1])),
+                ("escape_dense", "a\"b\\".repeat(n / 4)),
+            ] {
+                let mut a = String::with_capacity(n * 2);
+                let mut b = String::with_capacity(n * 2);
+                compare(
+                    name,
+                    n,
+                    reps,
+                    || {
+                        a.clear();
+                        escape_from(&mut a, black_box(&s), 0);
+                        black_box(&a).len()
+                    },
+                    || {
+                        b.clear();
+                        escape_into(&mut b, black_box(&s));
+                        black_box(&b).len()
+                    },
+                );
+                assert_eq!(a, b);
+            }
+        }
+    }
 
     #[test]
     fn escaping_matches_serde() {

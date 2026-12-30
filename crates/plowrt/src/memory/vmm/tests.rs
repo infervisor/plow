@@ -1040,6 +1040,25 @@ fn uniform_full_attention_attaches_without_snapshots() {
     assert_eq!(a.snap_bytes, 4);
 }
 
+fn route_pool() -> VmmKv {
+    let ops = Arc::new(MockVmm::default());
+    ops.granularity.store(64 << 10, Ordering::SeqCst);
+    let geo = VmmGeometry {
+        full_layers: vec![0, 1],
+        kvh_full: 1,
+        hd_full: 256,
+        slide_layers: vec![],
+        kvh_slide: 1,
+        hd_slide: 256,
+        window: 0,
+        elem: 2,
+        elem_slide: 2,
+        max_ctx: 32 * 1024 + 256,
+        batch: 2,
+    };
+    VmmKv::new(ops, geo, 64 << 10, 0).expect("pool")
+}
+
 /// DP router cost at dp=8: block hashing, route without the probe, route with it (hashing
 /// included). One rank holds half the prompt, so every rank is probed. Run with
 /// `cargo test --release -p plowrt --features cuda --lib dp_route_microbench -- --ignored --nocapture`.
@@ -1051,27 +1070,7 @@ fn dp_route_microbench() {
         v.sort_unstable();
         (v[v.len() / 2], v[v.len() * 99 / 100])
     }
-    let max_ctx = 32 * 1024 + 256;
-    let pools: Vec<VmmKv> = (0..8)
-        .map(|_| {
-            let ops = Arc::new(MockVmm::default());
-            ops.granularity.store(64 << 10, Ordering::SeqCst);
-            let geo = VmmGeometry {
-                full_layers: vec![0, 1],
-                kvh_full: 1,
-                hd_full: 256,
-                slide_layers: vec![],
-                kvh_slide: 1,
-                hd_slide: 256,
-                window: 0,
-                elem: 2,
-                elem_slide: 2,
-                max_ctx,
-                batch: 2,
-            };
-            VmmKv::new(ops, geo, 64 << 10, 0).expect("pool")
-        })
-        .collect();
+    let pools: Vec<VmmKv> = (0..8).map(|_| route_pool()).collect();
     let br = pools[0].block_rows();
     let set = DpSet::new(
         "m",
@@ -1087,7 +1086,10 @@ fn dp_route_microbench() {
         set.ranks[r].set_up(true);
         set.set_probe(r, p.prefix_probe());
     }
-    println!("block_rows {br}");
+    println!(
+        "block_rows {br} stringzilla={}",
+        cfg!(feature = "stringzilla")
+    );
     println!(
         "{:>6} {:>16} {:>16} {:>16} {:>18}",
         "prompt", "hash p50/p99", "route p50/p99", "+probe p50/p99", "probe-hash p50/p99"
@@ -1261,13 +1263,22 @@ fn cached_rows_are_reread_only_when_the_cache_moves() {
 #[test]
 #[ignore = "microbench; run with --ignored"]
 fn admission_pass_microbench() {
+    for p in [uniform_pool(Arc::new(MockVmm::default())), route_pool()] {
+        measure_admission_pass(p);
+    }
+}
+
+fn measure_admission_pass(p: VmmKv) {
     use crate::serve::mux::{refresh_cached_rows, Job, JobOpts};
-    let ops = Arc::new(MockVmm::default());
-    let p = uniform_pool(ops.clone());
+    let br = p.block_rows();
+    println!(
+        "block_rows {br} stringzilla={}",
+        cfg!(feature = "stringzilla")
+    );
     let probe = p.prefix_probe().expect("prefix reuse");
-    let pr = prompt(17);
+    let pr = prompt((2 * br + 1) as usize);
     assert!(p.try_attach(0, &pr).unwrap().is_none());
-    p.ensure_rows(0, 17).unwrap();
+    p.ensure_rows(0, 2 * br + 1).unwrap();
     p.publish(0, &pr, 4, |_va| Ok(())).unwrap();
     let median = |mut v: Vec<f64>| {
         v.sort_by(|a, b| a.total_cmp(b));
@@ -5682,6 +5693,26 @@ fn release_retire_races_admission_attach_and_the_reclaimer() {
     assert_eq!(ops.violations.load(Ordering::SeqCst), 0);
     drop(p);
     assert_balanced(&ops);
+}
+
+#[test]
+fn hash_blocks_covers_whole_blocks_and_chains_changes() {
+    for rows in [16, 127, 128, 129, 2048] {
+        let mut ids = prompt(3 * rows + 1);
+        let hashes = hash_blocks(&ids, rows as u32);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(hash_blocks(&ids[..2 * rows], rows as u32), hashes[..2]);
+        ids[3 * rows] ^= 1;
+        assert_eq!(hash_blocks(&ids, rows as u32), hashes);
+        for offset in [0, rows / 2, rows - 1] {
+            ids[rows + offset] ^= 1 << 24;
+            let changed = hash_blocks(&ids, rows as u32);
+            assert_eq!(changed[0], hashes[0]);
+            assert_ne!(changed[1], hashes[1]);
+            assert_ne!(changed[2], hashes[2]);
+            ids[rows + offset] ^= 1 << 24;
+        }
+    }
 }
 
 #[test]

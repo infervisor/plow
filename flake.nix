@@ -38,7 +38,7 @@
               permittedInsecurePackages = [ "python3.13-vllm-0.27.0" ];
             };
           };
-          rustPkg = pkgsBase.rust-bin.stable."1.99.0".default.override {
+          rustPkg = pkgsBase.rust-bin.stable."1.101.0".default.override {
             extensions = [ "rust-src" "rustfmt" "clippy" ];
           };
           rustPlatform = pkgsBase.makeRustPlatform {
@@ -250,6 +250,7 @@
                 inherit src cargoLock;
                 buildFeatures = features;
                 cargoBuildFlags = [ "--package" "plowrt" ];
+                env.PCRE2_SYS_STATIC = "1";
                 # What `plowrt --version` prints: the published version, commit
                 # included, not the bare semver.
                 env.PLOW_RELEASE_VERSION = releaseVersion;
@@ -633,6 +634,7 @@
 
           default = pkgs.mkShell {
             name = "plow-dev";
+            PCRE2_SYS_STATIC = "1";
             packages = [
               pkgs.cargo
               pkgs.rustc

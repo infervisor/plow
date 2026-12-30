@@ -4,13 +4,17 @@
 //! device work is a two-instruction CPU walk, so what is measured is the host path: HTTP, the
 //! handler, tokenize, admission, the tick's token emit (detokenize + channel send), SSE framing and
 //! the write path. A raw HTTP/1.1 client on its own runtime drives it. Reported per cell: server
-//! CPU (threads not owned by the client) per request and per token, heap allocations per request
+//! CPU on Linux (process CPU including the client on macOS), heap allocations per request
 //! and per token (counting allocator, client threads excluded), and client-side latency.
 //!
 //! `HOSTBENCH_TOKENIZER` (a `tokenizer.json`) swaps the byte tokenizer for a real one;
 //! `HOSTBENCH_SCALE` multiplies the request counts; `HOSTBENCH_CELLS=a,b` runs only those cells.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(feature = "mimalloc")]
+use mimalloc::MiMalloc as BackendAlloc;
+#[cfg(not(feature = "mimalloc"))]
+use std::alloc::System as BackendAlloc;
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -54,28 +58,35 @@ fn allocs() -> u64 {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         count(l.size());
-        System.alloc(l)
+        BackendAlloc.alloc(l)
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         count(l.size());
-        System.alloc_zeroed(l)
+        BackendAlloc.alloc_zeroed(l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         count(n);
-        System.realloc(p, l, n)
+        BackendAlloc.realloc(p, l, n)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
+        BackendAlloc.dealloc(p, l)
     }
 }
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// CPU ms of every thread of this process whose name does not start with `cli`.
-fn server_cpu_ms() -> f64 {
-    let tick = 100.0; // USER_HZ
-    let mut ms = 0.0;
+#[derive(Default)]
+struct CpuMs {
+    measured: f64,
+    client: f64,
+    kernel: f64,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cpu_ms() -> CpuMs {
+    let tick_ms = 1000.0 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let mut ms = CpuMs::default();
     for e in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
         let Ok(raw) = std::fs::read_to_string(e.path().join("stat")) else {
             continue;
@@ -83,16 +94,40 @@ fn server_cpu_ms() -> f64 {
         let (Some(a), Some(b)) = (raw.find('('), raw.rfind(')')) else {
             continue;
         };
-        if raw[a + 1..b].starts_with("cli") {
-            continue;
-        }
         let f: Vec<&str> = raw[b + 2..].split_whitespace().collect();
-        ms += (f[11].parse::<f64>().unwrap() + f[12].parse::<f64>().unwrap()) * 1000.0 / tick;
+        let kernel = f[12].parse::<f64>().unwrap() * tick_ms;
+        let total = f[11].parse::<f64>().unwrap() * tick_ms + kernel;
+        if raw[a + 1..b].starts_with("cli") {
+            ms.client += total;
+        } else {
+            ms.measured += total;
+            ms.kernel += kernel;
+        }
     }
     ms
 }
 
-/// Server CPU is summed from /proc at 10 ms resolution; cells run long enough for that to vanish.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_usage() -> libc::rusage {
+    let mut usage = std::mem::MaybeUninit::uninit();
+    // getrusage initializes the output on success.
+    unsafe {
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
+        usage.assume_init()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cpu_ms() -> CpuMs {
+    let usage = process_usage();
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+    CpuMs {
+        measured: ms(usage.ru_utime) + ms(usage.ru_stime),
+        kernel: ms(usage.ru_stime),
+        client: 0.0,
+    }
+}
+
 struct Cell_ {
     name: &'static str,
     conc: usize,
@@ -106,6 +141,7 @@ struct Cell_ {
 struct Stats {
     ttft_us: Vec<f64>,
     itl_us: Vec<f64>,
+    chunk_gap_us: Vec<f64>,
     e2e_us: Vec<f64>,
     tokens: usize,
 }
@@ -131,7 +167,7 @@ async fn read_head(s: &mut tokio::net::TcpStream, buf: &mut Vec<u8>) -> usize {
 }
 
 /// One request over a kept-alive connection: returns (ttft, inter-token gaps, e2e, tokens).
-async fn one(s: &mut tokio::net::TcpStream, req: &[u8], stream: bool, st: &mut Stats) {
+async fn one(s: &mut tokio::net::TcpStream, req: &[u8], expected: Option<usize>, st: &mut Stats) {
     let t0 = Instant::now();
     s.write_all(req).await.unwrap();
     let mut buf = Vec::with_capacity(16 * 1024);
@@ -143,6 +179,7 @@ async fn one(s: &mut tokio::net::TcpStream, req: &[u8], stream: bool, st: &mut S
     let mut body = buf.split_off(head);
     let mut tmp = vec![0u8; 64 * 1024];
     if let Some(i) = head_s.find("content-length:") {
+        assert!(expected.is_none(), "expected an SSE response");
         let len: usize = head_s[i + 15..]
             .lines()
             .next()
@@ -160,8 +197,9 @@ async fn one(s: &mut tokio::net::TcpStream, req: &[u8], stream: bool, st: &mut S
         st.tokens += v["usage"]["completion_tokens"].as_u64().unwrap() as usize;
         return;
     }
-    // Chunked: count `data:` frames carrying a token, timestamp each read that delivers some.
+    // Hyper preserves each body item as an HTTP/1 chunk, even across partial reads.
     let (mut pos, mut last, mut first, mut n_tok) = (0usize, t0, None, 0usize);
+    let mut done = false;
     loop {
         let mut progressed = true;
         while progressed {
@@ -178,25 +216,31 @@ async fn one(s: &mut tokio::net::TcpStream, req: &[u8], stream: bool, st: &mut S
                 break;
             }
             if size == 0 {
+                assert!(done, "SSE stream ended without [DONE]");
+                assert_eq!(Some(n_tok), expected);
                 st.e2e_us.push(t0.elapsed().as_secs_f64() * 1e6);
                 st.tokens += n_tok;
                 return;
             }
             let chunk = &body[pos + eol + 2..pos + eol + 2 + size];
+            assert!(!done, "unexpected chunk after [DONE]");
+            done = chunk.ends_with(b"data: [DONE]\n\n");
             let toks = chunk
                 .windows(20)
                 .filter(|w| w == b"\"finish_reason\":null")
                 .count();
-            if toks > 0 && stream {
+            if toks > 0 {
                 let now = Instant::now();
                 match first {
                     None => {
                         first = Some(now);
                         st.ttft_us.push((now - t0).as_secs_f64() * 1e6);
                     }
-                    Some(_) => st
-                        .itl_us
-                        .push((now - last).as_secs_f64() * 1e6 / toks as f64),
+                    Some(_) => {
+                        let gap = (now - last).as_secs_f64() * 1e6;
+                        st.chunk_gap_us.push(gap);
+                        st.itl_us.push(gap / toks as f64);
+                    }
                 }
                 last = now;
                 n_tok += toks;
@@ -226,6 +270,13 @@ fn request(prompt: &str, max_tokens: usize, stream: bool) -> Vec<u8> {
 #[test]
 #[ignore = "microbench; run with --ignored"]
 fn host_serve_bench() {
+    println!(
+        "HOSTBENCH fastokens={} mimalloc={} pulp={} stringzilla={}",
+        cfg!(feature = "fastokens"),
+        cfg!(feature = "mimalloc"),
+        cfg!(feature = "pulp"),
+        cfg!(feature = "stringzilla")
+    );
     let dir = std::env::temp_dir().join(format!("plowrt_hostserve_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     common::write_bundle_with_sample_batch(&dir, "hb", 64);
@@ -353,6 +404,22 @@ fn host_serve_bench() {
             long: false,
         },
         Cell_ {
+            name: "req_c64_t128",
+            conc: 64,
+            requests: 1280,
+            max_tokens: 128,
+            stream: false,
+            long: false,
+        },
+        Cell_ {
+            name: "stream_c64_t16",
+            conc: 64,
+            requests: 4000,
+            max_tokens: 16,
+            stream: true,
+            long: false,
+        },
+        Cell_ {
             name: "stream_c64_t128",
             conc: 64,
             requests: 1280,
@@ -361,7 +428,12 @@ fn host_serve_bench() {
             long: false,
         },
     ];
-    println!("HOSTSERVE cell req tok wall_s req/s tok/s srv_cpu_us/req srv_cpu_us/tok allocs/req allocs/tok ttft_p50_us itl_p50_us e2e_p50_us");
+    let scope = if cfg!(target_os = "macos") {
+        "process"
+    } else {
+        "srv"
+    };
+    println!("HOSTSERVE cell req tok wall_s req/s tok/s {scope}_cpu_us/req {scope}_cpu_us/tok allocs/req allocs/tok ttft_p50_us itl_p50_us e2e_p50_us ttft_p99_us itl_p99_us e2e_p99_us");
     let only = std::env::var("HOSTBENCH_CELLS").ok();
     for cell in cells.iter().filter(|c| {
         c.name == "warm"
@@ -375,13 +447,16 @@ fn host_serve_bench() {
             cell.max_tokens,
             cell.stream,
         ));
-        let (cpu0, a0) = (server_cpu_ms(), allocs());
+        let (cpu0, a0) = (cpu_ms(), allocs());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let usage0 = process_usage();
         let t0 = Instant::now();
         let left = Arc::new(AtomicU64::new(requests as u64));
         let mut stats = cli.block_on(async {
             let mut tasks = Vec::new();
             for _ in 0..cell.conc {
-                let (req, left, stream) = (Arc::clone(&req), Arc::clone(&left), cell.stream);
+                let (req, left) = (Arc::clone(&req), Arc::clone(&left));
+                let expected = cell.stream.then_some(cell.max_tokens);
                 tasks.push(tokio::spawn(async move {
                     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
                     s.set_nodelay(true).unwrap();
@@ -390,7 +465,7 @@ fn host_serve_bench() {
                         .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
                         .is_ok()
                     {
-                        one(&mut s, &req, stream, &mut st).await;
+                        one(&mut s, &req, expected, &mut st).await;
                     }
                     st
                 }));
@@ -400,6 +475,7 @@ fn host_serve_bench() {
                 let st = t.await.unwrap();
                 all.ttft_us.extend(st.ttft_us);
                 all.itl_us.extend(st.itl_us);
+                all.chunk_gap_us.extend(st.chunk_gap_us);
                 all.e2e_us.extend(st.e2e_us);
                 all.tokens += st.tokens;
             }
@@ -407,10 +483,38 @@ fn host_serve_bench() {
         });
         let wall = t0.elapsed().as_secs_f64();
         std::thread::sleep(Duration::from_millis(50));
-        let (cpu, n_allocs) = (server_cpu_ms() - cpu0, allocs() - a0);
+        let (cpu1, n_allocs) = (cpu_ms(), allocs() - a0);
+        let cpu = cpu1.measured - cpu0.measured;
         let tok = stats.tokens.max(1) as f64;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let usage = process_usage();
+            let switches = usage.ru_nvcsw - usage0.ru_nvcsw + usage.ru_nivcsw - usage0.ru_nivcsw;
+            let client = if cfg!(target_os = "macos") {
+                f64::NAN
+            } else {
+                (cpu1.client - cpu0.client) * 1e3 / tok
+            };
+            println!(
+                "HOSTCPU {} workers={} {scope}_kernel_us/tok={:.3} client_us/tok={client:.3} process_switches/tok={:.3}",
+                cell.name,
+                srv.metrics().num_workers(),
+                (cpu1.kernel - cpu0.kernel) * 1e3 / tok,
+                switches as f64 / tok,
+            );
+        }
+        if cell.stream {
+            let chunks = stats.ttft_us.len() + stats.chunk_gap_us.len();
+            println!(
+                "HOSTSSE {} tokens/chunk={:.2} chunk_gap_p50_us={:.1} chunk_gap_p99_us={:.1}",
+                cell.name,
+                tok / chunks as f64,
+                pct(&mut stats.chunk_gap_us, 0.5),
+                pct(&mut stats.chunk_gap_us, 0.99),
+            );
+        }
         println!(
-            "HOSTSERVE {} {} {} {:.2} {:.0} {:.0} {:.1} {:.2} {:.0} {:.1} {:.0} {:.1} {:.0}",
+            "HOSTSERVE {} {} {} {:.2} {:.0} {:.0} {:.1} {:.2} {:.0} {:.1} {:.0} {:.1} {:.0} {:.0} {:.1} {:.0}",
             cell.name,
             requests,
             stats.tokens,
@@ -424,7 +528,20 @@ fn host_serve_bench() {
             pct(&mut stats.ttft_us, 0.5),
             pct(&mut stats.itl_us, 0.5),
             pct(&mut stats.e2e_us, 0.5),
+            pct(&mut stats.ttft_us, 0.99),
+            pct(&mut stats.itl_us, 0.99),
+            pct(&mut stats.e2e_us, 0.99),
         );
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let rss = process_usage().ru_maxrss;
+        let kib = if cfg!(target_os = "macos") {
+            rss / 1024
+        } else {
+            rss
+        };
+        println!("HOSTBENCH peak_rss_kib={kib}");
     }
     drop(cli);
     srv.shutdown_timeout(Duration::from_secs(1));

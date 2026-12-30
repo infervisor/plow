@@ -25,6 +25,63 @@ fn strings(path: &std::path::Path) -> Vec<String> {
     serde_json::from_slice(&std::fs::read(path).expect("read input")).expect("string array")
 }
 
+pub(crate) fn compare<T>(
+    op: &str,
+    size: usize,
+    iterations: usize,
+    mut a: impl FnMut() -> T,
+    mut b: impl FnMut() -> T,
+) {
+    use std::hint::black_box;
+    let time = |f: &mut dyn FnMut() -> T| {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            black_box(f());
+        }
+        start.elapsed().as_secs_f64() * 1e9 / iterations as f64
+    };
+    let (mut control, mut candidate) = (Vec::new(), Vec::new());
+    for i in 0..9 {
+        if i % 2 == 0 {
+            control.push(time(&mut a));
+            candidate.push(time(&mut b));
+        } else {
+            candidate.push(time(&mut b));
+            control.push(time(&mut a));
+        }
+    }
+    let (a, b) = (median(control), median(candidate));
+    println!(
+        "HOSTBENCH {op} size={size} rust_ns={a:.1} candidate_ns={b:.1} speedup={:.2}x",
+        a / b
+    );
+}
+
+#[test]
+#[ignore = "CPU-only, run in release with --nocapture"]
+fn host_prefix_hash_microbench() {
+    use crate::memory::{kv_store::chain_hashes, vmm::hash_blocks};
+    use std::hint::black_box;
+
+    println!("HOSTBENCH stringzilla={}", cfg!(feature = "stringzilla"));
+    let ids: Vec<u32> = (0..8192).map(|i| i * 37 % 7919).collect();
+    for rows in [16, 64, 128, 256, 512, 2048] {
+        compare(
+            "hash_8192_tokens",
+            rows,
+            256,
+            || {
+                chain_hashes::<rustc_hash::FxHasher>(
+                    black_box(&ids),
+                    rows as u32,
+                    0xcbf2_9ce4_8422_2325,
+                )
+            },
+            || hash_blocks(black_box(&ids), rows as u32),
+        );
+    }
+}
+
 #[test]
 #[ignore]
 fn host_path_microbench() {

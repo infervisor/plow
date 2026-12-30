@@ -2,3 +2,5 @@
 # test-thread default (mla::glm_tests overflows). plowc runs it on the 8 MiB main thread.
 [env]
 RUST_MIN_STACK = "8388608"
+# Fastokens must use the bundled PCRE2 even when pkg-config finds a shared copy.
+PCRE2_SYS_STATIC = { value = "1", force = true }

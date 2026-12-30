@@ -2058,13 +2058,11 @@ const SPLIT_MIN_CHARS: usize = 40;
 /// A cloning reference (base64 or a data URL) as mono PCM at `rate`, at most `max` samples.
 fn reference_pcm(audio: &str, rate: u32, max: usize) -> Result<Vec<f32>, (String, &'static str)> {
     use crate::serve::mm::media;
-    use base64::Engine as _;
     let bad = |m: String| (m, "ref_audio");
     let bytes = if audio.starts_with("data:") {
         media::data_url(audio).map_err(bad)?.1
     } else {
-        base64::engine::general_purpose::STANDARD
-            .decode(audio.trim())
+        media::decode_standard(audio.trim().as_bytes())
             .map_err(|e| bad(format!("`ref_audio` is not base64 audio: {e}")))?
     };
     let seconds = max as f64 / f64::from(rate);

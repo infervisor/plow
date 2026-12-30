@@ -4,7 +4,11 @@
 //! allocations per token. `TOOLBENCH_TOKENIZER` (a `tokenizer.json`) supplies the real
 //! special-token list; otherwise a Gemma-like list is used.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(feature = "mimalloc")]
+use mimalloc::MiMalloc as BackendAlloc;
+#[cfg(not(feature = "mimalloc"))]
+use std::alloc::System as BackendAlloc;
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,18 +26,18 @@ static ALLOCS: AtomicU64 = AtomicU64::new(0);
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
-        System.alloc(l)
+        BackendAlloc.alloc(l)
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
-        System.alloc_zeroed(l)
+        BackendAlloc.alloc_zeroed(l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
-        System.realloc(p, l, n)
+        BackendAlloc.realloc(p, l, n)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
+        BackendAlloc.dealloc(p, l)
     }
 }
 

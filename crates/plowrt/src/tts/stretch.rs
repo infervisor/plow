@@ -156,6 +156,22 @@ impl Stretch {
     /// The offset within `±search` of `ideal` whose head best matches the segment at `target`,
     /// by cross-correlation normalized on the candidate (the target's norm is the same for all).
     fn best(&self, ideal: u64, target: u64) -> u64 {
+        #[cfg(feature = "pulp")]
+        {
+            let lo = ideal.saturating_sub(self.search as u64).max(self.base);
+            let hi = ideal + self.search as u64;
+            let offset = pulp::Arch::new().dispatch(Overlap {
+                want: &self.buf[self.at(target)..self.at(target) + self.hop],
+                samples: &self.buf[self.at(lo)..self.at(hi) + self.hop],
+            });
+            lo + offset as u64
+        }
+        #[cfg(not(feature = "pulp"))]
+        self.best_scalar(ideal, target)
+    }
+
+    #[cfg(any(test, not(feature = "pulp")))]
+    fn best_scalar(&self, ideal: u64, target: u64) -> u64 {
         let want = &self.buf[self.at(target)..self.at(target) + self.hop];
         let lo = ideal.saturating_sub(self.search as u64).max(self.base);
         let hi = ideal + self.search as u64;
@@ -177,11 +193,97 @@ impl Stretch {
     }
 }
 
+#[cfg(feature = "pulp")]
+struct Overlap<'a> {
+    want: &'a [f32],
+    samples: &'a [f32],
+}
+
+#[cfg(feature = "pulp")]
+impl pulp::WithSimd for Overlap<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) -> usize {
+        // Each lane scores a different offset. Keep the original addition order and
+        // separate multiply/adds, since tiny rounding changes can flip a near tie.
+        let count = self.samples.len() - self.want.len() + 1;
+        let mut best = (f32::NEG_INFINITY, 0);
+        for base in (0..count).step_by(S::F32_LANES) {
+            let n = S::F32_LANES.min(count - base);
+            let mut dot = simd.splat_f32s(0.);
+            let mut norm = dot;
+            for (i, &w) in self.want.iter().enumerate() {
+                let x = simd.partial_load_f32s(&self.samples[base + i..base + i + n]);
+                dot = simd.add_f32s(dot, simd.mul_f32s(simd.splat_f32s(w), x));
+                norm = simd.add_f32s(norm, simd.mul_f32s(x, x));
+            }
+            let dots: &[f32] = bytemuck::cast_slice(std::slice::from_ref(&dot));
+            let norms: &[f32] = bytemuck::cast_slice(std::slice::from_ref(&norm));
+            for lane in 0..n {
+                let score = dots[lane] / (norms[lane].sqrt() + 1e-9);
+                if score > best.0 {
+                    best = (score, base + lane);
+                }
+            }
+        }
+        best.1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const RATE: u32 = 24_000;
+
+    #[cfg(feature = "pulp")]
+    #[test]
+    fn overlap_preserves_ties_and_partial_vectors() {
+        for rate in [8_000, 22_050, 24_000, 44_100, 48_000] {
+            let mut stretch = Stretch::new(rate, 1.5).unwrap();
+            let ideal = (2 * stretch.hop) as u64;
+            stretch.buf = vec![0.0; 4 * stretch.hop];
+            assert_eq!(stretch.best(ideal, 0), ideal - stretch.search as u64);
+            stretch.buf = tone(4 * stretch.hop, 220.0 * RATE as f64 / rate as f64);
+            for target in [0, 7, ideal - 1, ideal + stretch.search as u64] {
+                assert_eq!(
+                    stretch.best(ideal, target),
+                    stretch.best_scalar(ideal, target)
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "hf-tokenizer", feature = "pulp"))]
+    #[test]
+    #[ignore = "CPU-only, run in release with --nocapture"]
+    fn host_stretch_microbench() {
+        use crate::serve::mux::host_bench::compare;
+        use std::hint::black_box;
+
+        for rate in [24_000, 48_000] {
+            let mut stretch = Stretch::new(rate, 1.5).unwrap();
+            let ideal = (2 * stretch.hop) as u64;
+            for (name, noise) in [("tone", 0.0), ("near_tie", 0.0001), ("mixed", 0.2)] {
+                stretch.buf = tone(4 * stretch.hop, 220.0 * RATE as f64 / rate as f64);
+                for (i, x) in stretch.buf.iter_mut().enumerate() {
+                    *x += noise * ((i * 37 % 101) as f32 / 101.0 - 0.5);
+                }
+                for t in 0..64 {
+                    assert_eq!(stretch.best(ideal, t), stretch.best_scalar(ideal, t));
+                }
+                println!("HOSTBENCH stretch_pulp rate={rate} signal={name} changed_offsets=0/64");
+            }
+            compare(
+                "stretch_pulp",
+                stretch.hop,
+                16,
+                || black_box(&stretch).best_scalar(ideal, 0),
+                || black_box(&stretch).best(ideal, 0),
+            );
+        }
+    }
 
     fn tone(n: usize, hz: f64) -> Vec<f32> {
         (0..n)

@@ -198,6 +198,9 @@ pub fn sample_with_scratch(
     let allowed = |i: usize| mask.map_or(true, |m| m.get(i).copied().unwrap_or(false));
 
     if params.is_greedy() {
+        if mask.is_none() {
+            return argmax(logits);
+        }
         // Greedy over the allowed set.
         let mut best = 0usize;
         let mut best_v = f32::NEG_INFINITY;

@@ -170,6 +170,8 @@ pub fn load_tokenizer_with(dir: &Path, checkpoint: &Path) -> Arc<dyn Tokenize> {
 #[cfg(feature = "hf-tokenizer")]
 pub struct HfTokenizer {
     inner: tokenizers::Tokenizer,
+    #[cfg(feature = "fastokens")]
+    encoder: Option<Box<fastokens::Tokenizer>>,
     /// `get_vocab_size(true)` rebuilds the whole vocab map per call (~10 ms on a 154k vocab);
     /// the vocabulary never changes after load.
     vocab_size: usize,
@@ -324,6 +326,51 @@ fn encode_split(
 
 #[cfg(feature = "hf-tokenizer")]
 impl HfTokenizer {
+    #[cfg(feature = "fastokens")]
+    fn bpe_encoder(
+        inner: &tokenizers::Tokenizer,
+        vocab_size: usize,
+    ) -> Option<Box<fastokens::Tokenizer>> {
+        if !matches!(inner.get_model(), tokenizers::models::ModelWrapper::BPE(b)
+            if b.dropout.is_none() && !b.ignore_merges)
+            || inner.get_truncation().is_some()
+            || inner.get_padding().is_some()
+        {
+            return None;
+        }
+        // Serialize the effective pipeline, including any checkpoint-specific overrides.
+        let encoder = fastokens::Tokenizer::from_json(serde_json::to_value(inner).ok()?).ok()?;
+        if encoder.vocab_size() != vocab_size {
+            return None;
+        }
+        let check = |probe: &str| {
+            for special in [false, true] {
+                if encoder.encode_with_special_tokens(probe, special).ok()?
+                    != inner.encode_fast(probe, special).ok()?.get_ids()
+                {
+                    return None;
+                }
+            }
+            Some(())
+        };
+        for probe in [
+            "",
+            " hello\nworld  123!",
+            "a\u{301} 日本 नमस्ते 🦀",
+            "\r\n\t\0🧑🏿‍💻",
+            "<|im_start|>user\n<start_of_turn>",
+        ] {
+            check(probe)?;
+        }
+        for token in inner.get_added_vocabulary().get_vocab().keys() {
+            check(token)?;
+            check(&format!("a {token} b"))?;
+            check(&format!("a{token}b"))?;
+            check(&format!("{token}{token}"))?;
+        }
+        Some(Box::new(encoder))
+    }
+
     pub fn from_qwen2_files(dir: &Path) -> crate::Result<Self> {
         let fail = |e: String| crate::RuntimeError::Msg(format!("Qwen2 tokenizer: {e}"));
         let config: serde_json::Value = serde_json::from_slice(
@@ -408,8 +455,15 @@ impl HfTokenizer {
             .max()
             .unwrap_or(1)
             .saturating_mul(4);
+        let vocab_size = inner.get_vocab_size(true);
         HfTokenizer {
-            vocab_size: inner.get_vocab_size(true),
+            #[cfg(feature = "fastokens")]
+            encoder: if rt.encode_fast {
+                Self::bpe_encoder(&inner, vocab_size)
+            } else {
+                None
+            },
+            vocab_size,
             max_token_bytes,
             table: super::detok::DecodeTable::build(&inner),
             inner,
@@ -474,6 +528,12 @@ impl Tokenize for HfTokenizer {
     }
 
     fn encode_with_special_tokens(&self, text: &str, add_special_tokens: bool) -> Vec<u32> {
+        #[cfg(feature = "fastokens")]
+        if let Some(encoder) = &self.encoder {
+            if let Ok(ids) = encoder.encode_with_special_tokens(text, add_special_tokens) {
+                return ids;
+            }
+        }
         if let (Some(floor), Some(Some(pool))) = (self.split_min, ENCODE_POOL.get()) {
             if let Some(ids) = encode_split(&self.inner, pool, text, add_special_tokens, floor) {
                 return ids;
@@ -699,6 +759,89 @@ mod tests {
                 "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": merges}
         });
         tokenizers::Tokenizer::from_str(&json.to_string()).unwrap()
+    }
+
+    #[cfg(feature = "fastokens")]
+    #[test]
+    fn fastokens_matches_metaspace_bpe() {
+        let mut inner = gemma_like(false);
+        inner
+            .add_tokens([tokenizers::AddedToken::from("whole", false)
+                .single_word(true)
+                .normalized(false)])
+            .unwrap();
+        let whole = inner.token_to_id("whole").unwrap();
+        let tok = HfTokenizer::loaded(inner);
+        assert!(tok.encoder.is_some());
+        assert_eq!(tok.encode("whole"), [whole]);
+        assert!(!tok.encode("awholeb").contains(&whole));
+        for s in [
+            "hello world <|user|>",
+            "a<|user|>b awholeb whole",
+            "<|user|><|user|>wholewhole",
+            "  it's 123\n日本",
+            "ab c".repeat(1024).as_str(),
+        ] {
+            for special in [false, true] {
+                assert_eq!(
+                    tok.encode_with_special_tokens(s, special),
+                    tok.inner.encode_fast(s, special).unwrap().get_ids()
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "fastokens")]
+    #[test]
+    fn fastokens_falls_back_for_unsupported_models() {
+        let glm = glm_like(false);
+        assert!(HfTokenizer::bpe_encoder(&glm, glm.get_vocab_size(true)).is_none());
+        let mut inner = gemma_like(false);
+        inner.with_padding(Some(Default::default()));
+        assert!(HfTokenizer::bpe_encoder(&inner, inner.get_vocab_size(true)).is_none());
+    }
+
+    #[cfg(feature = "fastokens")]
+    #[test]
+    #[ignore = "set HOSTBENCH_TOKENIZER to a BPE tokenizer.json"]
+    fn host_fastokens_parity() {
+        use crate::serve::mux::host_bench::compare;
+        let mut tok =
+            HfTokenizer::from_file(Path::new(&std::env::var("HOSTBENCH_TOKENIZER").unwrap()))
+                .unwrap();
+        let encoder = tok.encoder.take().expect("Fastokens fell back to HF");
+        for text in texts()
+            .into_iter()
+            .take(8)
+            .chain(
+                tok.added_tokens()
+                    .into_iter()
+                    .map(|(t, _)| format!("a {t} b")),
+            )
+            .chain([
+                "\r\n\t\0🧑🏿‍💻 e\u{301} नमस्ते 中文 العربية".into(),
+                "a".repeat(16384),
+            ])
+        {
+            for special in [false, true] {
+                let ids = encoder.encode_with_special_tokens(&text, special).unwrap();
+                let expected = tok.inner.encode_fast(text.as_str(), special).unwrap();
+                assert!(
+                    ids == expected.get_ids(),
+                    "ID mismatch for {text:.80} special={special}"
+                );
+            }
+        }
+        for len in [1, 128, 1024] {
+            let input = "The quick brown fox jumps over the lazy dog. ".repeat(len);
+            compare(
+                "fastokens",
+                input.len(),
+                8,
+                || tok.encode(&input),
+                || encoder.encode_with_special_tokens(&input, false).unwrap(),
+            );
+        }
     }
 
     #[test]
