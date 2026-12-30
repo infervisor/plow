@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use crate::asr::frontend::PacketLogMelFrontend;
 use crate::exec::packet_runtime::{
-    load_packet_runtime, BoundPacketPipeline, PacketAsset, PacketData, PacketRuntime, PacketTensor,
-    PacketWrite,
+    load_packet_runtime_on, BoundPacketPipeline, PacketAsset, PacketData, PacketRuntime,
+    PacketTensor, PacketWrite,
 };
 use crate::{Result, RuntimeError};
 use plow_asset::speech_contract::{self, TokenOutput};
@@ -466,8 +466,12 @@ pub struct RnntProfile {
 
 impl PacketRnnt {
     pub fn load(path: &Path, requested_backend: &str) -> Result<Self> {
+        Self::load_on(path, requested_backend, 0)
+    }
+
+    pub(super) fn load_on(path: &Path, requested_backend: &str, device: u8) -> Result<Self> {
         let asset = PacketAsset::load(path)?;
-        let loaded = load_packet_runtime(path, requested_backend)?;
+        let loaded = load_packet_runtime_on(path, requested_backend, device)?;
         let backend = loaded.backend;
         let mut runtime = loaded.runtime;
         let pipeline = asset.bind_driver("rnnt.greedy.v1", &*runtime)?;

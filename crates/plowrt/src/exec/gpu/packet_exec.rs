@@ -441,6 +441,22 @@ struct VmmSlotTensor {
     handles: Vec<Option<u64>>,
 }
 
+fn mapped_runs(chunks: &[(usize, u64, u64)]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    chunks
+        .chunk_by(|a, b| a.1 + a.2 == b.1)
+        .map(|run| (run[0].1, run.iter().map(|chunk| chunk.2).sum()))
+}
+
+#[test]
+fn mapped_runs_never_zero_existing_pages() {
+    let chunks = [(1, 16, 8), (2, 24, 8), (4, 40, 8), (6, 56, 8), (7, 64, 8)];
+    assert_eq!(
+        mapped_runs(&chunks).collect::<Vec<_>>(),
+        [(16, 16), (40, 8), (56, 16)]
+    );
+    assert_eq!(mapped_runs(&[]).next(), None);
+}
+
 impl VmmSlotTensor {
     fn new(be: Arc<CudaBackend>, logical_bytes: u64) -> Result<Self> {
         use crate::memory::vmm::VmmOps as _;
@@ -496,7 +512,8 @@ impl VmmSlotTensor {
             }
         }
         if !newly.is_empty() {
-            let pairs: Vec<(u64, u64)> = newly.iter().map(|&(_, va, b)| (va, b)).collect();
+            // Permissions and zeroing span adjacent mappings. Rollback still owns each handle.
+            let pairs: smallvec::SmallVec<[_; 2]> = mapped_runs(&newly).collect();
             if let Err(e) = self.be.set_access_batch(&pairs) {
                 rollback(&self.be, &mut self.handles, &newly);
                 return Err(e);
@@ -504,7 +521,7 @@ impl VmmSlotTensor {
             // Zero newly mapped chunks on the runtime's own execution stream: `cuMemsetD8`
             // runs asynchronously on legacy stream 0 and can race with `CU_STREAM_NON_BLOCKING`
             // launches when another model keeps the GPU busy.
-            for &(_, chunk_va, bytes) in &newly {
+            for &(chunk_va, bytes) in &pairs {
                 if let Err(e) = self.be.memset_d8_async(chunk_va, 0, bytes as usize, stream) {
                     let _ = self.be.stream_synchronize(stream);
                     rollback(&self.be, &mut self.handles, &newly);
@@ -2169,8 +2186,8 @@ impl PacketRuntime for CudaPacketRuntime {
         let is_scratch = self.vmm_scratch_slot == Some(slot);
         // Map the contiguous prefix `0..=slot` for user slots so `vmm_mapped_up_to` always
         // guarantees every slot `<= hi` is physically backed even if opened non-contiguously.
-        let lo_slot = if is_scratch { s } else { 0 };
         let prev_keep = self.vmm_mapped_up_to.map_or(0, |hi| u64::from(hi) + 1);
+        let lo_slot = if is_scratch { s } else { prev_keep };
         for idx in 0..self.vmm_slot_tensors.len() {
             let stride = self.vmm_slot_tensors[idx].logical_bytes.div_ceil(slots);
             if stride > 0 {

@@ -67,6 +67,13 @@ class DoctorSpeechTests(unittest.TestCase):
         shell = Path(__file__).with_name("plowbench-doctor.sh").read_text()
         self.assertIn("NOTICE) printf", shell)
 
+    def test_emitted_packet_filename(self):
+        self.assertEqual(rc.emitted_packet({}), "model.pkt")
+        self.assertEqual(rc.emitted_packet({"emit": {"output": "voxcpm2.pkt"}}), "voxcpm2.pkt")
+        for name in ("../other.pkt", "/tmp/other.pkt", 1, ""):
+            with self.assertRaises(rc.Fail):
+                rc.emitted_packet({"emit": {"output": name}})
+
     def test_non_speech_and_shell_wiring(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model.pkt"
@@ -75,7 +82,7 @@ class DoctorSpeechTests(unittest.TestCase):
             with self.assertRaisesRegex(rc.Fail, "no speech pipeline"):
                 rc.check_packet_speech_tags(path, {"bench": {"kind": "speech"}})
         shell = Path(__file__).with_name("plowbench-doctor.sh").read_text()
-        self.assertIn('--speech-packet "$ASSETS/model.pkt"', shell)
+        self.assertIn('--speech-packet "$PACKET"', shell)
         self.assertIn('*) pb_bad "speech tag check:', shell)
 
 

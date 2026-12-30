@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() < 4 {
         return Err("usage: asr_vad_check PACKET probs OUT.json AUDIO.f32... | PACKET bench STREAMS FRAMES [THREADS]".into());
     }
-    let vad = Arc::new(plowrt::asr::vad::Vad::load(std::path::Path::new(&args[1]))?);
+    let vad = Arc::new(plowrt::asr::vad::load(std::path::Path::new(&args[1]))?);
     let frame = vad.frame;
     match args[2].as_str() {
         "probs" => {

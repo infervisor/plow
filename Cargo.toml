@@ -13,6 +13,7 @@ members = [
     "crates/plowc",
     "crates/lean_verify",
     "crates/plow-asset",
+    "crates/plow-voice",
     "crates/plowrt",
     "tools/bench",
 ]
@@ -73,3 +74,4 @@ tunedb = { path = "crates/tunedb" }
 schedule = { path = "crates/schedule" }
 lean_verify = { path = "crates/lean_verify" }
 plow-asset = { path = "crates/plow-asset" }
+plow-voice = { path = "crates/plow-voice" }

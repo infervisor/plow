@@ -1069,9 +1069,18 @@ impl AudioLmAsr {
         checkpoint: &std::path::Path,
         backend: &str,
     ) -> Result<(Self, &'static str)> {
+        Self::load_on(packet, checkpoint, backend, 0)
+    }
+
+    pub(super) fn load_on(
+        packet: &std::path::Path,
+        checkpoint: &std::path::Path,
+        backend: &str,
+        device: u8,
+    ) -> Result<(Self, &'static str)> {
         let prompt = AudioLmPrompt::load(packet, checkpoint)?;
         let (execution, loaded_backend) =
-            load_execution(packet, checkpoint, backend, prompt.contract.hidden)?;
+            load_execution(packet, checkpoint, backend, prompt.contract.hidden, device)?;
         Ok((Self { execution, prompt }, loaded_backend))
     }
 
@@ -1362,6 +1371,7 @@ fn load_execution(
     checkpoint: &std::path::Path,
     backend: &str,
     hidden: usize,
+    device: u8,
 ) -> Result<(Box<dyn AudioLmExecution>, &'static str)> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if matches!(backend, "auto" | "metal") {
@@ -1369,9 +1379,12 @@ fn load_execution(
     }
     #[cfg(feature = "cuda")]
     if matches!(backend, "auto" | "cuda") {
-        return Ok((cuda::load_execution(packet, checkpoint, hidden)?, "cuda"));
+        return Ok((
+            cuda::load_execution(packet, checkpoint, hidden, device)?,
+            "cuda",
+        ));
     }
-    let _ = (packet, checkpoint, hidden);
+    let _ = (packet, checkpoint, hidden, device);
     Err(RuntimeError::Rejected(format!(
         "packet backend {backend:?} is unavailable for causal ASR"
     )))

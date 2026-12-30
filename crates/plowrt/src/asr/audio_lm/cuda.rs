@@ -21,13 +21,14 @@ struct CudaAudioLmExecution {
 }
 
 impl CudaAudioLmExecution {
-    fn load(blob: &Path, checkpoint: &Path, hidden: usize) -> Result<Self> {
-        let be = Arc::new(CudaBackend::new(0)?);
+    fn load(blob: &Path, checkpoint: &Path, hidden: usize, device: u8) -> Result<Self> {
+        let be = Arc::new(CudaBackend::new(device)?);
         let assets = blob.parent().unwrap_or(Path::new("."));
         let decoder = GpuEngine::load(be, assets, checkpoint)?;
-        let encoder = PacketAudioEncoder::load(
+        let encoder = PacketAudioEncoder::load_on(
             &crate::exec::packet_runtime::stage_packet(blob, "encoder.packet", "encoder.pkt")?,
             "cuda",
+            device,
         )?;
         if encoder.output_width() != hidden {
             return Err(RuntimeError::Rejected(
@@ -158,8 +159,9 @@ pub(super) fn load_execution(
     packet: &Path,
     checkpoint: &Path,
     hidden: usize,
+    device: u8,
 ) -> Result<Box<dyn AudioLmExecution>> {
     Ok(Box::new(CudaAudioLmExecution::load(
-        packet, checkpoint, hidden,
+        packet, checkpoint, hidden, device,
     )?))
 }

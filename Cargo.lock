@@ -3210,6 +3210,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plow-voice"
+version = "0.1.4"
+dependencies = [
+ "packet",
+ "plow-asset",
+ "serde_json",
+]
+
+[[package]]
 name = "plowc"
 version = "0.1.4"
 dependencies = [
@@ -3271,6 +3280,7 @@ dependencies = [
  "packet",
  "parking_lot",
  "plow-asset",
+ "plow-voice",
  "rand 0.9.4",
  "rayon",
  "rustc-hash",

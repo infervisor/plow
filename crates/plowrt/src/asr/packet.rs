@@ -69,8 +69,8 @@ impl TranscriberStream {
 }
 
 impl PacketRnntTranscriber {
-    pub fn load(packet: &Path, backend: &str) -> Result<Self> {
-        let execution = PacketRnnt::load(packet, backend)?;
+    pub fn load(packet: &Path, backend: &str, device: u8) -> Result<Self> {
+        let execution = PacketRnnt::load_on(packet, backend, device)?;
         speech_contract::check_contract(
             execution.parameter(speech_contract::CONTRACT).ok(),
             speech_contract::ASR_CONTRACT,

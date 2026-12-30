@@ -58,8 +58,21 @@
 ///
 /// Kept as data, not as a chain of `||`, so a test can assert over the constant rather than
 /// re-spelling the literals it is supposed to be checking.
-pub const RUNTIME_PREFIXES: &[&str] =
-    &["act.", "in.", "kv.", "moe.", "tmap.", "state.", "scratch."];
+pub const RUNTIME_PREFIXES: &[&str] = &[
+    "act.",
+    "in.",
+    "kv.",
+    "moe.",
+    "tmap.",
+    "state.",
+    "scratch.",
+    "out.pf.",
+    "out.step.",
+    "out.vae.",
+    "out.enc.",
+    "st.vae.",
+    "st.enc.",
+];
 
 /// True for a name in one of the [`RUNTIME_PREFIXES`] namespaces.
 pub fn is_runtime_tensor(name: &str) -> bool {
@@ -175,6 +188,8 @@ mod tests {
         ));
         // Untied head, as `devgen::declare` spells it (crates/devgen/src/lib.rs).
         assert!(is_checkpoint_weight("lm_head.weight"));
+        assert!(is_checkpoint_weight("out.weight"));
+        assert!(is_checkpoint_weight("st.weight"));
         // And everything that already worked keeps working.
         assert!(is_checkpoint_weight("model.layers.0.mlp.down_proj.weight"));
         assert!(is_checkpoint_weight(
@@ -207,6 +222,12 @@ mod tests {
             "in.ids",
             "in.pos",
             "in.cos",
+            "out.pf.lm_hidden",
+            "out.step.stop_logits",
+            "out.vae.pcm",
+            "out.enc.latent",
+            "st.vae.in_dw",
+            "st.enc.fc_mu",
             "kv.3.krot",
             "moe.ewt.7",
         ] {

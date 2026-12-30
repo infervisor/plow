@@ -175,6 +175,17 @@ def export_lm(snap: Path, out_lm: Path, max_ctx: int) -> dict:
 
     save_file(out_sd, str(out_lm / "model.safetensors"))
 
+    # Export tiny FP32 time_mlp / delta_time_mlp weights for arbitrary runtime inference_timesteps (1..50).
+    time_sd: dict[str, torch.Tensor] = {}
+    for mlp in ("time_mlp", "delta_time_mlp"):
+        for lin in ("linear_1", "linear_2"):
+            for param in ("weight", "bias"):
+                key = f"feat_decoder.estimator.{mlp}.{lin}.{param}"
+                if key in sd:
+                    time_sd[f"{mlp}.{lin}.{param}"] = sd[key].to(torch.float32).contiguous()
+    if time_sd:
+        save_file(time_sd, str(out_lm / "time_mlp.safetensors"))
+
     out_cfg = {
         "model_type": "voxcpm2",
         "max_ctx": max_ctx,
@@ -302,6 +313,45 @@ def export_audiovae(snap: Path, out_vae: Path, out_sample_rate: int = 48000) -> 
     out_sd["out.snake"] = sd["decoder.model.8.alpha"].reshape(-1).to(torch.float32).contiguous()
     fold_conv("decoder.model.9", "out.conv")
 
+    # 16 kHz CausalEncoder for zero-shot Voice Cloning (ref_audio -> 64-dim latent patches)
+    enc_meta = None
+    if "encoder.block.0.weight_v" in sd and "encoder.fc_mu.weight_v" in sd:
+        enc_rates = list(vae_cfg.get("encoder_rates", [2, 5, 8, 8]))
+        enc_dim = int(vae_cfg.get("encoder_dim", 128))
+        enc_sr = int(vae_cfg.get("sample_rate", 16000))
+        fold_conv("encoder.block.0", "enc.in")
+        enc_blocks_meta = []
+        d_model = enc_dim
+        for bi, stride in enumerate(enc_rates):
+            cin = d_model
+            cout = d_model * 2
+            d_model = cout
+            eb = f"encoder.block.{bi + 1}.block"
+            for ri in range(3):
+                rm = f"{eb}.{ri}.block"
+                out_sd[f"enc.b{bi}.r{ri}.a0"] = sd[f"{rm}.0.alpha"].reshape(-1).to(torch.float32).contiguous()
+                fold_conv(f"{rm}.1", f"enc.b{bi}.r{ri}.c0")
+                out_sd[f"enc.b{bi}.r{ri}.a1"] = sd[f"{rm}.2.alpha"].reshape(-1).to(torch.float32).contiguous()
+                fold_conv(f"{rm}.3", f"enc.b{bi}.r{ri}.c1")
+            out_sd[f"enc.b{bi}.snake"] = sd[f"{eb}.3.alpha"].reshape(-1).to(torch.float32).contiguous()
+            fold_conv(f"{eb}.4", f"enc.b{bi}.down")
+            enc_blocks_meta.append({
+                "cin": cin,
+                "cout": cout,
+                "stride": int(stride),
+                "kernel": 2 * int(stride),
+                "dilations": [1, 3, 9],
+                "groups": cin if depthwise else 1,
+            })
+        fold_conv("encoder.fc_mu", "enc.fc_mu")
+        enc_meta = {
+            "sampling_rate": enc_sr,
+            "frame_samples": math.prod(enc_rates),
+            "channels": enc_dim,
+            "out_channels": d_model,
+            "blocks": enc_blocks_meta,
+        }
+
     save_file(out_sd, str(out_vae / "model.safetensors"))
     meta = {
         "model_type": "voxcpm_audiovae_v2",
@@ -313,6 +363,7 @@ def export_audiovae(snap: Path, out_vae: Path, out_sample_rate: int = 48000) -> 
         "depthwise": depthwise,
         "sr_idx": sr_idx,
         "blocks": blocks_meta,
+        "encoder": enc_meta,
     }
     with open(out_vae / "config.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)

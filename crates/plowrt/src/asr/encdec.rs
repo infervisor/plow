@@ -8,8 +8,8 @@ use packet::typed_abi::{SpeechEncDecDecMeta, SpeechEncDecRowMeta, SpeechPackedRo
 use crate::asr::frontend::{LogMelFeatures, PacketLogMelFrontend};
 use crate::asr::{StreamPush, Transcriber, Transcript};
 use crate::exec::packet_runtime::{
-    load_packet_runtime, BoundPacketPipeline, PacketAsset, PacketData, PacketRuntime, PacketTensor,
-    PacketWrite,
+    load_packet_runtime_on, BoundPacketPipeline, PacketAsset, PacketData, PacketRuntime,
+    PacketTensor, PacketWrite,
 };
 use crate::{Result, RuntimeError};
 
@@ -86,8 +86,17 @@ pub struct PacketEncDecTranscriber {
 
 impl PacketEncDecTranscriber {
     pub fn load(packet: &Path, tokenizer_path: &Path, backend: &str) -> Result<Self> {
+        Self::load_on(packet, tokenizer_path, backend, 0)
+    }
+
+    pub(super) fn load_on(
+        packet: &Path,
+        tokenizer_path: &Path,
+        backend: &str,
+        device: u8,
+    ) -> Result<Self> {
         let asset = PacketAsset::load(packet)?;
-        let loaded = load_packet_runtime(packet, backend)?;
+        let loaded = load_packet_runtime_on(packet, backend, device)?;
         let bound: BoundPacketPipeline = asset.bind("transcribe", loaded.runtime.as_ref())?;
         if bound.driver() != "encdec.greedy.v1" {
             return Err(RuntimeError::Rejected(format!(

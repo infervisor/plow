@@ -26,6 +26,7 @@ import csv
 import hashlib
 import importlib.util
 import json
+import math
 import re
 import os
 import shlex
@@ -1724,7 +1725,7 @@ def cmd_rung_sweep(a: argparse.Namespace) -> None:
 #   vad_parity        silero_vad.pkt per-frame speech probability vs the Silero TorchScript reference
 #                     (silero_vad_parity.py, asr_vad_check, host executor): max_dp_max, agree_min;
 #                     `jit`, `manifest`.
-#                     A packet-only bundle names its packet in [gates] `packet` (default model.pkt).
+#                     [gates] `packet` overrides [emit] `output` (default model.pkt).
 #   llm_fp32_ref      plow AND vLLM vs a cached FP32 reference (scripts/llm/fp32_ref_gate.py); plow must
 #                     stay within vLLM's distance to FP32. `reference` (ref.json), then `vllm_capture` (cached)
 #                     or `vllm_hf` [+ `vllm_args`, `vllm_python`] to capture vLLM in the same lease:
@@ -1996,7 +1997,14 @@ def gate_score(key: str, g: dict, d: Path) -> dict:
         rows = [json.loads(ln) for ln in txt("served.jsonl").splitlines() if ln.startswith("{")]
         if not rows:
             return {"pass": False, "why": ["no served_bench rows (see served.log)"]}
-        lim("wer", max(r["wer"] for r in rows), "wer_max")
+        expected = [int(c) for c in str(g.get("conc", "1,16")).split(",")]
+        if [r.get("conc") for r in rows] != expected:
+            why.append(f"expected served_bench concurrency levels {expected}")
+        wers = [r.get("wer") for r in rows]
+        if all(type(w) in (int, float) and math.isfinite(w) and w >= 0 for w in wers):
+            lim("wer", max(wers), "wer_max")
+        else:
+            why.append("missing or invalid WER")
         res["errors"] = sum(r["errors"] for r in rows)
         if res["errors"]:
             why.append(f"{res['errors']} failed requests")
@@ -2013,7 +2021,12 @@ def gate_score(key: str, g: dict, d: Path) -> dict:
             worst = max(langs, key=langs.get)
             lim("cer_lang_worst", langs[worst], "cer_lang_max")
             res["cer_lang_worst_lang"] = worst
-        failed = sum(json.loads(ln).get("failed", 0) for ln in txt("bench.log").splitlines() if ln.startswith("{"))
+        rows = [json.loads(ln) for ln in txt("bench.log").splitlines() if ln.startswith("{")]
+        if not rows or [r.get("tag") for r in rows] != [f"gate{i}" for i in range(len(g["arms"]))]:
+            why.append("missing or duplicate TTS benchmark arms")
+        if not res["n"] or res["n"] != sum(r.get("n", 0) for r in rows):
+            why.append("CER sample count differs from TTS request count")
+        failed = sum(r.get("failed", 0) for r in rows)
         if failed:
             why.append(f"{failed} failed TTS requests")
     elif kind == "s3gen_rel_l2":
@@ -2068,13 +2081,15 @@ def cmd_gate(a: argparse.Namespace) -> None:
     with open(a.recipe, "rb") as f:
         r = tomllib.load(f)
     gates = dict(r.get("gates", {}))
+    assets = Path(a.assets).resolve()
+    pkt = assets / gates.get("packet", recipe_common.emitted_packet(r))
     policy = recipe_common.speech_tag_policy(r, Path(a.recipe))
     notice = recipe_common.legacy_speech_tag_notice(r, Path(a.recipe))
     if notice:
         print(notice, file=sys.stderr)
         gates = {k: v for k, v in gates.items() if gate_kind(k) != "tts_tags"}
     if policy is not None:
-        recipe_common.check_packet_speech_tags(Path(a.assets) / gates.get("packet", "model.pkt"), r, Path(a.recipe))
+        recipe_common.check_packet_speech_tags(pkt, r, Path(a.recipe))
         tag_keys = [k for k in gates if gate_kind(k) == "tts_tags"] or ["tts_tags"]
         for key in tag_keys:
             if "waiver" in policy:
@@ -2096,7 +2111,6 @@ def cmd_gate(a: argparse.Namespace) -> None:
              and (not a.only or k in a.only.split(",") or gate_kind(k) == "tts_tags")]
     if not kinds:
         die(f"{a.recipe}: no [gates.<kind>] tables ({', '.join(GATE_KINDS)})")
-    assets = Path(a.assets).resolve()
     out = Path(a.out).resolve()
     target = os.environ.get("CARGO_TARGET_DIR", str(REPO / "target"))
     def x(v):  # score-only does not demand the run's env or snapshots
@@ -2112,7 +2126,7 @@ def cmd_gate(a: argparse.Namespace) -> None:
         sys.path.insert(0, str(REPO / "scripts/tts"))
         import tag_gate
         config = dict(policy=policy, settings={k: v for k, v in cfg[key].items() if k not in ("python", "env", "whisper", "timeout_s")}, mode="native-sweep" if getattr(a, "tag_sweep", False) else "gate",
-                      packet_sha256=sha(assets / gates.get("packet", "model.pkt")), recipe_sha256=sha(Path(a.recipe)),
+                      packet_sha256=sha(pkt), recipe_sha256=sha(Path(a.recipe)),
                       asr_model=cfg[key].get("whisper", "openai/whisper-large-v3-turbo"),
                       native_sweep=x(policy["native_sweep"]) if policy.get("native_sweep") else None)
         if a.score_only:
@@ -2128,7 +2142,6 @@ def cmd_gate(a: argparse.Namespace) -> None:
             config["runtime_sha256"] = sha(runtime)
         tag_gate.validate_config(config)
         cfg[key] = {**cfg[key], "config": config}
-    pkt = assets / gates.get("packet", "model.pkt")
     # serving_comparison.py render accepts the gate only for the exact packet the Infervisor arm served,
     # so the packet hash is the one captured with the run, never the --assets of a later re-score.
     pkt_rec = out / "packet.sha256"

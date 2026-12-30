@@ -1666,7 +1666,11 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             }));
         }
         if let Some(out_dir) = outp.parent() {
-            for fname in ["tokenizer_config.json", "special_tokens_map.json"] {
+            for fname in [
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "time_mlp.safetensors",
+            ] {
                 let src = dir.join(fname);
                 if src.is_file() {
                     let _ = std::fs::copy(&src, out_dir.join(fname));

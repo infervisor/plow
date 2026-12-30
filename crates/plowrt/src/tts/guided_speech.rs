@@ -270,7 +270,7 @@ pub struct GuidedSpeech {
     /// Zero-shot cloning: the voice-conditioning packet (with a vocoder that has voice slots).
     voice_cond: Option<VoiceCond>,
     /// (clip, voice), most recent last.
-    clones: parking_lot::Mutex<Vec<(Arc<[f32]>, Arc<ClonedVoice>)>>,
+    clones: parking_lot::Mutex<Vec<(Arc<[f32]>, u32, Arc<ClonedVoice>)>>,
 }
 
 struct Utterance {
@@ -968,13 +968,17 @@ impl GuidedSpeech {
             languages,
             default_language: tables.language(None)?,
             sample_rate,
-            temperature: c.temperature,
-            top_p: c.top_p,
+            temperature: Some(c.temperature),
+            top_p: Some(c.top_p),
             repetition_penalty: Some(c.repetition_penalty),
+            presence_penalty: None,
             max_tokens: c.max_speech_tokens,
+            min_tokens: None,
             top_k: None,
             top_k_max: None,
             cfg_weight: Some(c.cfg_weight),
+            inference_timesteps: None,
+            exaggeration: voice_cond.as_ref().map(|_| CLONE_EXAGGERATION),
             instructions: false,
             voice_cloning: voice_cond.is_some(),
             clone_transcript: false,
@@ -1002,21 +1006,30 @@ impl GuidedSpeech {
             .map(|v| (v.sample_rate, v.max_samples()))
     }
 
-    /// A reference clip's voice (mono PCM at [`Self::clone_input`]'s rate). Blocks on the GPU.
-    pub fn clone_voice(&self, pcm: &[f32]) -> std::result::Result<Voice, SpeechError> {
+    /// A reference clip's voice (mono PCM at [`Self::clone_input`]'s rate) with `exaggeration`.
+    /// Blocks on the GPU.
+    pub fn clone_voice(
+        &self,
+        pcm: &[f32],
+        exaggeration: f32,
+    ) -> std::result::Result<Voice, SpeechError> {
         let vc = self.voice_cond.as_ref().ok_or_else(|| {
             SpeechError::Invalid("this model has no voice cloning".into(), "ref_audio")
         })?;
+        let ex_bits = exaggeration.to_bits();
         {
             let mut cache = self.clones.lock();
-            if let Some(i) = cache.iter().position(|(clip, _)| **clip == *pcm) {
+            if let Some(i) = cache
+                .iter()
+                .position(|(clip, bits, _)| *bits == ex_bits && **clip == *pcm)
+            {
                 let hit = cache.remove(i);
-                let v = Arc::clone(&hit.1);
+                let v = Arc::clone(&hit.2);
                 cache.push(hit);
                 return Ok(Voice::Cloned(v));
             }
         }
-        let v = vc.encode(pcm, CLONE_EXAGGERATION).map_err(|e| match e {
+        let v = vc.encode(pcm, exaggeration).map_err(|e| match e {
             EncodeError::Input(m) => SpeechError::Invalid(m, "ref_audio"),
             EncodeError::Device(m) => SpeechError::Failed(m),
         })?;
@@ -1028,13 +1041,16 @@ impl GuidedSpeech {
         let v = Arc::new(v);
         let mut cache = self.clones.lock();
         // A concurrent request may have encoded the same clip: keep the first voice.
-        if let Some((_, first)) = cache.iter().find(|(clip, _)| **clip == *pcm) {
+        if let Some((_, _, first)) = cache
+            .iter()
+            .find(|(clip, bits, _)| *bits == ex_bits && **clip == *pcm)
+        {
             return Ok(Voice::Cloned(Arc::clone(first)));
         }
         if cache.len() == CLONE_CACHE {
             cache.remove(0);
         }
-        cache.push((Arc::from(pcm), Arc::clone(&v)));
+        cache.push((Arc::from(pcm), ex_bits, Arc::clone(&v)));
         Ok(Voice::Cloned(v))
     }
 

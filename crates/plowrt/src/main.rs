@@ -4291,11 +4291,27 @@ async fn bringup_runtime(
     let mut registered: Vec<String> = Vec::with_capacity(assets.len());
     #[cfg(feature = "cuda")]
     let mut voxcpm_dirs: Vec<(String, PathBuf)> = Vec::new();
+    #[cfg(feature = "cuda")]
+    let mut asr_asset_packets: Vec<(PathBuf, plowrt::config::AsrPacket)> = Vec::new();
     for (i, dir) in assets.iter().enumerate() {
         #[cfg(feature = "cuda")]
         if let Some(pipe) = plowrt::tts::voxcpm::detect(dir)? {
             let name = asset_slugs.get(i).cloned().flatten().unwrap_or(pipe.name);
             voxcpm_dirs.push((name, dir.clone()));
+            continue;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(asr) = plowrt::asr::detect_packet_dir(dir)? {
+            let name = asset_slugs.get(i).cloned().flatten().unwrap_or(asr.name);
+            asr_asset_packets.push((
+                dir.clone(),
+                plowrt::config::AsrPacket {
+                    name,
+                    packet: asr.packet,
+                    tokenizer: asr.tokenizer,
+                    backend: "cuda".into(),
+                },
+            ));
             continue;
         }
         let slug = registry.load(dir, asset_slugs.get(i).cloned().flatten())?;
@@ -4354,6 +4370,15 @@ async fn bringup_runtime(
                  running on the CPU reference interpreter (unaccelerated)"
             );
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    if cuda.is_none()
+        && (!asr_asset_packets.is_empty()
+            || !voxcpm_dirs.is_empty()
+            || !RuntimeConfig::get().asr_packets.is_empty())
+    {
+        return Err("packet ASR and VoxCPM serving require an available CUDA device".into());
     }
 
     // `--served-model-name`. Registered AFTER every bundle so `ALIAS=SLUG` can
@@ -4471,6 +4496,7 @@ async fn bringup_runtime(
         for dir in assets
             .iter()
             .filter(|d| !voxcpm_dirs.iter().any(|(_, vd)| vd == *d))
+            .filter(|d| !asr_asset_packets.iter().any(|(ad, _)| ad == *d))
             .filter(|d| plowrt::asset::target_vendor(d) != Some(hwspec::Vendor::Amd))
         {
             plowrt::asset::serve::check_runtime(
@@ -4480,21 +4506,35 @@ async fn bringup_runtime(
             )?;
         }
         plowrt::asr::vad::configured()?;
-        // Packet ASR models load first, on device 0: the planner then sees the memory they took.
-        let packets = &RuntimeConfig::get().asr_packets;
+        // Account for resident speech models on the same device that loads them.
+        let packet_device = cuda.device_ordinal;
+        let mut packets: Vec<plowrt::config::AsrPacket> = RuntimeConfig::get().asr_packets.clone();
+        packets.extend(asr_asset_packets.iter().map(|(_, p)| p.clone()));
         let mut packet_bytes = 0u64;
         if !packets.is_empty() {
             let free_before = cuda.mem_info()?.0;
-            for p in packets {
-                if state.registry.contains(&p.name) || state.registry.resolve(&p.name).is_some() {
+            let mut seen_asr_names = std::collections::HashSet::new();
+            for p in &packets {
+                if !seen_asr_names.insert(p.name.clone()) {
                     return Err(format!(
-                        "--asr-packet {}: a registry model already has that name",
+                        "packet ASR model {}: duplicate model name (pass --assets DIR,slug=NAME to disambiguate)",
                         p.name
                     )
                     .into());
                 }
-                let loaded =
-                    plowrt::asr::load_packet_transcriber(&p.packet, &p.tokenizer, &p.backend)?;
+                if state.registry.contains(&p.name) || state.registry.resolve(&p.name).is_some() {
+                    return Err(format!(
+                        "packet ASR model {}: a registry model already has that name",
+                        p.name
+                    )
+                    .into());
+                }
+                let loaded = plowrt::asr::load_packet_transcriber_on(
+                    &p.packet,
+                    &p.tokenizer,
+                    &p.backend,
+                    packet_device,
+                )?;
                 tracing::info!(name = %p.name, packet = %p.packet.display(), driver = %loaded.driver,
                     backend = loaded.backend, "asr: packet model loaded");
                 plowrt::asr::serving::host_packet_model(&state, p.name.clone(), loaded.engine);
@@ -4503,7 +4543,8 @@ async fn bringup_runtime(
             tracing::info!(
                 models = packets.len(),
                 used_mib = packet_bytes >> 20,
-                "asr: packet models resident; device 0's planner capacity reduced by their memory"
+                device = packet_device,
+                "asr: packet models resident"
             );
         }
         if !voxcpm_dirs.is_empty() {
@@ -4512,7 +4553,7 @@ async fn bringup_runtime(
                 let engine = Arc::new(plowrt::tts::voxcpm::VoxCpmEngine::start(
                     dir,
                     name.clone(),
-                    0,
+                    packet_device,
                 )?);
                 tracing::info!(
                     name = %name,
@@ -4527,7 +4568,8 @@ async fn bringup_runtime(
             tracing::info!(
                 models = voxcpm_dirs.len(),
                 used_mib = used >> 20,
-                "tts: voxcpm2 packet models resident; device 0's planner capacity reduced by their memory"
+                device = packet_device,
+                "tts: voxcpm2 packet models resident"
             );
         }
 
@@ -4699,7 +4741,7 @@ async fn bringup_runtime(
                     total_bytes = total_bytes.min(be.mem_info()?.1);
                 }
                 group.capacity = budget.map(|b| b.min(total_bytes)).unwrap_or(total_bytes);
-                if group.ordinals.contains(&0) {
+                if group.ordinals.contains(&probe_ordinal) {
                     group.capacity = group.capacity.saturating_sub(packet_bytes);
                 }
             }
