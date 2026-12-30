@@ -21,19 +21,20 @@
 #     recipes/infervisor/canary-1b-v2/sm90a-h100-tp1.toml --hf-dir <canary-1b-v2 dir> --out <fresh dir>
 #
 # Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs PyTorch/HF BF16 on H100):
-# - c=1:   220.8 RTFx /  26.7 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 12.27x throughput, 10.46x lower p50)
-# - c=2:   345.3 RTFx /  33.9 ms p50; c=4: 531.5 RTFx / 43.9 ms p50; c=6: 732.2 RTFx / 49.8 ms p50
-# - c=16: 1500.1 RTFx /  61.9 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 27.1x throughput,  9.56x lower p50)
-# - c=64: 2690.5 RTFx / 115.6 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 35.1x throughput, 27.1x lower p50)
-# - c=256: 2978.7 RTFx / 155.0 ms p50 (3558.4 RTFx steady @ 1024 reqs, 254.9 ms p50 -> 46.4x HF peak)
+# - c=1:   259.4 RTFx /  22.1 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 14.4x throughput, 12.6x lower p50)
+# - c=2:   396.6 RTFx /  29.0 ms p50; c=4: 596.0 RTFx / 39.1 ms p50; c=6: 817.2 RTFx / 42.9 ms p50
+# - c=16: 1596.9 RTFx /  55.4 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 28.8x throughput, 10.7x lower p50)
+# - c=64: 2769.0 RTFx / 104.5 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 36.1x throughput, 30.0x lower p50)
+# - c=256: 3021.2 RTFx / 131.8 ms p50 (3558.4 RTFx steady @ 1024 reqs -> 46.4x HF peak)
 # - WER: 3.57% (41/1150, exact match on 73-clip LibriSpeech; 3.56%-3.59% served) vs HF BF16 3.57%
+# - Unified LLM-style ragged token batching packs active 1-token decode rows + multi-token prompt prefill runs in one `dec.B` launch.
 # - Rungs (realistic enc_clip=128, dec_pos=32): enc.128 = 5.01 ms, enc.4096 = 25.13 ms, dec.1 = 0.57 ms, dec.2 = 0.64 ms, dec.16 = 0.75 ms, dec.256 = 1.62 ms.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "canary-1b-v2"
 label = "sm90a-h100-tp1"
-plow_git = "2d53b9c78e693f1272f40b9c60a7fb0f7f48b7a5"
+plow_git = "f6c672e495ce31e85fb3479ffc91d61fcc6b3331"
 network = "fastconformer-seq2seq"
 doc = "docs/runtime/asr.md"
 
