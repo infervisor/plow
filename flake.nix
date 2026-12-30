@@ -250,6 +250,7 @@
                 inherit src cargoLock;
                 buildFeatures = features;
                 cargoBuildFlags = [ "--package" "plowrt" ];
+                env.PCRE2_SYS_STATIC = "1";
                 # What `plowrt --version` prints: the published version, commit
                 # included, not the bare semver.
                 env.PLOW_RELEASE_VERSION = releaseVersion;
@@ -633,6 +634,7 @@
 
           default = pkgs.mkShell {
             name = "plow-dev";
+            PCRE2_SYS_STATIC = "1";
             packages = [
               pkgs.cargo
               pkgs.rustc

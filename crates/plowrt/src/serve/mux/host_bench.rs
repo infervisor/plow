@@ -59,39 +59,11 @@ pub(crate) fn compare<T>(
 
 #[test]
 #[ignore = "CPU-only, run in release with --nocapture"]
-fn host_reductions_microbench() {
+fn host_prefix_hash_microbench() {
     use crate::memory::{kv_store::chain_hashes, vmm::hash_blocks};
-    use crate::text::sample::{argmax, argmax_scalar};
     use std::hint::black_box;
 
-    println!(
-        "HOSTBENCH numkong={} stringzilla={}",
-        cfg!(feature = "numkong"),
-        cfg!(feature = "stringzilla")
-    );
-    for n in [128, 256, 1024, 32_000, 131_072, 262_144] {
-        let row: Vec<_> = (0..n).map(|i| ((i * 37) % 7919) as f32).collect();
-        assert_eq!(argmax(&row), argmax_scalar(&row));
-        compare(
-            "argmax",
-            n,
-            2_097_152 / n,
-            || argmax_scalar(black_box(&row)),
-            || argmax(black_box(&row)),
-        );
-        compare(
-            "max_f32",
-            n,
-            2_097_152 / n,
-            || {
-                black_box(&row)
-                    .iter()
-                    .copied()
-                    .fold(f32::NEG_INFINITY, f32::max)
-            },
-            || crate::ops::max_f32(black_box(&row)),
-        );
-    }
+    println!("HOSTBENCH stringzilla={}", cfg!(feature = "stringzilla"));
     let ids: Vec<u32> = (0..8192).map(|i| i * 37 % 7919).collect();
     for rows in [16, 64, 128, 256, 512, 2048] {
         compare(

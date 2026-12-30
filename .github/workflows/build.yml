@@ -192,8 +192,10 @@ jobs:
             /^test [[:alnum:]_:]+ \.\.\. FAILED$/ { print "::error::Failed test " $2 }
             /panicked at .*\.rs:[0-9]+/ { print "::error::" $0 }
           '
-      - name: CPU runtime with Unum host SIMD
-        run: cargo test --locked -p plowrt --no-default-features --features cpu,unum
+      - name: CPU runtime with scalar fallbacks
+        run: cargo test --locked -p plowrt --no-default-features --features cpu
+      - name: CPU runtime with default host optimizations
+        run: cargo test --locked -p plowrt --features cpu
       # `serve` performs no network I/O, and that is the property the whole
       # producer/consumer split rests on: the CLI fetches, in a separate
       # process, and the serving binary needs no egress. A dependency edge is
@@ -208,7 +210,7 @@ jobs:
         run: "cargo test --locked -p plowrt --no-default-features --features cpu,dist --lib dist::"
       - name: serve is offline
         run: |
-          tree=$(cargo tree --locked -p plowrt --no-default-features --features cuda,hsa,cpu -e normal)
+          tree=$(cargo tree --locked -p plowrt --features cuda,hsa,cpu -e normal)
           for crate in ureq rustls hyper-tls native-tls reqwest openssl; do
             if grep -qE "^[^a-z]*${crate} v" <<<"$tree"; then
               echo "FAIL: ${crate} is reachable from a serve-only plowrt build"
@@ -230,14 +232,18 @@ jobs:
       - name: plowrt links only base libc/libm/libgcc_s (CUDA/ROCm dlopen-only)
         if: runner.os == 'Linux'
         run: |
-          cargo build --locked -p plowrt --bin plowrt --no-default-features --features cuda,hsa,cpu,dist,unum
-          bad=$(readelf -d "${CARGO_TARGET_DIR:-target}/debug/plowrt" | awk -F'[][]' '/\(NEEDED\)/{print $2}' | grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' || true)
-          if [ -n "$bad" ]; then
-            echo "FAIL: plowrt dynamically links unexpected shared libraries:"
-            echo "$bad"
-            exit 1
-          fi
-          echo "plowrt links only base glibc/libgcc_s (CUDA/ROCm are dlopen-only)"
+          check_linkage() {
+            cargo build --locked -p plowrt --bin plowrt "$@"
+            bad=$(readelf -d "${CARGO_TARGET_DIR:-target}/debug/plowrt" | awk -F'[][]' '/\(NEEDED\)/{print $2}' | grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' || true)
+            if [ -n "$bad" ]; then
+              echo "FAIL: plowrt dynamically links unexpected shared libraries:"
+              echo "$bad"
+              exit 1
+            fi
+            echo "plowrt links only base glibc/libgcc_s (CUDA/ROCm are dlopen-only)"
+          }
+          check_linkage --no-default-features --features cuda,hsa,cpu,dist
+          check_linkage --features cuda,hsa,cpu,dist
       - name: Test runtime host paths (cuda,hsa)
         if: runner.os == 'Linux'
         run: cargo test --locked -p plowrt --features cuda,hsa --lib

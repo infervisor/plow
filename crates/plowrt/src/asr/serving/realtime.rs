@@ -5,6 +5,7 @@
 //! an item transcribed on the model's route, answered as
 //! `conversation.item.input_audio_transcription.delta` events and one `.completed`, in turn order.
 
+#[cfg(test)]
 use base64::Engine as _;
 
 use super::*;
@@ -642,8 +643,7 @@ async fn session(
                     }
                     continue;
                 };
-                let Some(samples) = base64::engine::general_purpose::STANDARD
-                    .decode(audio)
+                let Some(samples) = crate::serve::mm::media::decode_standard(audio.as_bytes())
                     .ok()
                     .and_then(|bytes| config.format.decode(&bytes))
                 else {

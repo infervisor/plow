@@ -988,7 +988,7 @@ impl LogMelFrontend {
             }
         }
         if shaping.dynamic_range > 0.0 {
-            let maximum = crate::ops::max_f32(&values);
+            let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for value in &mut values {
                 *value = value.max(maximum - shaping.dynamic_range);
             }
@@ -1167,32 +1167,6 @@ impl QwenFrontend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(all(feature = "hf-tokenizer", feature = "numkong"))]
-    #[test]
-    #[ignore = "CPU-only, run in release with --nocapture"]
-    fn host_mel_microbench() {
-        use crate::serve::mux::host_bench::compare;
-        use numkong::Dot;
-        use std::hint::black_box;
-
-        let frontend = QwenFrontend::default();
-        let power: [f32; BINS] = std::array::from_fn(|i| (i * 37 % 101) as f32 / 101.0);
-        let project = |power: &[f32], dot: fn(&[f32], &[f32]) -> f32| -> [f32; MEL_BINS] {
-            std::array::from_fn(|m| {
-                let r = frontend.filter_ranges[m].clone();
-                dot(
-                    &frontend.filters[m * BINS + r.start..m * BINS + r.end],
-                    &power[r],
-                )
-            })
-        };
-        let rust = || project(black_box(&power), dot_f32_unrolled);
-        let nk = || project(black_box(&power), |x, y| f32::dot(x, y).unwrap() as f32);
-        let changed = rust().into_iter().zip(nk()).filter(|(a, b)| a != b).count();
-        println!("HOSTBENCH mel changed_bins={changed}/{MEL_BINS}");
-        compare("mel", MEL_BINS, 4096, rust, nk);
-    }
 
     fn explicit_frontend_parameters() -> std::collections::BTreeMap<&'static str, u64> {
         std::collections::BTreeMap::from([

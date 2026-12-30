@@ -110,14 +110,6 @@ thread_local! {
 
 /// Greedy argmax — the cheapest path (temperature 0 / top_k 1).
 pub fn argmax(logits: &[f32]) -> u32 {
-    #[cfg(feature = "numkong")]
-    if let Some((_, index)) = crate::ops::simd_max(logits) {
-        return index as u32;
-    }
-    argmax_scalar(logits)
-}
-
-pub(crate) fn argmax_scalar(logits: &[f32]) -> u32 {
     let mut best = 0usize;
     let mut best_v = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -397,7 +389,7 @@ fn sample_guided(
         return argmax(scratch);
     }
     let inv_t = 1.0 / p.temperature;
-    let m = crate::ops::max_f32(scratch);
+    let m = scratch.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     for x in scratch.iter_mut() {
         *x = ((*x - m) * inv_t).exp();
     }
@@ -561,45 +553,6 @@ mod tests {
         };
         assert!(params.is_greedy());
         assert_eq!(sample(&logits, &params, None, 0.99), 1);
-    }
-
-    #[test]
-    fn greedy_matches_scalar_across_vector_boundaries() {
-        let params = SamplingParams {
-            temperature: 0.0,
-            ..Default::default()
-        };
-        for n in [0, 1, 255, 256, 257, 271, 1025, 32_001, 131_072] {
-            let mut row = vec![f32::NAN; n];
-            let check = |row: &[f32]| {
-                let expected = argmax_scalar(row);
-                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                assert_eq!(crate::ops::max_f32(row).to_bits(), max.to_bits());
-                assert_eq!(argmax(row), expected);
-                assert_eq!(sample(row, &params, None, 0.5), expected);
-            };
-            check(&row);
-            if n < 2 {
-                continue;
-            }
-            row.fill(f32::NEG_INFINITY);
-            check(&row);
-            row[n - 1] = f32::MIN;
-            check(&row);
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = -((i * 37 % 401) as f32) - 1.0;
-            }
-            row[0] = f32::NAN;
-            check(&row);
-            row[n - 1] = 0.0;
-            row[n / 3] = -0.0;
-            check(&row);
-            row[n - 1] = f32::INFINITY;
-            check(&row);
-            row[n / 2] = f32::INFINITY;
-            check(&row);
-            assert_eq!(sample(&row, &params, Some(&[false, true]), 0.5), 1);
-        }
     }
 
     #[test]

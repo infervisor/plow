@@ -48,8 +48,10 @@ bytemuck = { version = "1", features = ["derive"] }
 crossbeam-utils = "0.8"
 parking_lot = "0.12"
 rustc-hash = "2"
-numkong = { version = "7.8.7", optional = true }
 stringzilla = { version = "5.3.2", optional = true }
+fastokens = { version = "0.3.7", default-features = false, optional = true }
+mimalloc = { version = "0.1.52", optional = true }
+pulp = { version = "0.22.3", optional = true }
 smallvec.workspace = true
 tokio = { workspace = true, features = ["signal", "net"] }
 axum = { version = "0.7", features = ["multipart", "ws"] }
@@ -63,7 +65,7 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 futures = "0.3"
 # OpenAI Realtime transcription events carry base64 audio (already in the lockfile).
-base64 = "0.22"
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 hound = "3.5"
 rustfft = "6"
 # Chat image parts (OpenAI `image_url` / `input_image` data URLs): decode PNG/JPEG/WebP/GIF to RGB.
@@ -142,11 +144,14 @@ objc2-core-ml = { version = "0.3", optional = true }
 cc = { version = "1", optional = true }
 
 [features]
-default = ["stringzilla"]
+default = ["stringzilla", "simd-base64", "pulp", "mimalloc", "fastokens"]
+# Fastokens keeps HF as the reference decoder and fallback encoder.
+fastokens = ["dep:fastokens", "hf-tokenizer"]
+simd-base64 = ["base64/simd-unsafe"]
+mimalloc = ["dep:mimalloc"]
+pulp = ["dep:pulp"]
 # CPU runtime dispatch only. No accelerator SDKs or extra worker pools.
 stringzilla = ["dep:stringzilla"]
-numkong = ["dep:numkong"]
-unum = ["numkong", "stringzilla"]
 # CPU device-ISA engine: persistent pinned worker threads in Rust, kernels in C
 # (`runtime/cpu/dev/`, golden / AVX-512 / AMX tiers) built by build.rs and
 # reached through `exec::cpu::ffi`. Real-weight loading (safetensors, tokenizer)
@@ -206,7 +211,7 @@ plow-voice = { workspace = true, features = ["test-util"] }
 # `devgen` depends on packet/costmodel/kernelcaps/tunedb/hwspec/plow-asset, never
 # on `plowrt`.
 devgen = { workspace = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 http-body-util = "0.1"
 

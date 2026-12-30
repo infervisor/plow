@@ -108,7 +108,7 @@ cargo build --release -p plowrt --features cuda,hsa
 cargo build --release -p plowrt --features metal
 
 # CPU only
-cargo build --release -p plowrt --no-default-features --features cpu
+cargo build --release -p plowrt --features cpu
 ```
 
 Binaries are in `target/release/`. Follow a matching

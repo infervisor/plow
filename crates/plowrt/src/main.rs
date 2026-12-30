@@ -12,6 +12,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(all(feature = "fastokens", target_os = "linux"))]
+const _: () = assert!(
+    matches!(option_env!("PCRE2_SYS_STATIC"), Some(v) if matches!(v.as_bytes(), b"1")),
+    "build the Linux plowrt CLI with PCRE2_SYS_STATIC=1 to bundle PCRE2"
+);
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use plowrt::config::RuntimeConfig;

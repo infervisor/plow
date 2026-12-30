@@ -20,14 +20,44 @@ pub fn data_url(url: &str) -> MediaResult<(String, Vec<u8>)> {
     Ok((mime, base64_decode(payload)?))
 }
 
+pub(crate) fn decode_standard(payload: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    decode_base64(payload, true)
+}
+
+fn decode_base64(payload: &[u8], padded: bool) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    #[cfg(all(
+        feature = "simd-base64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if payload.len() >= 64 {
+        use base64::engine::{
+            general_purpose::{NO_PAD, PAD},
+            simd::Simd,
+        };
+        use std::sync::LazyLock;
+        static PADDED: LazyLock<Simd> = LazyLock::new(|| Simd::standard(PAD));
+        static UNPADDED: LazyLock<Simd> = LazyLock::new(|| Simd::standard(NO_PAD));
+        return if padded { &*PADDED } else { &*UNPADDED }.decode(payload);
+    }
+    if padded { STANDARD } else { STANDARD_NO_PAD }.decode(payload)
+}
+
 pub fn base64_decode(payload: &str) -> MediaResult<Vec<u8>> {
-    let clean: String = payload
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(clean.as_bytes())
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.as_bytes()))
+    let decode = |bytes: &[u8]| decode_base64(bytes, bytes.len().is_multiple_of(4));
+    let bytes = payload.as_bytes();
+    decode(bytes)
+        .or_else(|e| {
+            if !bytes.iter().any(u8::is_ascii_whitespace) {
+                return Err(e);
+            }
+            let clean: Vec<_> = bytes
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            decode(&clean)
+        })
         .map_err(|e| format!("invalid base64 media: {e}"))
 }
 
@@ -671,6 +701,49 @@ pub fn audio_tokens(valid_frames: usize, subsample: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_padding_whitespace_and_invalid_bytes() {
+        use base64::engine::general_purpose::STANDARD;
+        for n in 0..=260 {
+            let bytes: Vec<u8> = (0..n).map(|i| (i * 37) as u8).collect();
+            let encoded = STANDARD.encode(&bytes);
+            assert_eq!(decode_standard(encoded.as_bytes()).unwrap(), bytes);
+            assert_eq!(base64_decode(encoded.trim_end_matches('=')).unwrap(), bytes);
+            assert_eq!(base64_decode(&format!(" \t{encoded}\r\n")).unwrap(), bytes);
+            let mut bad = encoded.into_bytes();
+            if !bad.is_empty() {
+                bad[n / 2] = b'!';
+                assert_eq!(decode_standard(&bad), STANDARD.decode(&bad));
+            }
+        }
+        for s in ["YQ", "YQ=", "YR==", "YW Jj", "YQ==\n", "YQ===", "💬"] {
+            assert!(decode_standard(s.as_bytes()).is_err());
+        }
+        for s in ["YQ=", "YR==", "YQ===", "💬"] {
+            assert!(base64_decode(s).is_err());
+        }
+    }
+
+    #[cfg(feature = "hf-tokenizer")]
+    #[test]
+    #[ignore = "CPU-only, run in release with --nocapture"]
+    fn host_base64_microbench() {
+        use crate::serve::mux::host_bench::compare;
+        use base64::engine::general_purpose::STANDARD;
+        use std::hint::black_box;
+        for size in [16, 160, 960, 4800, 65536, 1048576] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i * 37) as u8).collect();
+            let data = STANDARD.encode(bytes);
+            compare(
+                "base64",
+                size,
+                1048576 / size,
+                || STANDARD.decode(black_box(data.as_bytes())).unwrap(),
+                || decode_standard(black_box(data.as_bytes())).unwrap(),
+            );
+        }
+    }
 
     fn params() -> PatchParams {
         PatchParams {

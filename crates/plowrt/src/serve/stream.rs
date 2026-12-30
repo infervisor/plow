@@ -264,6 +264,57 @@ fn sse_field(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     buf.push(b'\n');
 }
 
+// Pass the first two events and ordinary decode cadence straight through. During
+// bursts, amortize socket writes without changing any SSE event boundaries.
+fn sse_chunks(frames: impl futures::Stream<Item = Bytes>) -> impl futures::Stream<Item = Bytes> {
+    use futures::StreamExt;
+    use tokio::time::{timeout, Duration, Instant};
+
+    const BURST_GAP: Duration = Duration::from_micros(500);
+    const FLUSH_AFTER: Duration = Duration::from_millis(1);
+    const MAX_EVENTS: usize = 4;
+    const TARGET_BYTES: usize = 8192;
+
+    let state = (Box::pin(frames.fuse()), None, true);
+    futures::stream::unfold(state, |(mut frames, last, first)| async move {
+        let head = frames.next().await?;
+        let now = Instant::now();
+        if head.len() >= TARGET_BYTES || last.is_none_or(|t| now - t >= BURST_GAP) {
+            return Some((head, (frames, (!first).then_some(now), false)));
+        }
+
+        // One timer covers the whole batch. The pinned stream retains a pending
+        // receive across timeout, and dropping the body still cancels the producer.
+        let mut buf = Vec::new();
+        let mut received = now;
+        let result = timeout(FLUSH_AFTER, async {
+            for _ in 1..MAX_EVENTS {
+                let Some(next) = frames.next().await else {
+                    break;
+                };
+                received = Instant::now();
+                if buf.is_empty() {
+                    buf.reserve(
+                        (head.len() + next.len()).max((head.len() * MAX_EVENTS).min(TARGET_BYTES)),
+                    );
+                    buf.extend_from_slice(&head);
+                }
+                buf.extend_from_slice(&next);
+                if buf.len() >= TARGET_BYTES {
+                    break;
+                }
+            }
+        })
+        .await;
+        let chunk = if buf.is_empty() {
+            head
+        } else {
+            Bytes::from(buf)
+        };
+        Some((chunk, (frames, result.ok().map(|_| received), false)))
+    })
+}
+
 /// An SSE response over pre-framed events: the headers and framing of `axum::response::sse::Sse`
 /// (no keep-alive), without an `Event` buffer per frame.
 pub fn sse_response<S>(frames: S) -> axum::response::Response
@@ -277,7 +328,7 @@ where
             (axum::http::header::CONTENT_TYPE, "text/event-stream"),
             (axum::http::header::CACHE_CONTROL, "no-cache"),
         ],
-        axum::body::Body::from_stream(frames.map(Ok::<_, std::convert::Infallible>)),
+        axum::body::Body::from_stream(sse_chunks(frames).map(Ok::<_, std::convert::Infallible>)),
     )
         .into_response()
 }
@@ -398,6 +449,52 @@ mod tests {
                 .collect(),
         );
         v
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_bursts_keep_event_order_and_flush_the_tail() {
+        use futures::StreamExt;
+        let events = ["a", "b", "c", "d", "e", "f", "usage", DONE].map(sse_data);
+        let mut chunks = Box::pin(sse_chunks(futures::stream::iter(events.clone())));
+        for range in [0..1, 1..2, 2..6, 6..8] {
+            assert_eq!(chunks.next().await.unwrap(), events[range].concat());
+        }
+        assert!(chunks.next().await.is_none());
+
+        let error = sse_data(r#"{"error":"failed"}"#);
+        let frames = [sse_data("a"), sse_data("b"), sse_data("c"), error];
+        let (body, _) = collect(sse_response(futures::stream::iter(frames.clone()))).await;
+        assert_eq!(body.as_bytes(), frames.concat());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_flushes_on_pause_and_resumes_without_losing_events() {
+        use futures::{FutureExt, StreamExt};
+        use tokio::time::{advance, Duration, Instant};
+
+        let (tx, rx) = mpsc::channel(8);
+        let frames = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|frame| (frame, rx))
+        });
+        let mut chunks = Box::pin(sse_chunks(frames));
+        for text in ["a", "b"] {
+            tx.try_send(sse_data(text)).unwrap();
+            assert_eq!(chunks.next().now_or_never(), Some(Some(sse_data(text))));
+        }
+        let start = Instant::now();
+        tx.try_send(sse_data("c")).unwrap();
+        assert!(chunks.next().now_or_never().is_none());
+        assert_eq!(chunks.next().await, Some(sse_data("c")));
+        assert_eq!(start.elapsed(), Duration::from_millis(1));
+        for text in ["d", "e"] {
+            advance(Duration::from_millis(10)).await;
+            tx.try_send(sse_data(text)).unwrap();
+            assert_eq!(chunks.next().now_or_never(), Some(Some(sse_data(text))));
+        }
+        tx.try_send(sse_data("f")).unwrap();
+        assert!(chunks.next().now_or_never().is_none());
+        drop(chunks);
+        assert!(tx.is_closed());
     }
 
     #[tokio::test]
