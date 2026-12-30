@@ -835,11 +835,12 @@ impl Transcriber for PacketEncDecTranscriber {
         }
 
         // 2. Encode at most ONE packed <= max_enc_rows wave per round.
-        //    Avoid starving newly arrived clips at high concurrency (previously stalled when
-        //    active_slots >= 16) while still coalescing small arrivals into packed waves.
+        //    At low concurrency (`active_slots < 4`), admit newly arrived clips immediately so
+        //    `c=2..4` and low-rate Poisson arrivals join the decode batch instead of waiting for
+        //    active decodes to finish; at higher concurrency, coalesce into packed encoder waves.
         let mut enc_err: Option<RuntimeError> = None;
         let encode_now = !to_encode.is_empty()
-            && (active_slots.is_empty()
+            && (active_slots.len() < 4
                 || to_encode.len() >= 16
                 || (active_slots.len() < 16 && to_encode.len() >= 4));
         let mut remaining_to_encode = to_encode.len();
@@ -881,7 +882,7 @@ impl Transcriber for PacketEncDecTranscriber {
         //    saturated.
         let mut dec_err = enc_err;
         if dec_err.is_none() && !active_slots.is_empty() {
-            let steps_per_round = 16;
+            let steps_per_round = if active_slots.len() <= 4 { 4 } else { 16 };
             for _ in 0..steps_per_round {
                 if active_slots.is_empty() {
                     break;

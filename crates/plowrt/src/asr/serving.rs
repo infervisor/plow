@@ -1306,9 +1306,16 @@ impl AsrMux {
                             step_us_bg.store(next, Ordering::Relaxed);
                         }
                     }
-                    // Whole recordings: one alone takes a batch's single launch; with company they
-                    // step as upload streams after the stream round, and the rest wait for one.
-                    if upload_batch != 0 && (!uploading.is_empty() || offline.len() > 1) {
+                    // Whole recordings: one alone with no peer upload in flight takes a single
+                    // launch; whenever a peer HTTP upload is active (e.g. c=2 or Poisson arrivals)
+                    // or multiple are queued, step as upload streams so arrivals join the decode
+                    // batch instead of serializing behind a blocking single-clip transcribe.
+                    let peer_upload_active = !offline.is_empty()
+                        && offline.front().is_some_and(|j| j.deltas.is_none())
+                        && ACTIVE_UPLOADS.load(Ordering::Relaxed) > 1;
+                    if upload_batch != 0
+                        && (!uploading.is_empty() || offline.len() > 1 || peer_upload_active)
+                    {
                         let lanes = upload_lanes_beside_streams(streams.len(), upload_batch);
                         open_uploads(&mut *engine, &mut uploading, &mut offline, lanes);
                         if !uploading.is_empty() {
