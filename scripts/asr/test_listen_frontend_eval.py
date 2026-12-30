@@ -1,10 +1,14 @@
+import asyncio
 import csv
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from listen_frontend_eval import CONDITIONS, condition, edits, normalize, sheet, score
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from listen_frontend_eval import CONDITIONS, condition, edits, normalize, run, sheet, score  # noqa: E402
 
 
 class Args:
@@ -28,6 +32,34 @@ class ListenFrontendEvalTests(unittest.TestCase):
         self.assertEqual(condition({**base, "speech_ms": 300}), "short")
         self.assertEqual(condition(None), "typical")
         self.assertEqual(condition({"speech_dbfs": None}), "typical")
+
+    def test_incomplete_runs_cannot_improve_word_error_rate(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "a.wav").touch()
+            (d / "b.wav").touch()
+            output = d / "run.json"
+            args = Args(clips=d, lanes=1, url="", query="", key="", out=output)
+            turn = {"text": "hello", "audio": None}
+            with patch("listen_frontend_eval.one", side_effect=[turn, TimeoutError()]):
+                with self.assertRaisesRegex(SystemExit, "incomplete run"):
+                    asyncio.run(run(args))
+            data = json.loads(output.read_text())
+            self.assertEqual(data["turns"], {"a.wav": turn})
+            self.assertIn("b.wav", data["errors"])
+            refs = d / "refs.tsv"
+            refs.write_text("clip\tcondition\treference\na.wav\ttypical\thello\nb.wav\tquiet\tworld\n")
+            scoring = Args(sheet=refs, runs=[output], against=None)
+            with self.assertRaisesRegex(SystemExit, "failed calls"):
+                score(scoring)
+            del data["errors"]
+            output.write_text(json.dumps(data))
+            with self.assertRaisesRegex(SystemExit, "missing 1 reference"):
+                score(scoring)
+            complete = d / "complete.json"
+            complete.write_text(json.dumps({"turns": {"a.wav": turn, "b.wav": turn}}))
+            with self.assertRaisesRegex(SystemExit, "baseline lacks turns"):
+                score(Args(runs=[complete], against=output))
 
     def test_sheet_takes_rare_conditions_first_and_score_reads_it(self):
         with tempfile.TemporaryDirectory() as d:

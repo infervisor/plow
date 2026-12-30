@@ -99,7 +99,17 @@ done
 echo
 echo "[4] artifacts"
 if [ -n "$ASSETS" ]; then
-    pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}"
+    PACKET=$(python3 - "$HERE/.." "$ASSETS" <<'PYEOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import recipe_common as rc
+assets = Path(sys.argv[2])
+recipe = assets.parent / "recipe.toml"
+print(assets / rc.emitted_packet(rc.load_toml(recipe) if recipe.is_file() else {}))
+PYEOF
+    ) || exit 1
+    pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}" "$PACKET"
     # Lean qualification (`campaign.py build` writes it; `campaign.py qualify --assets` refreshes).
     LQ="$ASSETS/../lean-qualification.json"
     if [ -f "$LQ" ]; then
@@ -205,14 +215,14 @@ if [ -n "$ASSETS" ] && [ -x "$PLOWRT" ]; then
             FAIL) pb_bad "$msg" ;;
             *) pb_info "$lvl $msg" ;;
         esac
-    done < <(python3 "$HERE/capability_check.py" "$PLOWRT" "$ASSETS" 2>&1)
+    done < <(python3 "$HERE/capability_check.py" "$PLOWRT" "$PACKET" 2>&1)
 else
     pb_warn "capability inventory skipped (needs the assets dir and an executable plowrt)"
 fi
 
 echo
 echo "[9] speech tags (emitted map vs recipe; CPU only)"
-if [ -n "$ASSETS" ] && [ -f "$ASSETS/model.pkt" ]; then
+if [ -n "$ASSETS" ] && [ -f "$PACKET" ]; then
     while IFS=$'\t' read -r lvl msg; do
         case "$lvl" in
             ok) pb_ok "$msg" ;;
@@ -221,9 +231,9 @@ if [ -n "$ASSETS" ] && [ -f "$ASSETS/model.pkt" ]; then
             FAIL) pb_bad "$msg" ;;
             *) pb_bad "speech tag check: $lvl $msg" ;;
         esac
-    done < <(python3 "$HERE/../check_recipe.py" --speech-packet "$ASSETS/model.pkt" 2>&1)
+    done < <(python3 "$HERE/../check_recipe.py" --speech-packet "$PACKET" 2>&1)
 else
-    pb_warn "speech tag check skipped (needs model.pkt)"
+    pb_warn "speech tag check skipped (needs packet)"
 fi
 
 echo

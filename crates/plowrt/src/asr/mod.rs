@@ -496,11 +496,15 @@ pub fn detect_packet_dir(dir: &Path) -> crate::Result<Option<DetectedPacketAsr>>
         .or(dir_name)
         .unwrap_or_else(|| "asr".into());
     let tk_file = dir.join("tokenizer.json");
-    let tokenizer = if tk_file.is_file() {
-        tk_file
-    } else {
-        crate::asset::serve::checkpoint_dir(dir)
-    };
+    let (checkpoint, source) = crate::asset::serve::checkpoint_source(dir);
+    let tokenizer =
+        if source == crate::asset::serve::CheckpointSource::Explicit || !tk_file.is_file() {
+            checkpoint
+        } else if pipeline.driver == "causal.v1" {
+            dir.to_owned()
+        } else {
+            tk_file
+        };
     Ok(Some(DetectedPacketAsr {
         name,
         packet,
@@ -513,6 +517,15 @@ pub fn load_packet_transcriber(
     packet: &Path,
     tokenizer: &Path,
     backend: &str,
+) -> crate::Result<LoadedPacketTranscriber> {
+    load_packet_transcriber_on(packet, tokenizer, backend, 0)
+}
+
+pub fn load_packet_transcriber_on(
+    packet: &Path,
+    tokenizer: &Path,
+    backend: &str,
+    device: u8,
 ) -> crate::Result<LoadedPacketTranscriber> {
     let asset = PacketAsset::load(packet)?;
     let mut supported = asset
@@ -531,13 +544,14 @@ pub fn load_packet_transcriber(
     let driver = pipeline.driver.clone();
     let (engine, loaded_backend) = match driver.as_str() {
         "rnnt.greedy.v1" => {
-            let engine = packet::PacketRnntTranscriber::load(packet, backend)?;
+            let engine = packet::PacketRnntTranscriber::load(packet, backend, device)?;
             let loaded_backend = engine.backend();
             (Box::new(engine) as Box<dyn Transcriber>, loaded_backend)
         }
-        "causal.v1" => load_causal_transcriber(packet, tokenizer, backend)?,
+        "causal.v1" => load_causal_transcriber(packet, tokenizer, backend, device)?,
         "encdec.greedy.v1" => {
-            let engine = encdec::PacketEncDecTranscriber::load(packet, tokenizer, backend)?;
+            let engine =
+                encdec::PacketEncDecTranscriber::load_on(packet, tokenizer, backend, device)?;
             let loaded_backend = engine.backend();
             (Box::new(engine) as Box<dyn Transcriber>, loaded_backend)
         }
@@ -555,9 +569,10 @@ fn load_causal_transcriber(
     packet: &Path,
     tokenizer: &Path,
     backend: &str,
+    device: u8,
 ) -> crate::Result<(Box<dyn Transcriber>, &'static str)> {
     let (engine, loaded_backend) =
-        audio_lm::AudioLmAsr::load_with_backend(packet, tokenizer, backend)?;
+        audio_lm::AudioLmAsr::load_on(packet, tokenizer, backend, device)?;
     Ok((Box::new(engine), loaded_backend))
 }
 
@@ -635,6 +650,18 @@ mod abi_guard_tests {
         std::fs::write(root.join("bundle.json"), r#"{"name":"custom-asr-slug"}"#).unwrap();
         let det = super::detect_packet_dir(&root).unwrap().expect("detected");
         assert_eq!(det.name, "custom-asr-slug");
+
+        write_test_packet(&pkt, "causal.v1", "transcribe");
+        let detected = || super::detect_packet_dir(&root).unwrap().unwrap().tokenizer;
+        assert_eq!(detected(), root);
+        let explicit = root.join("external");
+        std::fs::create_dir(&explicit).unwrap();
+        crate::asset::serve::set_checkpoint(&root, &explicit).unwrap();
+        assert_eq!(detected(), explicit);
+        crate::asset::serve::clear_checkpoint(&root);
+        std::fs::remove_file(root.join("tokenizer.json")).unwrap();
+        std::fs::create_dir(root.join("checkpoint")).unwrap();
+        assert_eq!(detected(), root.join("checkpoint"));
 
         // Standard registry bundles (`weights.json`) are left to `Registry::load`.
         std::fs::write(root.join("weights.json"), "{}").unwrap();

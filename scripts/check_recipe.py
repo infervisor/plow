@@ -452,8 +452,9 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
     spec_errors = spec_env.errors(recipe)
     need(not spec_errors, "; ".join(spec_errors))
 
-    if bundle and (bundle / "model.pkt").exists():
-        for level, message in rc.check_packet_speech_tags(bundle / "model.pkt", recipe, recipe_path):
+    packet = bundle / rc.emitted_packet(recipe) if bundle else None
+    if packet and packet.exists():
+        for level, message in rc.check_packet_speech_tags(packet, recipe, recipe_path):
             if level != "NOTICE":
                 notes.append(f"{'info' if level == 'ok' else level}: {message}")
     if bundle:

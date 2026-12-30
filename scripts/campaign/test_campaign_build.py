@@ -100,7 +100,9 @@ class CampaignBuildTests(unittest.TestCase):
                     patch.object(campaign, "git", side_effect=lambda *args, **kwargs:
                                  "start" if recipe.read_bytes() == original_recipe else "end"), \
                     patch.dict(campaign.os.environ, {"CARGO_TARGET_DIR": str(root / "target")}):
-                campaign.cmd_build(args)
+                with patch.object(campaign, "lean_qualify") as qualify:
+                    campaign.cmd_build(args)
+                qualify.assert_called_once_with(out / "assets", out / "lean-qualification.json", strict=False)
             self.assertEqual(configs, [b"base", b"assets"])
             self.assertEqual((out / "objects-base/role.cubin").read_bytes(), b"base")
             self.assertEqual((out / "assets/role.cubin").read_bytes(), b"assets")
@@ -227,7 +229,9 @@ class CampaignBuildTests(unittest.TestCase):
             with patch.object(campaign, "REPO", root), patch.object(campaign, "run", run), \
                     patch.object(campaign, "git", return_value="test"), \
                     patch.dict(campaign.os.environ, {"CARGO_TARGET_DIR": str(root / "target")}):
-                campaign.cmd_build(args)
+                with patch.object(campaign, "lean_qualify") as qualify:
+                    campaign.cmd_build(args)
+                qualify.assert_called_once_with(out / "assets", out / "lean-qualification.json", strict=False)
             self.assertEqual(len(calls), 2)
             record = json.loads((out / "build-record.json").read_text())
             self.assertEqual(record["object_overrides"], {"PLOW_GEMV_MFMA4": "1"})

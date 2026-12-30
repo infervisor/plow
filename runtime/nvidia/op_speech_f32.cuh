@@ -2210,6 +2210,12 @@ static __device__ __noinline__ void d_gemm_f32(float* __restrict__ out, const __
 }
 
 static __device__ __noinline__ float sp_act_call(unsigned kind, float x, float p0);
+/* NVCC's host stub registers Ada Stream-K scratch even though only sm_89 uses it. */
+#if PLOW_SPEECH_ADA_BF16 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 890)
+static constexpr unsigned SP_BF16_SK_MAX_BLKS = 144u;
+static __device__ float sp_bf16_sk_buf[SP_BF16_SK_MAX_BLKS * 128u * 128u];
+static __device__ unsigned sp_bf16_sk_flag[SP_BF16_SK_MAX_BLKS];
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -8848,12 +8854,12 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
         }
         return;
     }
-#if PLOW_SPEECH_ADA_F32 && !PLOW_SPEECH_CONV_TF32_1X
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_F32 && !PLOW_SPEECH_CONV_TF32_1X
     if (!transpose && a.kernel == 1u && a.groups == 1u && a.stride == 1u && a.before == 0u && a.after == 0u &&
         !a.pre && !a.post && !a.wf16 && !a.lengths && !a.row_scale && (a.cin & 31u) == 0u && (a.cout & 31u) == 0u &&
         a.cin >= 64u && a.cout >= 64u && sp_aligned(a.x, 16) && sp_aligned(a.w, 16) && sp_aligned(a.out, 16)) {
         /* Ada 3xBF16 TC / strict-FP32 GEMV for pointwise FP32 Conv1d (64x64, 128x128, ..., 64->2048). */
-        SpAdaQ8Epi ep{a.out, a.bias, a.residual, 1.f, 0u, a.cout, false, false, false};
+        const SpAdaQ8Epi ep{a.out, a.bias, a.residual, a.cout, 0u, 1.f, false, false, false};
         sp_f32_ada_dispatch(a.x, (const float*)a.w, ep, a.batch * a.out_rows, a.cout, a.cin, slice, nblk, arena);
         return;
     }

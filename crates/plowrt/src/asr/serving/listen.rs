@@ -1059,6 +1059,7 @@ mod tests {
         forks: bool,
         opened: Arc<AtomicUsize>,
         pushed: Arc<AtomicUsize>,
+        stepped: Arc<tokio::sync::Notify>,
     }
 
     impl FakeStreamEngine {
@@ -1070,6 +1071,7 @@ mod tests {
                 forks: false,
                 opened: Default::default(),
                 pushed: Default::default(),
+                stepped: Default::default(),
             }
         }
     }
@@ -1145,6 +1147,7 @@ mod tests {
                     if p.finish {
                         self.streams.remove(&p.id);
                     }
+                    self.stepped.notify_one();
                     Ok(Some(text))
                 })
                 .collect()
@@ -1300,20 +1303,25 @@ mod tests {
         let mut engine = FakeStreamEngine::new(Default::default());
         engine.forks = forks;
         let (opened, pushed) = (engine.opened.clone(), engine.pushed.clone());
+        let stepped = engine.stepped.clone();
         let app = AsrServer::new("test-asr".into(), engine).router(true);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let url = format!("ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&channels=1");
         let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        let (speech, pause) = (pcm8k_tone(100, 8000), pcm8k_silence(100));
-        for (chunk, count) in [(&speech, 30), (&pause, 5), (&speech, 20), (&pause, 5)] {
-            for _ in 0..count {
-                ws.send(ClientMsg::Binary(chunk.clone().into()))
-                    .await
-                    .unwrap();
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        // Each speech span triggers a partial and each pause a speculative final.
+        // Let the engine process the copy before resumed speech can cancel it.
+        for chunk in [
+            pcm8k_tone(3000, 8000),
+            pcm8k_silence(500),
+            pcm8k_tone(2000, 8000),
+            pcm8k_silence(500),
+        ] {
+            ws.send(ClientMsg::Binary(chunk.into())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), stepped.notified())
+                .await
+                .expect("engine did not step the stream");
         }
         ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":1}"#.into()))
             .await

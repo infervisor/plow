@@ -14,6 +14,8 @@ Each clip is one turn: a 16-bit mono WAV, sent in real time in 20 ms pieces, the
 
 Without references, `score --against off.json agc.json` reports how much two runs disagree: that
 finds the turns worth transcribing; it does not say which run is right.
+Failed calls are saved under `errors` and make the run exit unsuccessfully. Scoring requires
+all referenced turns, or matching clip sets for a comparison against another run.
 """
 import argparse
 import asyncio
@@ -100,25 +102,32 @@ async def one(url, query, path, key):
 
 async def run(a):
     clips = sorted(glob.glob(os.path.join(a.clips, "*.wav")))
-    out, errors = {}, []
+    if not clips or a.lanes < 1:
+        raise SystemExit("run needs WAV clips and at least one lane")
+    out, errors = {}, {}
 
     async def lane(mine):
         for path in mine:
             try:
                 out[os.path.basename(path)] = await one(a.url, a.query, path, a.key)
             except Exception as e:  # one bad call must not lose the run
-                errors.append(f"{os.path.basename(path)}: {e!r}"[:160])
+                errors[os.path.basename(path)] = repr(e)[:160]
 
     await asyncio.gather(*[lane(clips[i::a.lanes]) for i in range(a.lanes)])
     with open(a.out, "w") as f:
-        json.dump({"query": a.query, "turns": out}, f, ensure_ascii=False, indent=1)
+        json.dump({"query": a.query, "turns": out, "errors": errors}, f, ensure_ascii=False, indent=1)
     kinds = {c: sum(condition(t["audio"]) == c for t in out.values()) for c in CONDITIONS}
-    print(f"{a.out}: {len(out)} turns, {len(errors)} errors {errors[:3]}, conditions {kinds}")
+    print(f"{a.out}: {len(out)} turns, {len(errors)} errors, conditions {kinds}")
+    if errors:
+        raise SystemExit(f"{a.out}: incomplete run, first failures {list(errors.items())[:3]}")
 
 
 def load(path):
     with open(path) as f:
-        return json.load(f)["turns"]
+        data = json.load(f)
+    if data.get("errors"):
+        raise SystemExit(f"{path}: incomplete run with {len(data['errors'])} failed calls")
+    return data["turns"]
 
 
 def sheet(a):
@@ -153,12 +162,18 @@ def score(a):
             rows = list(csv.DictReader(f, delimiter="\t"))
         refs = {r["clip"]: (r["condition"], r["reference"]) for r in rows if r["reference"].strip()}
         print(f"{len(refs)} of {len(rows)} turns have a reference")
+    if not refs:
+        raise SystemExit("no reference turns to score")
+    for path, turns in runs.items():
+        missing = refs.keys() - turns.keys()
+        if missing:
+            raise SystemExit(f"{path}: missing {len(missing)} reference turns, including {min(missing)}")
+        if a.against and turns.keys() - refs.keys():
+            raise SystemExit(f"{a.against}: baseline lacks turns present in {path}")
     print(f"{'run':28} {'condition':9} {'turns':>5} {'words':>6} {'errors':>6} {'rate':>7} {'empty':>5}")
     for path, turns in runs.items():
         total = {}
         for name, (kind, ref) in refs.items():
-            if name not in turns:
-                continue
             if a.against:  # the baseline carries no measurements: file the turn by this run
                 kind = condition(turns[name]["audio"])
             r, h = normalize(ref), normalize(turns[name]["text"])

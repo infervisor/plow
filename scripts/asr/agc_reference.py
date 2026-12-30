@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference for plowrt's streaming gain control (crates/plowrt/src/asr/audio_frontend.rs).
+"""Reference for plowrt's streaming gain control (crates/plow-voice/src/audio_frontend.rs).
 
 The same control in a few lines of numpy: float64 state, float32 samples, 20 ms frames.
 
@@ -36,7 +36,7 @@ class Agc:
         self.held = np.zeros(0, np.float32)
         self.floor_db = self.speech_db = None
         self.speech_frames = 0
-        self.gain_db = self.wanted_db = 0.0
+        self.gain_db = 0.0
         self.applied = np.float32(1.0)
 
     def push(self, x, flush=False):
@@ -74,10 +74,12 @@ class Agc:
             most = self.max_db
             if self.noise_ceiling_db is not None:
                 most = min(most, max(0.0, self.noise_ceiling_db - self.floor_db))
-            self.wanted_db = min(most, max(self.min_db, self.target_db - self.speech_db))
+            wanted_db = min(most, max(self.min_db, self.target_db - self.speech_db))
+        else:
+            return
         first = self.speech_frames * FRAME_S <= FIRST_SPEECH_S
         up = (FIRST_UP_DB_S if first else UP_DB_S) * FRAME_S
-        self.gain_db += max(-DOWN_DB_S * FRAME_S, min(up, self.wanted_db - self.gain_db))
+        self.gain_db += max(-DOWN_DB_S * FRAME_S, min(up, wanted_db - self.gain_db))
 
 
 def lcg_signal(seed, plan, n):

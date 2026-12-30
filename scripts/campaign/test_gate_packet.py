@@ -25,7 +25,8 @@ class GatePacketTests(unittest.TestCase):
         campaign.cmd_gate(a)
         a.dry_run, a.score_only = False, True
         d = Path(a.out) / "asr_wer"
-        (d / "served.jsonl").write_text(json.dumps({"wer": 0.01, "errors": 0}) + "\n")
+        (d / "served.jsonl").write_text("".join(
+            json.dumps({"conc": c, "wer": 0.01, "errors": 0}) + "\n" for c in (1, 16)))
 
     def test_score_only_uses_captured_packet(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -36,6 +37,39 @@ class GatePacketTests(unittest.TestCase):
             rec = json.loads((Path(a.out) / "gates.json").read_text())
             self.assertEqual(rec["packet_sha256"], campaign.sha(Path(a.assets) / "model.pkt"))
             self.assertTrue(rec["pass"])
+
+    def test_gate_uses_emit_output_unless_overridden(self):
+        for override in (False, True):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
+                a = self.fixture(Path(tmp))
+                recipe = Path(a.recipe)
+                recipe.write_text('[emit]\noutput = "nemotron.pkt"\n' +
+                                  ('[gates]\npacket = "model.pkt"\n' if override else '') + recipe.read_text())
+                assets = Path(a.assets)
+                (assets / "nemotron.pkt").write_bytes(b"asr")
+                self.capture(a)
+                expected = assets / ("model.pkt" if override else "nemotron.pkt")
+                self.assertEqual((Path(a.out) / "packet.sha256").read_text().strip(), campaign.sha(expected))
+
+    def test_asr_gate_requires_every_concurrency_and_valid_wer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            g = {"conc": "1,16,64", "wer_max": .065}
+            rows = [{"conc": c, "wer": .05, "errors": 0} for c in (1, 16, 64)]
+            for data, ok in [(rows, True), (rows[:2], False), (rows[:2] + rows[:1], False),
+                             (rows[:2] + [dict(rows[2], wer=None, errors=1)], False)]:
+                (d / "served.jsonl").write_text("".join(json.dumps(r) + "\n" for r in data))
+                self.assertEqual(campaign.gate_score("asr_wer", g, d)["pass"], ok)
+
+    def test_tts_gate_requires_complete_capture_and_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            g = {"arms": ["--wav --n 16"], "cer_median_max": .05}
+            for count, captured, ok in [(16, True, True), (15, True, False), (16, False, False)]:
+                (d / "asr.txt").write_text(f"MEDIAN_CER=0.000 n={count}\n")
+                row = {"tag": "gate0", "n": 16, "failed": 0}
+                (d / "bench.log").write_text(json.dumps(row) if captured else "")
+                self.assertEqual(campaign.gate_score("tts_cer", g, d)["pass"], ok)
 
     def test_score_only_refuses_other_packet(self):
         with tempfile.TemporaryDirectory() as tmp:

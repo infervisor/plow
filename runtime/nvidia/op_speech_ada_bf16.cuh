@@ -318,10 +318,6 @@ static __device__ __noinline__ void sp_bf16_smallm_ada(
 }
 
 /* ---- 2. Medium/Large-M BK=64 Swizzled ldmatrix Ada BF16 Tensor Core GEMM (Hybrid DP + Stream-K) ---- */
-static constexpr unsigned SP_BF16_SK_MAX_BLKS = 144u;
-static __device__ float sp_bf16_sk_buf[SP_BF16_SK_MAX_BLKS * 128u * 128u];
-static __device__ unsigned sp_bf16_sk_flag[SP_BF16_SK_MAX_BLKS];
-
 template <unsigned BM, unsigned BN, unsigned WM_W, unsigned WN_W, unsigned NS, bool IN_BF16, bool OUT_BF16>
 static __device__ __noinline__ void sp_bf16_tc_ada(
     const void* __restrict__ x_ptr, const uint16_t* __restrict__ w,

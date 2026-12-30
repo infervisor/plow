@@ -62,6 +62,32 @@ fn files_with(assets: &Path, prefix: &str, suffix: &str) -> Vec<String> {
 /// (generated roles, the sampler object, the emit replay in `build.json`) when it is given.
 pub fn inventory(blob: &DevBlob, raw: &[u8], assets: Option<&Path>) -> crate::Result<Vec<Item>> {
     let mut out = Vec::new();
+    if blob
+        .reserved_metadata(raw, plow_asset::packet_pipeline::SECTION)?
+        .is_some()
+    {
+        let asset = crate::exec::packet_runtime::PacketAsset::from_parsed(raw, blob)?;
+        let mut covered = vec![false; blob.progs.len()];
+        for pipeline in asset.pipelines() {
+            for &program in pipeline.programs.values() {
+                covered[program as usize] = true;
+            }
+            out.push(item(
+                "packet_pipeline",
+                State::On,
+                format!(
+                    "{} ({}): {} program roles",
+                    pipeline.name,
+                    pipeline.driver,
+                    pipeline.programs.len()
+                ),
+            ));
+        }
+        // Positional bucket and rung tags on pipeline-only packets are not LM routes.
+        if covered.iter().all(|&used| used) {
+            return Ok(out);
+        }
+    }
     let mut buckets: Vec<u32> = Vec::new();
     let mut rungs: Vec<u32> = Vec::new();
     for p in &blob.progs {

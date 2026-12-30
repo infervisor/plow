@@ -17,7 +17,7 @@
 //! rises slowly), calls a frame speech when it stands clear of that floor, smooths the level of
 //! speech frames, and turns the gain towards `target - speech level`: quickly down, slowly up,
 //! quickly up during the call's first half second of speech so a short first reply is lifted.
-//! Silence never moves the wanted gain. Its state lasts the call, not the turn.
+//! Silence holds the gain. Its state lasts the call, not the turn.
 
 use std::borrow::Cow;
 
@@ -160,7 +160,6 @@ impl Level {
 struct Agc {
     params: AgcParams,
     gain_db: f64,
-    wanted_db: f64,
     /// Linear gain at the end of the last frame.
     applied: f32,
 }
@@ -170,25 +169,25 @@ impl Agc {
         Self {
             params,
             gain_db: 0.0,
-            wanted_db: 0.0,
             applied: 1.0,
         }
     }
 
     /// Moves the gain one frame towards what the speech level asks for.
-    fn step(&mut self, level: &Level, speech: bool) {
-        if let (true, Some(speech_db)) = (speech, level.speech_db) {
-            let p = &self.params;
-            let mut most = p.max_db;
-            if let (Some(ceiling), Some(floor)) = (p.noise_ceiling_db, level.floor_db) {
-                most = most.min((ceiling - floor).max(0.0));
-            }
-            self.wanted_db = most.min(p.min_db.max(p.target_db - speech_db));
+    fn step(&mut self, level: &Level) {
+        let Some(speech_db) = level.speech_db else {
+            return;
+        };
+        let p = &self.params;
+        let mut most = p.max_db;
+        if let (Some(ceiling), Some(floor)) = (p.noise_ceiling_db, level.floor_db) {
+            most = most.min((ceiling - floor).max(0.0));
         }
+        let wanted_db = most.min(p.min_db.max(p.target_db - speech_db));
         let first = level.speech_frames as f64 * FRAME_S <= FIRST_SPEECH_S;
         let up = if first { FIRST_UP_DB_S } else { UP_DB_S } * FRAME_S;
         let down = DOWN_DB_S * FRAME_S;
-        self.gain_db += (self.wanted_db - self.gain_db).clamp(-down, up);
+        self.gain_db += (wanted_db - self.gain_db).clamp(-down, up);
     }
 
     /// Applies the gain to one frame in place, ramped from the last frame's gain and held under
@@ -291,6 +290,8 @@ pub struct AudioFrontend {
     agc: Option<Agc>,
     conditions: bool,
     level: Level,
+    /// AGC follows the filtered signal while turn statistics always describe the input.
+    filtered_level: Level,
     /// Input not yet a whole frame.
     held: Vec<f32>,
     turn: TurnAudio,
@@ -304,6 +305,7 @@ impl AudioFrontend {
             agc: config.agc.map(Agc::new),
             conditions: config.conditions(),
             level: Level::default(),
+            filtered_level: Level::default(),
             held: Vec::with_capacity(FRAME),
             turn: TurnAudio::default(),
             turn_speech_power: 0.0,
@@ -427,14 +429,24 @@ impl AudioFrontend {
         if !seen.power.is_finite() {
             return;
         }
+        let speech = whole && self.hear(seen.power) == Some(true);
         if let Some(highpass) = &mut self.highpass {
             highpass.run(frame);
+            if self.agc.is_none() {
+                return;
+            }
             seen = scan(frame);
         }
-        let speech = if whole { self.hear(seen.power) } else { None };
         if let Some(agc) = &mut self.agc {
-            if let Some(speech) = speech {
-                agc.step(&self.level, speech);
+            if self.highpass.is_some() {
+                if whole
+                    && seen.power.is_finite()
+                    && self.filtered_level.step(db(seen.power.sqrt()))
+                {
+                    agc.step(&self.filtered_level);
+                }
+            } else if speech {
+                agc.step(&self.level);
             }
             agc.apply(frame, seen.peak);
         }
@@ -557,6 +569,37 @@ mod tests {
         // 300 ms at -44.8 dBFS: the first half second of speech may rise 60 dB/s.
         front.push(&noise.signal(&[(15, 0.01)]));
         assert!(gain(&front) > 15.0, "{}", gain(&front));
+    }
+
+    #[test]
+    fn silence_during_attack_holds_gain_across_turns() {
+        let mut front = agc(AgcParams::default());
+        front.push(&Noise(42).signal(&[(10, 0.0001), (10, 0.005)]));
+        let before = front.end_turn().gain_db.unwrap();
+        assert!((before - 12.0).abs() < 1e-6);
+        front.push(&[0.0; 50 * FRAME]);
+        assert_eq!(front.end_turn().gain_db, Some(before));
+    }
+
+    #[test]
+    fn highpass_keeps_input_statistics() {
+        let audio: Vec<_> = (0..100 * FRAME)
+            .map(|i| {
+                let amplitude = if i < 50 * FRAME { 0.001 } else { 0.05 };
+                amplitude * (std::f32::consts::TAU * 100.0 * i as f32 / 16000.0).sin()
+            })
+            .collect();
+        let measure = |highpass_hz, agc| {
+            let mut front = AudioFrontend::new(&FrontendConfig { highpass_hz, agc });
+            front.push(&audio);
+            TurnAudio {
+                gain_db: None,
+                ..front.end_turn()
+            }
+        };
+        let input = measure(None, None);
+        assert_eq!(measure(Some(400.0), None), input);
+        assert_eq!(measure(Some(400.0), Some(AgcParams::default())), input);
     }
 
     #[test]

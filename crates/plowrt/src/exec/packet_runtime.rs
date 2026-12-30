@@ -848,7 +848,7 @@ impl PacketAsset {
         )
     }
 
-    fn from_parsed(image: &[u8], blob: &crate::asset::devblob::DevBlob) -> Result<Self> {
+    pub(crate) fn from_parsed(image: &[u8], blob: &crate::asset::devblob::DevBlob) -> Result<Self> {
         let raw = blob
             .reserved_metadata(image, SECTION)?
             .ok_or_else(|| RuntimeError::Rejected(format!("packet is missing {SECTION}")))?;
@@ -1652,6 +1652,11 @@ mod tests {
             data: serde_json::to_vec(&metadata).unwrap(),
         }]);
         let asset = PacketAsset::from_bytes(&image).unwrap();
+        let blob = crate::asset::devblob::DevBlob::parse_l2(&image, true).unwrap();
+        let inventory = crate::inventory::inventory(&blob, &image, None).unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].name, "packet_pipeline");
+        assert!(inventory[0].detail.contains("feedforward.v1"));
         let pipeline = asset.bind("infer", &FakeRuntime).unwrap();
         assert_eq!(
             asset

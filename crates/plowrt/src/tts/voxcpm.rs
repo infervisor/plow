@@ -747,6 +747,10 @@ fn fill_gaussian_bf16(rng: &mut u64, out_bytes: &mut [u8]) {
     }
 }
 
+fn patch_limit(text_len: usize, min_len: usize, max_len: usize, available: usize) -> usize {
+    (text_len * 6 + 10).max(min_len).min(max_len).min(available)
+}
+
 impl VoxCpmEngine {
     /// Load `voxcpm2.pkt`, `codec/audiovae.pkt` (or `audiovae.pkt`), and `tokenizer.json` from `dir` on CUDA `device`.
     pub fn start(dir: &Path, name: String, device: u8) -> Result<Self> {
@@ -1170,7 +1174,7 @@ impl VoxCpmEngine {
         } else {
             target_tokens
         };
-        if let Some(ref pcm) = req.ref_pcm {
+        let prefill = if let Some(ref pcm) = req.ref_pcm {
             let patch_samples = self.patch_size * self.enc_frame_samples;
             let n_patches = pcm.len().div_ceil(patch_samples).max(1);
             let total_pf = tokens.len() + n_patches + if continuation { 0 } else { 2 };
@@ -1181,22 +1185,27 @@ impl VoxCpmEngine {
                     self.max_prefill_full_tokens
                 ));
             }
+            total_pf
         } else if tokens.len() > self.max_prefill_tokens {
             return Err(format!(
                 "input has {} tokens, exceeding max prefill capacity {}",
                 tokens.len(),
                 self.max_prefill_tokens
             ));
+        } else {
+            tokens.len()
+        };
+        let max_len = patch_limit(
+            target_text_len,
+            req.min_len,
+            req.max_len,
+            self.max_ctx.saturating_sub(prefill),
+        );
+        if max_len == 0 {
+            return Err(
+                "no room for an audio patch within the requested length and context".into(),
+            );
         }
-        let est_pf = tokens.len()
-            + req.ref_pcm.as_ref().map_or(0, |p| {
-                p.len().div_ceil(self.patch_size * self.enc_frame_samples) + 2
-            });
-        let max_len = req
-            .max_len
-            .min(target_text_len * 6 + 10)
-            .min(self.max_ctx.saturating_sub(est_pf + 1))
-            .max(req.min_len + 1);
         let cfg_value = if req.cfg_value >= 0.0 {
             req.cfg_value
         } else {
@@ -2227,6 +2236,16 @@ fn as_bytes_mut<T>(s: &mut [T]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_limit_never_exceeds_request_or_remaining_context() {
+        assert_eq!(patch_limit(10, 4, 4, 2048), 4);
+        assert_eq!(patch_limit(10, 2, 1, 2048), 1);
+        assert_eq!(patch_limit(10, 8, 20, 3), 3);
+        assert_eq!(patch_limit(10, 2, 20, 0), 0);
+        assert_eq!(patch_limit(1, 20, 50, 2048), 20);
+        assert_eq!(patch_limit(1, 2, 50, 2048), 16);
+    }
 
     #[test]
     fn cjk_multichar_splitting_matches_voxcpm_contract() {

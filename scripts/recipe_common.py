@@ -272,6 +272,13 @@ def speech_tag_policy_lines(recipe: dict) -> list[str]:
     return ["# Speech tag policy", *["# " + line for line in json.dumps(policy, ensure_ascii=False, sort_keys=True, indent=2).splitlines()]]
 
 
+def emitted_packet(recipe: dict) -> str:
+    name = recipe.get("emit", {}).get("output", "model.pkt")
+    if not isinstance(name, str) or Path(name).name != name or not name.endswith(".pkt"):
+        die("emit.output must be a packet filename")
+    return name
+
+
 def speech_pipelines(packet: Path) -> list[dict]:
     from packet_sections import read_section
 

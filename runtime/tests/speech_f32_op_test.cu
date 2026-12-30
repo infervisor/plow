@@ -1087,6 +1087,14 @@ static void t_conv1d(const char* name, const ConvSpec& s, double tol = 2e-5) {
     if (!zero) g_fail = 1;
 }
 
+static void t_pointwise_ada() {
+    for (unsigned rows : {1u, 2u, 8u, 9u, 16u, 17u}) {
+        char name[64];
+        snprintf(name, sizeof(name), "Conv1dF32 pointwise 64->128 M%u +res", rows);
+        t_conv1d(name, {1, rows, 64, 128, 1, 1, 1, 1, 0, 0, 0, 0, 0, false, true, false, true, {}, 0.f});
+    }
+}
+
 static void t_convt1d(const char* name, const ConvSpec& s, double tol = 2e-5) {
     Case c; unsigned o;
     build_conv(c, s, true, o);
@@ -3464,6 +3472,10 @@ int main(int argc, char** argv) {
     if (argc == 4 && !strcmp(argv[1], "--bf16-mma-replay")) return t_bf16_mma_replay(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--bf16-native-replay")) return t_bf16_mma_replay(argv[2], argv[3], true);
 
+    if (argc > 1 && !strcmp(argv[1], "--conv-pointwise-only")) {
+        t_pointwise_ada();
+        return g_fail;
+    }
     if (argc > 1 && !strcmp(argv[1], "--conv-padding-only")) {
         t_conv_padding();
         return g_fail;
@@ -3964,6 +3976,9 @@ int main(int argc, char** argv) {
     }
     t_conv1d("Conv1dF32 pointwise 512 16k +res", {2, 8192, 512, 512, 1, 1, 1, 1, 0, 0, 0, 0, 0, false, true,
                                                    false, true, {}, 0.f});
+#if defined(PLOW_NV_ADA)
+    t_pointwise_ada();
+#endif
     t_conv_pinned();
     t_conv1d("Conv1dF32 dense k7 reflect leaky->tanh len", {2, 300, 64, 80, 7, 1, 3, 1, 9, 9, 1, 9, 1, true, true,
                                                               false, false, {300, 211}, 0.1f});
