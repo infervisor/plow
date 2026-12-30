@@ -38,7 +38,7 @@
               permittedInsecurePackages = [ "python3.13-vllm-0.27.0" ];
             };
           };
-          rustPkg = pkgsBase.rust-bin.stable."1.99.0".default.override {
+          rustPkg = pkgsBase.rust-bin.stable."1.101.0".default.override {
             extensions = [ "rust-src" "rustfmt" "clippy" ];
           };
           rustPlatform = pkgsBase.makeRustPlatform {
