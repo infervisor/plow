@@ -26,6 +26,84 @@ fn strings(path: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "CPU-only, run in release with --nocapture"]
+fn host_reductions_microbench() {
+    use crate::memory::{kv_store::chain_hashes, vmm::hash_blocks};
+    use crate::text::sample::{argmax, argmax_scalar};
+    use std::hint::black_box;
+
+    fn compare<T>(op: &str, size: usize, iterations: usize, a: impl Fn() -> T, b: impl Fn() -> T) {
+        let time = |f: &dyn Fn() -> T| {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                black_box(f());
+            }
+            start.elapsed().as_secs_f64() * 1e9 / iterations as f64
+        };
+        let (mut control, mut candidate) = (Vec::new(), Vec::new());
+        for i in 0..9 {
+            if i % 2 == 0 {
+                control.push(time(&a));
+                candidate.push(time(&b));
+            } else {
+                candidate.push(time(&b));
+                control.push(time(&a));
+            }
+        }
+        let (a, b) = (median(control), median(candidate));
+        println!(
+            "HOSTBENCH {op} size={size} rust_ns={a:.1} candidate_ns={b:.1} speedup={:.2}x",
+            a / b
+        );
+    }
+
+    println!(
+        "HOSTBENCH numkong={} stringzilla={}",
+        cfg!(feature = "numkong"),
+        cfg!(feature = "stringzilla")
+    );
+    for n in [128, 256, 1024, 32_000, 131_072, 262_144] {
+        let row: Vec<_> = (0..n).map(|i| ((i * 37) % 7919) as f32).collect();
+        assert_eq!(argmax(&row), argmax_scalar(&row));
+        compare(
+            "argmax",
+            n,
+            2_097_152 / n,
+            || argmax_scalar(black_box(&row)),
+            || argmax(black_box(&row)),
+        );
+        compare(
+            "max_f32",
+            n,
+            2_097_152 / n,
+            || {
+                black_box(&row)
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max)
+            },
+            || crate::ops::max_f32(black_box(&row)),
+        );
+    }
+    let ids: Vec<u32> = (0..8192).map(|i| i * 37 % 7919).collect();
+    for rows in [16, 64, 128, 256, 512, 2048] {
+        compare(
+            "hash_8192_tokens",
+            rows,
+            256,
+            || {
+                chain_hashes::<rustc_hash::FxHasher>(
+                    black_box(&ids),
+                    rows as u32,
+                    0xcbf2_9ce4_8422_2325,
+                )
+            },
+            || hash_blocks(black_box(&ids), rows as u32),
+        );
+    }
+}
+
+#[test]
 #[ignore]
 fn host_path_microbench() {
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));

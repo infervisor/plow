@@ -723,7 +723,7 @@ impl Speaker {
 }
 
 fn softmax_into(l: &[f32], out: &mut [f32]) {
-    let m = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let m = crate::ops::max_f32(l);
     let mut sum = 0.0f32;
     for (dst, &src) in out.iter_mut().zip(l) {
         let v = (src - m).exp();

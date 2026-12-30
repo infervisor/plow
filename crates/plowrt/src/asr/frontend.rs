@@ -988,7 +988,7 @@ impl LogMelFrontend {
             }
         }
         if shaping.dynamic_range > 0.0 {
-            let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let maximum = crate::ops::max_f32(&values);
             for value in &mut values {
                 *value = value.max(maximum - shaping.dynamic_range);
             }

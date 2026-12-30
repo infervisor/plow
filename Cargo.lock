@@ -2821,6 +2821,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
+name = "numkong"
+version = "7.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "431a7e50171e9b47035d5dcb57e802186688a9e0a878a62beedfcc6afcb43ebd"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "objc2"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3272,6 +3281,7 @@ dependencies = [
  "memmap2",
  "minijinja",
  "nn-graph",
+ "numkong",
  "objc2",
  "objc2-core-ml",
  "objc2-foundation",
@@ -3291,6 +3301,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
+ "stringzilla",
  "svcache",
  "svid",
  "symphonia",
@@ -4472,6 +4483,15 @@ name = "strength_reduce"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
+
+[[package]]
+name = "stringzilla"
+version = "5.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a8f5dfb47b3dfec6daad2952a0d978cf1c02af1f97163c08530d0698ea76c2d"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "strsim"

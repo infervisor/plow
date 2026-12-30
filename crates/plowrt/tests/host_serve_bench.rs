@@ -226,6 +226,11 @@ fn request(prompt: &str, max_tokens: usize, stream: bool) -> Vec<u8> {
 #[test]
 #[ignore = "microbench; run with --ignored"]
 fn host_serve_bench() {
+    println!(
+        "HOSTBENCH numkong={} stringzilla={}",
+        cfg!(feature = "numkong"),
+        cfg!(feature = "stringzilla")
+    );
     let dir = std::env::temp_dir().join(format!("plowrt_hostserve_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     common::write_bundle_with_sample_batch(&dir, "hb", 64);
@@ -361,7 +366,7 @@ fn host_serve_bench() {
             long: false,
         },
     ];
-    println!("HOSTSERVE cell req tok wall_s req/s tok/s srv_cpu_us/req srv_cpu_us/tok allocs/req allocs/tok ttft_p50_us itl_p50_us e2e_p50_us");
+    println!("HOSTSERVE cell req tok wall_s req/s tok/s srv_cpu_us/req srv_cpu_us/tok allocs/req allocs/tok ttft_p50_us itl_p50_us e2e_p50_us ttft_p99_us itl_p99_us e2e_p99_us");
     let only = std::env::var("HOSTBENCH_CELLS").ok();
     for cell in cells.iter().filter(|c| {
         c.name == "warm"
@@ -410,7 +415,7 @@ fn host_serve_bench() {
         let (cpu, n_allocs) = (server_cpu_ms() - cpu0, allocs() - a0);
         let tok = stats.tokens.max(1) as f64;
         println!(
-            "HOSTSERVE {} {} {} {:.2} {:.0} {:.0} {:.1} {:.2} {:.0} {:.1} {:.0} {:.1} {:.0}",
+            "HOSTSERVE {} {} {} {:.2} {:.0} {:.0} {:.1} {:.2} {:.0} {:.1} {:.0} {:.1} {:.0} {:.0} {:.1} {:.0}",
             cell.name,
             requests,
             stats.tokens,
@@ -424,6 +429,9 @@ fn host_serve_bench() {
             pct(&mut stats.ttft_us, 0.5),
             pct(&mut stats.itl_us, 0.5),
             pct(&mut stats.e2e_us, 0.5),
+            pct(&mut stats.ttft_us, 0.99),
+            pct(&mut stats.itl_us, 0.99),
+            pct(&mut stats.e2e_us, 0.99),
         );
     }
     drop(cli);

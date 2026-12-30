@@ -60,3 +60,36 @@ Ingress (HTTP/UDS) → CodelQueueGuard → Waiting Queue (FairQueue + cache_firs
 * Key Prometheus gauges/counters: `plowrt_decode_rung_admission`, `plowrt_decode_rung_switches_total`,
   `plowrt_decode_occupied_extent`, `plowrt_kv_used_milli`, `plowrt_shed_queue_total`.
 * Audit scheduling gaps and waterfall breakdown: `scripts/bench/waterfall.py <plow-res> <peer-res>`.
+
+## 4. Host SIMD
+
+The default build enables `stringzilla`. Add `numkong` to try SIMD reductions.
+The `unum` feature enables both, even with `--no-default-features`. Both
+libraries select CPU instructions at runtime. Packets and weights stay unchanged.
+
+* NumKong handles unmasked host argmax on rows of at least 256 floats.
+  On x86-64 it also finds the maximum for guided sampling, Maya 2 softmax
+  and log-mel dynamic-range clipping. ARM keeps the Rust fold for these
+  value-only reductions. Masked and device sampling are unchanged.
+* StringZilla hashes complete VMM prefix blocks of at least 128 tokens. These
+  hashes are process-local. The cache verifies token IDs on lookup. KV store
+  keys and request routing use their existing hashes.
+
+Run the host benchmarks with the same Rust version and release profile.
+The reduction benchmark alternates the Rust control and the selected implementation
+and reports median nanoseconds per row or per 8,192-token prompt. The routing
+benchmark checks that the same rank wins every request and reports p50 and p99
+nanoseconds for eight ranks. Admission times separate rehashing from keyed probes.
+
+```sh
+for features in hf-tokenizer hf-tokenizer,stringzilla hf-tokenizer,numkong hf-tokenizer,unum; do
+  nix develop --command cargo test --locked --release -p plowrt --lib \
+    --no-default-features --features "$features" -- --ignored --nocapture --test-threads=1 \
+    host_reductions_microbench dp_route_microbench admission_pass_microbench
+done
+```
+
+On Linux, compare `--test host_serve_bench` across the same feature sets using
+the same `HOSTBENCH_TOKENIZER` and CPU affinity. Its reference executor
+measures HTTP, tokenization and streaming overhead. Validate model latency
+separately on hardware before enabling the feature in deployment.

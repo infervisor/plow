@@ -48,6 +48,8 @@ bytemuck = { version = "1", features = ["derive"] }
 crossbeam-utils = "0.8"
 parking_lot = "0.12"
 rustc-hash = "2"
+numkong = { version = "7.8.7", optional = true }
+stringzilla = { version = "5.3.2", optional = true }
 smallvec.workspace = true
 tokio = { workspace = true, features = ["signal", "net"] }
 axum = { version = "0.7", features = ["multipart", "ws"] }
@@ -140,7 +142,11 @@ objc2-core-ml = { version = "0.3", optional = true }
 cc = { version = "1", optional = true }
 
 [features]
-default = []
+default = ["stringzilla"]
+# CPU runtime dispatch only. No accelerator SDKs or extra worker pools.
+stringzilla = ["dep:stringzilla"]
+numkong = ["dep:numkong"]
+unum = ["numkong", "stringzilla"]
 # CPU device-ISA engine: persistent pinned worker threads in Rust, kernels in C
 # (`runtime/cpu/dev/`, golden / AVX-512 / AMX tiers) built by build.rs and
 # reached through `exec::cpu::ffi`. Real-weight loading (safetensors, tokenizer)

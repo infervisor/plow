@@ -4232,6 +4232,14 @@ pub fn hash_blocks(prompt: &[u32], block_rows: u32) -> Vec<BlockHash> {
     let mut out = Vec::with_capacity(prompt.len() / bt);
     let mut prev: u64 = 0xcbf2_9ce4_8422_2325;
     for chunk in prompt.chunks_exact(bt) {
+        // Only the process-local radix index uses this chain. PrefixCache still verifies
+        // token IDs, and the separate KV store's persistent keys are unchanged.
+        #[cfg(feature = "stringzilla")]
+        if bt >= 128 {
+            prev = stringzilla::sz::hash_with_seed(bytemuck::cast_slice::<u32, u8>(chunk), prev);
+            out.push(prev);
+            continue;
+        }
         let mut h = rustc_hash::FxHasher::default();
         h.write_u64(prev);
         for &t in chunk {
