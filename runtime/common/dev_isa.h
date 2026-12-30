@@ -2448,6 +2448,7 @@ enum {
     PLOW_SPEECH_GEMM_PATH_DYN_M           = 0x800u,
     PLOW_SPEECH_GEMM_PATH_OUT_F16         = 0x1000u,
     PLOW_SPEECH_GEMM_PATH_F32             = 0x2000u,
+    PLOW_SPEECH_GEMM_PATH_FUSED_LN        = 0x4000u,
     /* LayerNormF32 i[2] output format flags (bits 8..10) + fused double-LN flag (bit 11). */
     PLOW_SPEECH_LN_OUT_Q8                 = 0x100u,
     PLOW_SPEECH_LN_OUT_FP8_BLK128         = 0x200u,

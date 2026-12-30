@@ -22,7 +22,7 @@ Review existing rules in `crates/rewrite/src/egl/rules.egg` before authoring new
 
 | Fusion Pattern | Existing Egglog Rule | Fused Target Node |
 |---|---|---|
-| RMSNorm / LayerNorm → Projection | `rmsnorm-linear(-bias)-fuse`<br>`layernorm-linear(-bias)-fuse` | `FusedNormLinear(Bias)`<br>`FusedLayerNormLinear(Bias)` |
+| RMSNorm / LayerNorm → Projection (+ Act) | `rmsnorm-linear(-bias)-fuse`<br>`layernorm-linear(-bias)(-act)-fuse` | `FusedNormLinear(Bias)`<br>`FusedLayerNormLinear(Bias)(Act)` |
 | Gated MLP (Gate + Up + Act) | `gated-mlp-fuse` | `SwiGLU` |
 | Residual Add → Norm | `residual-rmsnorm-fuse`<br>`residual-layernorm-fuse` | `FusedResidualNorm`<br>`FusedResidualLayerNorm` |
 | Linear → Activation | `linear-act-fuse`<br>`linearbias-act-fuse` | `FusedLinearAct(Bias)` |
@@ -60,9 +60,9 @@ Every rule added to `rules.egg` must have a corresponding semantic equivalence p
 
 ### Step 3: Implement Devblob Lowering (`crates/devgen/src/rewrite_lower.rs`)
 * Wire the matched pattern to device generation:
-  - Add extraction logic in `rewrite_lower.rs`.
-  - Validate tensor shapes, strides, and memory alignments for the target fused kernel.
-  - Emit packet instruction descriptors and register fused weight slices.
+  - Add extraction logic in `rewrite_lower.rs` (`Lowering::kinds` + `Lowering::egg_rules`) and validate required sites fail-closed via `rewrite_lower::require_fused_sites`.
+  - Actively lower every egglog-approved hot-path site (`NormLinear`, `AddNorm`, `ConvOutputAct`, `ConvResidual`, `GatedMlp`, `NormRope`) into a fused device instruction (never merely assert a site without lowering it, or leave separate `LayerNorm` + `Linear` on low-latency rungs where egglog extracted `FusedLayerNormLinearBias[Act]` without written roofline justification).
+  - Validate tensor shapes, strides, and memory alignments for the target fused kernel, and emit via typed `packet::typed_abi` structs.
 
 ### Step 4: Unit & Property Tests (`crates/rewrite/tests/`)
 * Verify pattern discovery:
@@ -85,5 +85,6 @@ Before advancing to Stage 3:
 - [ ] Lean 4 verification passes: `cd lean-plow && lake build` builds with 0 errors.
 - [ ] The new rule is registered in `LeanPlow.Rewrites.soundRules`.
 - [ ] `cargo test -p devgen --lib rewrite` passes for single-block and full-model emission.
+- [ ] `python3 -m unittest scripts/tests/test_repo_structure.py` passes (enforces rewrite tests per `nn-graph` model, `rewrite_lower` consumption in emitters, and explicit `PLOW_EMIT_REWRITE = "1"` in production recipes).
 - [ ] No intermediate tensors with external consumers are dropped during e-graph extraction.
 - [ ] Emitted packet weight manifest matches checkpoint safetensors index bit-for-bit.

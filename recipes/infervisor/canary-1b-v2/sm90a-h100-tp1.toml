@@ -9,7 +9,9 @@
 #   overlapped `wg_wait<1>` K-loop, register-computed descriptors, branchless 4-wide SFU SiLU epilogue,
 #   deterministic Split-K `splits=2|4`, up to 397 TFLOP/s BF16) + top-level Hopper WGMMA `BQ=64, BKV=64`
 #   relative-positional FlashAttention + zero-spill register-shift `GLU+DWConv` + 4-token tiled `ex2.approx`
-#   intra-CTA warp-split-KV & layer-outer KV `DecSelfAttn`/`DecCrossAttn`.
+#   intra-CTA warp-split-KV & layer-outer KV `DecSelfAttn`/`DecCrossAttn` + egglog-governed
+#   `FusedLayerNormLinearBias[Act]` lowering (`SPEECH_GEMM_PATH_FUSED_LN`, eliminating 23 LayerNorm
+#   ops/barriers in `dec.1..dec.16`: `92 -> 69` ops, `dec.1`: 2.45x faster vs baseline).
 # - Zero-spill L1-cached BF16-output LayerNorm (3,461 GB/s) + coalesced `FrameChannelsWidth` subsampler
 #   (`sub_c6` binds `subsampling.linear.weight` directly with zero transpose) + 128-split BF16 LM head argmax.
 # - Precomputed relative-position keys (`init` program at load) + per-request multilingual prompt routing
@@ -19,12 +21,12 @@
 #     recipes/infervisor/canary-1b-v2/sm90a-h100-tp1.toml --hf-dir <canary-1b-v2 dir> --out <fresh dir>
 #
 # Gate (73-clip LibriSpeech set, 256 reqs/level x 2 repeats, 0 errors, vs PyTorch/HF BF16 on H100):
-# - c=1:   179.2 RTFx /  34.0 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms ->  9.96x throughput,  8.21x lower p50)
-# - c=16: 1361.5 RTFx /  67.9 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 24.6x throughput,  8.71x lower p50)
-# - c=64: 2530.3 RTFx / 120.8 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 33.0x throughput, 26.0x lower p50)
-# - c=256: 2589.4 RTFx / 171.2 ms p50 (3108.0 RTFx steady @ 1024 reqs, 227.6 ms p50 -> 40.5x HF peak)
+# - c=1:   202.5 RTFx /  30.2 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 11.25x throughput,  9.25x lower p50)
+# - c=16: 1407.9 RTFx /  65.6 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 25.4x throughput,  9.02x lower p50)
+# - c=64: 2562.8 RTFx / 121.2 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 33.4x throughput, 25.9x lower p50)
+# - c=256: 2812.9 RTFx / 191.2 ms p50 (3558.4 RTFx steady @ 1024 reqs, 254.9 ms p50 -> 46.4x HF peak)
 # - WER: 3.57% (41/1150, exact match on 73-clip LibriSpeech; 3.56%-3.59% served) vs HF BF16 3.57%
-# - Rungs (realistic enc_clip=128, dec_pos=32): enc.4096 = 24.98 ms, dec.1 = 0.67 ms, dec.256 = 1.90 ms.
+# - Rungs (realistic enc_clip=128, dec_pos=32): enc.4096 = 24.98 ms, dec.1 = 0.57 ms, dec.16 = 0.73 ms, dec.256 = 1.90 ms.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"

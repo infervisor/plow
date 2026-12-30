@@ -47,6 +47,7 @@ impl Lowering {
                 "FusedNormLinearBias",
                 "FusedLayerNormLinear",
                 "FusedLayerNormLinearBias",
+                "FusedLayerNormLinearBiasAct",
             ],
             Lowering::GatedMlp => &["SwiGLU"],
             Lowering::NormRope => &[
@@ -95,6 +96,7 @@ impl Lowering {
                 "rmsnorm-linearbias-fuse",
                 "layernorm-linear-fuse",
                 "layernorm-linearbias-fuse",
+                "layernorm-linearbias-act-fuse",
             ],
             Lowering::GatedMlp => &["gated-mlp-fuse"],
             Lowering::NormRope => &[
@@ -250,6 +252,19 @@ fn lowered(sites: &RewriteSites, lowering: Lowering, weight: &str) -> bool {
         .kinds()
         .iter()
         .any(|kind| sites.get(*kind).is_some_and(|w| w.contains(weight)))
+}
+
+/// Enforce that every `(lowering, anchor)` site is approved by egglog when `PLOW_EMIT_REWRITE`
+/// is active (`fused_weight(lowering, anchor) == Some(false)` fails closed).
+pub(crate) fn require_fused_sites(sites: &[(Lowering, &str)]) -> Result<(), String> {
+    for &(lowering, anchor) in sites {
+        if fused_weight(lowering, anchor) == Some(false) {
+            return Err(format!(
+                "PLOW_EMIT_REWRITE: egglog did not approve {lowering:?} at {anchor}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Check if any rewrite sites were installed.
@@ -422,6 +437,35 @@ mod tests {
             &s,
             Lowering::NormResidualNorm,
             "m.layers.0.pre_feedforward_layernorm"
+        ));
+    }
+
+    #[test]
+    fn norm_linear_lowers_layernorm_linear_bias_and_act_sites() {
+        let s = sites(&[
+            (
+                "FusedLayerNormLinearBias",
+                &["model.decoder.layers.0.encoder_attn.q_proj.weight"],
+            ),
+            (
+                "FusedLayerNormLinearBiasAct",
+                &["model.decoder.layers.0.mlp.fc1.weight"],
+            ),
+        ]);
+        assert!(lowered(
+            &s,
+            Lowering::NormLinear,
+            "model.decoder.layers.0.encoder_attn.q_proj.weight"
+        ));
+        assert!(lowered(
+            &s,
+            Lowering::NormLinear,
+            "model.decoder.layers.0.mlp.fc1.weight"
+        ));
+        assert!(!lowered(
+            &s,
+            Lowering::NormLinear,
+            "model.decoder.layers.0.mlp.fc2.weight"
         ));
     }
 }

@@ -13,48 +13,32 @@
 #include <cuda_bf16.h>
 
 /* ---- 0. Tiny-M (M == 1) BF16 Warp-GEMV: LDG.128 (8 BF16 weights/load), 4 cols/warp ---- */
-template <bool IN_BF16, bool OUT_BF16 = false>
-static __device__ __noinline__ void sp_bf16_gemv_ada(
-    const void* __restrict__ x_ptr, const uint16_t* __restrict__ w,
-    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
-    unsigned slice, unsigned nblk, float* arena) {
+template <bool OUT_BF16 = false>
+static __device__ __forceinline__ void sp_bf16_gemv_from_smem_ada(
+    const float* __restrict__ xs, const uint16_t* __restrict__ w,
+    SpAdaQ8Epi ep, unsigned N, unsigned K,
+    unsigned slice, unsigned nblk) {
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    float* xs = arena;
-    if constexpr (IN_BF16) {
-        const uint32_t* xb = (const uint32_t*)x_ptr;
-        for (unsigned i = threadIdx.x; i < (K >> 1); i += PLOW_NV_THREADS) {
-            const uint32_t pk = xb[i];
-            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
-            *(float2*)(xs + i * 2u) = f;
-        }
-    } else {
-        const float4* xf = (const float4*)x_ptr;
-        for (unsigned i = threadIdx.x; i < (K >> 2); i += PLOW_NV_THREADS) {
-            ((float4*)xs)[i] = __ldg(xf + i);
-        }
-    }
-    __syncthreads();
-
     const unsigned k8 = K >> 3;
     const uint4* w16 = (const uint4*)w;
     const unsigned tot_warps = nblk * PLOW_NV_WARPS;
     const unsigned waves4 = (((N + 3u) >> 2) + tot_warps - 1u) / tot_warps;
     const unsigned waves1 = (N + tot_warps - 1u) / tot_warps;
+    auto dot8 = [](uint4 q, float4 a, float4 b) -> float {
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
+        return fmaf(f0.x, a.x, fmaf(f0.y, a.y, fmaf(f1.x, a.z, fmaf(f1.y, a.w,
+               fmaf(f2.x, b.x, fmaf(f2.y, b.y, fmaf(f3.x, b.z, f3.y * b.w)))))));
+    };
+    const float4* xp = (const float4*)xs;
     /* When 4 cols/warp creates a severe tail wave (e.g. N=2048 on 58 SMs: 464*4=1856 -> 6 SMs on wave 2),
-     * 1 col/warp with 2x K-unroll keeps 88% of SMs active across all waves. */
+     * 1 col/warp with 8x K-unroll keeps 88% of SMs active across all waves. */
     if (waves4 * 4u * 10u > waves1 * 12u) {
         for (unsigned c = slice * PLOW_NV_WARPS + warp; c < N; c += tot_warps) {
             const uint4* r0 = w16 + (size_t)c * k8;
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-            auto dot8 = [](uint4 q, float4 a, float4 b) -> float {
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
-                return fmaf(f0.x, a.x, fmaf(f0.y, a.y, fmaf(f1.x, a.z, fmaf(f1.y, a.w,
-                       fmaf(f2.x, b.x, fmaf(f2.y, b.y, fmaf(f3.x, b.z, f3.y * b.w)))))));
-            };
-            const float4* xp = (const float4*)xs;
             unsigned i = lane;
             for (; i + 224u < k8; i += 256u) {
                 const uint4 q0 = __ldg(r0 + i + 0u);
@@ -109,21 +93,34 @@ static __device__ __noinline__ void sp_bf16_gemv_ada(
         const uint4* r2 = w16 + (size_t)c2 * k8;
         const uint4* r3 = w16 + (size_t)c3 * k8;
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-        for (unsigned i = lane; i < k8; i += 32u) {
-            const float4 x0 = ((const float4*)xs)[i * 2u + 0u];
-            const float4 x1 = ((const float4*)xs)[i * 2u + 1u];
-            auto dot8 = [&](uint4 q) -> float {
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
-                return fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w,
-                       fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, f3.y * x1.w)))))));
-            };
-            a0 += dot8(__ldg(r0 + i));
-            a1 += dot8(__ldg(r1 + i));
-            a2 += dot8(__ldg(r2 + i));
-            a3 += dot8(__ldg(r3 + i));
+        unsigned i = lane;
+        for (; i + 32u < k8; i += 64u) {
+            const uint4 q0a = __ldg(r0 + i);
+            const uint4 q1a = __ldg(r1 + i);
+            const uint4 q2a = __ldg(r2 + i);
+            const uint4 q3a = __ldg(r3 + i);
+            const uint4 q0b = __ldg(r0 + i + 32u);
+            const uint4 q1b = __ldg(r1 + i + 32u);
+            const uint4 q2b = __ldg(r2 + i + 32u);
+            const uint4 q3b = __ldg(r3 + i + 32u);
+            const float4 x0a = xp[i * 2u + 0u], x1a = xp[i * 2u + 1u];
+            a0 += dot8(q0a, x0a, x1a);
+            a1 += dot8(q1a, x0a, x1a);
+            a2 += dot8(q2a, x0a, x1a);
+            a3 += dot8(q3a, x0a, x1a);
+            const float4 x0b = xp[(i + 32u) * 2u + 0u], x1b = xp[(i + 32u) * 2u + 1u];
+            a0 += dot8(q0b, x0b, x1b);
+            a1 += dot8(q1b, x0b, x1b);
+            a2 += dot8(q2b, x0b, x1b);
+            a3 += dot8(q3b, x0b, x1b);
+        }
+        for (; i < k8; i += 32u) {
+            const float4 x0 = xp[i * 2u + 0u];
+            const float4 x1 = xp[i * 2u + 1u];
+            a0 += dot8(__ldg(r0 + i), x0, x1);
+            a1 += dot8(__ldg(r1 + i), x0, x1);
+            a2 += dot8(__ldg(r2 + i), x0, x1);
+            a3 += dot8(__ldg(r3 + i), x0, x1);
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -148,6 +145,244 @@ static __device__ __noinline__ void sp_bf16_gemv_ada(
         }
     }
     __syncthreads();
+}
+
+template <bool IN_BF16, bool OUT_BF16 = false>
+static __device__ __noinline__ void sp_bf16_gemv_ada(
+    const void* __restrict__ x_ptr, const uint16_t* __restrict__ w,
+    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
+    unsigned slice, unsigned nblk, float* arena) {
+    float* xs = arena;
+    if constexpr (IN_BF16) {
+        const uint32_t* xb = (const uint32_t*)x_ptr;
+        for (unsigned i = threadIdx.x; i < (K >> 1); i += PLOW_NV_THREADS) {
+            const uint32_t pk = xb[i];
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
+            *(float2*)(xs + i * 2u) = f;
+        }
+    } else {
+        const float4* xf = (const float4*)x_ptr;
+        for (unsigned i = threadIdx.x; i < (K >> 2); i += PLOW_NV_THREADS) {
+            ((float4*)xs)[i] = __ldg(xf + i);
+        }
+    }
+    __syncthreads();
+    sp_bf16_gemv_from_smem_ada<OUT_BF16>(xs, w, ep, N, K, slice, nblk);
+}
+
+/* ---- 0b. Egglog-Fused LayerNorm + BF16 GEMV/GEMM (M = 1..16, K = 1024) ----
+ * Lowers FusedLayerNormLinearBias / FusedLayerNormLinearBiasAct into a single persistent op:
+ *   - M == 1: 256-thread cooperative exact LayerNorm -> BF16-rounded SMEM xs[1024] -> BF16 GEMV.
+ *   - M = 2..16: CTA-wide exact LayerNorm -> 128B-swizzled BF16 a_smem[16, 1024] (32 KB, once/CTA)
+ *     + 4-stage cp.async B-only ring (8 KB) + mma.sync m16n8k16 (zero global traffic for LN output). */
+static __device__ __noinline__ void sp_bf16_fused_ln_gemm_ada(
+    float* __restrict__ out, const float* __restrict__ x, const uint16_t* __restrict__ w,
+    const float* __restrict__ bias, const float* __restrict__ res,
+    const float* __restrict__ ln_gamma, const float* __restrict__ ln_beta,
+    unsigned M, unsigned N, unsigned K, unsigned activation, unsigned path,
+    float res_scale, float ln_eps, unsigned slice, unsigned nblk, float* arena) {
+    if (!(path & PLOW_SPEECH_GEMM_PATH_BF16) || (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) ||
+        (path & PLOW_SPEECH_GEMM_PATH_DYN_M) || K != 1024u || M == 0u || M > 16u ||
+        (N & 1u) != 0u || activation == 3u) {
+        __trap();
+        return;
+    }
+    const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
+    const SpAdaQ8Epi ep{out, bias, res, N, activation, res_scale, false, out_bf16, out_bf16 && res != nullptr};
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+
+    if (M == 1u) {
+        const float4 xv = __ldg(((const float4*)x) + tid);
+        float s = (xv.x + xv.y) + (xv.z + xv.w);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        float* wsum = arena + 1024u;
+        if (lane == 0u) wsum[warp] = s;
+        __syncthreads();
+        float tot = 0.f;
+#pragma unroll
+        for (unsigned wi = 0u; wi < PLOW_NV_WARPS; wi++) tot += wsum[wi];
+        const float mean = tot * (1.0f / 1024.0f);
+
+        const float d0 = xv.x - mean, d1 = xv.y - mean, d2 = xv.z - mean, d3 = xv.w - mean;
+        float sq = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        __syncthreads();
+        if (lane == 0u) wsum[warp] = sq;
+        __syncthreads();
+        float sq_tot = 0.f;
+#pragma unroll
+        for (unsigned wi = 0u; wi < PLOW_NV_WARPS; wi++) sq_tot += wsum[wi];
+        const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(sq_tot * (1.0f / 1024.0f), ln_eps)));
+
+        const float4 gv = ln_gamma ? __ldg(((const float4*)ln_gamma) + tid) : make_float4(1.f, 1.f, 1.f, 1.f);
+        const float4 bv = ln_beta ? __ldg(((const float4*)ln_beta) + tid) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 y = make_float4(
+            fmaf(d0 * inv, gv.x, bv.x), fmaf(d1 * inv, gv.y, bv.y),
+            fmaf(d2 * inv, gv.z, bv.z), fmaf(d3 * inv, gv.w, bv.w));
+        const uint2 pk = sp_ada_pack4_bf16(y);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk.y));
+        ((float4*)arena)[tid] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        __syncthreads();
+
+        if (out_bf16) sp_bf16_gemv_from_smem_ada<true>(arena, w, ep, N, K, slice, nblk);
+        else sp_bf16_gemv_from_smem_ada<false>(arena, w, ep, N, K, slice, nblk);
+        return;
+    }
+
+    constexpr unsigned BM = 16u, BN = 8u, BK = 128u, NS = 4u;
+    constexpr unsigned B_HALF = BN * 64u * 2u;  /* 1024 B */
+    constexpr unsigned B_STAGE = 2u * B_HALF;   /* 2048 B */
+    constexpr unsigned B_RING = NS * B_STAGE;   /* 8192 B (reused for gamma/beta staging & red[8][16][8]) */
+    constexpr unsigned A_CHUNK = BM * 64u * 2u; /* 2048 B per 64-col chunk */
+    constexpr unsigned A_OFF = B_RING;          /* 8192 B */
+    constexpr unsigned A_ALL = 16u * A_CHUNK;   /* 32768 B */
+    static_assert(A_OFF + A_ALL <= SP_ARENA_FLOATS * 4u, "fused ln m16n8 smem");
+
+    char* smem = (char*)arena;
+    char* a_smem = smem + A_OFF;
+
+    /* Stage gamma/beta once in B_RING (8 KB), then normalize x[0..M, 1024] -> a_smem (32 KB). */
+    float* gs = (float*)smem;
+    float* bs = (float*)(smem + 4096u);
+    ((float4*)gs)[tid] = ln_gamma ? __ldg(((const float4*)ln_gamma) + tid) : make_float4(1.f, 1.f, 1.f, 1.f);
+    ((float4*)bs)[tid] = ln_beta ? __ldg(((const float4*)ln_beta) + tid) : make_float4(0.f, 0.f, 0.f, 0.f);
+    __syncthreads();
+
+    for (unsigned r = warp; r < BM; r += PLOW_NV_WARPS) {
+        if (r < M) {
+            float4 xv[8];
+            float sum = 0.f;
+            const float4* xr = (const float4*)(x + (size_t)r * 1024u);
+#pragma unroll
+            for (unsigned u = 0u; u < 8u; u++) {
+                xv[u] = __ldg(xr + u * 32u + lane);
+                sum += (xv[u].x + xv[u].y) + (xv[u].z + xv[u].w);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float mean = sum * (1.0f / 1024.0f);
+            float sq = 0.f;
+#pragma unroll
+            for (unsigned u = 0u; u < 8u; u++) {
+                const float d0 = xv[u].x - mean, d1 = xv[u].y - mean, d2 = xv[u].z - mean, d3 = xv[u].w - mean;
+                sq += fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(sq * (1.0f / 1024.0f), ln_eps)));
+#pragma unroll
+            for (unsigned u = 0u; u < 8u; u++) {
+                const unsigned c = (u * 32u + lane) * 4u;
+                const float4 gv = *(const float4*)(gs + c);
+                const float4 bv = *(const float4*)(bs + c);
+                const float4 y = make_float4(
+                    fmaf((xv[u].x - mean) * inv, gv.x, bv.x),
+                    fmaf((xv[u].y - mean) * inv, gv.y, bv.y),
+                    fmaf((xv[u].z - mean) * inv, gv.z, bv.z),
+                    fmaf((xv[u].w - mean) * inv, gv.w, bv.w));
+                const unsigned chunk = c >> 6;
+                const unsigned c16 = (c & 63u) >> 3;
+                const unsigned sub2 = (c >> 2) & 1u;
+                ((uint2*)(a_smem + chunk * A_CHUNK + sp_ada_swz128(r, c16)))[sub2] = sp_ada_pack4_bf16(y);
+            }
+        } else {
+#pragma unroll
+            for (unsigned u = 0u; u < 8u; u++) {
+                const unsigned c = (u * 32u + lane) * 4u;
+                const unsigned chunk = c >> 6;
+                const unsigned c16 = (c & 63u) >> 3;
+                const unsigned sub2 = (c >> 2) & 1u;
+                ((uint2*)(a_smem + chunk * A_CHUNK + sp_ada_swz128(r, c16)))[sub2] = make_uint2(0u, 0u);
+            }
+        }
+    }
+    __syncthreads();
+
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
+    const unsigned a_smem_u = smem_base + A_OFF;
+    const unsigned h_w = warp >> 2, ks_w = warp & 3u;
+    const unsigned g = lane >> 2, t = lane & 3u;
+    const unsigned tn = (N + BN - 1u) / BN;
+
+    const unsigned a_off_in_chunk = sp_ada_swz128(lane & 15u, ks_w * 2u + ((lane >> 4) & 1u));
+    const unsigned b_off = h_w * B_HALF + sp_ada_swz128(lane & 7u, ks_w * 2u + ((lane >> 3) & 1u));
+    const unsigned bc_t = tid >> 4, bh_t = (tid >> 3) & 1u, bc16_t = tid & 7u;
+    const unsigned bswz = bh_t * B_HALF + sp_ada_swz128(bc_t, bc16_t);
+
+    auto issue_b = [&](unsigned st, unsigned n0, unsigned kt, bool full) {
+        const unsigned st_u = smem_base + st * B_STAGE;
+        if (tid < 128u) {
+            const size_t ko_b = (size_t)kt * BK + bh_t * 64u + bc16_t * 8u;
+            if (full) sp_ada_cp16_raw(st_u + bswz, w + (size_t)(n0 + bc_t) * 1024u + ko_b);
+            else sp_ada_cp16_zfill(st_u + bswz, w + (size_t)(n0 + bc_t) * 1024u + ko_b, (n0 + bc_t < N) ? 16 : 0);
+        }
+        sp_ada_cp_commit();
+    };
+
+    for (unsigned tile = slice; tile < tn; tile += nblk) {
+        const unsigned n0 = tile * BN;
+        const bool full = (n0 + BN <= N);
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+        for (unsigned p = 0u; p < NS - 1u; p++) issue_b(p, n0, p, full);
+        sp_ada_cp_wait<NS - 2>();
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned kt = 0u; kt < 8u; kt++) {
+            const unsigned cur_u = smem_base + (kt % NS) * B_STAGE;
+            if (kt + NS - 1u < 8u) issue_b((kt + NS - 1u) % NS, n0, kt + NS - 1u, full);
+            uint32_t a_reg[4], b_reg[2];
+            sp_ada_ldsm4_u32(a_reg, a_smem_u + (kt * 2u + h_w) * A_CHUNK + a_off_in_chunk);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                         : "=r"(b_reg[0]), "=r"(b_reg[1])
+                         : "r"(cur_u + b_off));
+            sp_ada_mma_bf16(acc, a_reg, b_reg[0], b_reg[1]);
+            if (kt + 1u < 8u) {
+                if (kt + NS - 1u < 8u) sp_ada_cp_wait<NS - 2>();
+                else sp_ada_cp_wait<0>();
+            }
+            __syncthreads();
+        }
+
+        float* red = (float*)smem; /* [8][16][8] = 4 KB, disjoint from a_smem */
+        const unsigned base_w = warp * 128u;
+        *(float2*)(red + base_w + g * 8u + 2u * t) = make_float2(acc[0], acc[1]);
+        *(float2*)(red + base_w + (g + 8u) * 8u + 2u * t) = make_float2(acc[2], acc[3]);
+        __syncthreads();
+
+        if (out_bf16) {
+            if (tid < 64u) {
+                const unsigned r = tid >> 2, c0 = (tid & 3u) * 2u;
+                const unsigned gc0 = n0 + c0;
+                if (r < M && gc0 + 1u < N) {
+                    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+                    for (unsigned w_i = 0u; w_i < 8u; w_i++) {
+                        const float2 v = *(const float2*)(red + w_i * 128u + r * 8u + c0);
+                        s0 += v.x; s1 += v.y;
+                    }
+                    ((uint32_t*)ep.out)[(size_t)r * (N >> 1) + (gc0 >> 1)] =
+                        sp_ada_pack2_bf16(ep.eval(r, gc0, s0), ep.eval(r, gc0 + 1u, s1));
+                }
+            }
+        } else {
+            if (tid < 128u) {
+                const unsigned r = tid >> 3, c = tid & 7u;
+                const unsigned gc = n0 + c;
+                if (r < M && gc < N) {
+                    float s = 0.f;
+#pragma unroll
+                    for (unsigned w_i = 0u; w_i < 8u; w_i++) s += red[w_i * 128u + tid];
+                    ep(r, gc, s);
+                }
+            }
+        }
+        __syncthreads();
+    }
 }
 
 /* ---- 1. Small-M (M <= 64) Warp-Split-K BK=64 Ada BF16 Tensor Core GEMM ---- */

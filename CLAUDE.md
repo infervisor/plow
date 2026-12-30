@@ -118,15 +118,23 @@ Before coding:
   1. Add config + symbolic graph builder in `crates/nn-graph/src/models/{config/<arch>.rs,<arch>.rs}`
      and register in `models/mod.rs` + `models/config/mod.rs` (matching exact checkpoint `model_type`
      / `architectures` and tensor names).
-  2. Verify egglog saturation and fused sites in `crates/rewrite/tests/fuse_all_models.rs`.
-  3. Implement lowering inside `crates/devgen/src/` consuming `rewrite_lower` / `ConvFusions`, emit
-     `build.json` via `devgen::manifest` (with auto-derived `PLOW_SPEECH_OPS` / backend defines),
-     and dispatch from `plowc --emit devblob[+cubin]`.
+  2. Verify egglog saturation and EVERY architecture fusion class in `crates/rewrite/tests/`
+     (e.g., `FusedLayerNormLinearBias[Act]`, `FusedResidual[Layer]Norm`, `FusedConv1dAct`,
+     `FusedLinearBiasResidual`, `SwiGLU`).
+  3. Implement lowering inside `crates/devgen/src/` calling `rewrite_lower::require_fused_sites` +
+     `rewrite_lower::fused_weight` / `ConvFusions`, emit `build.json` via `devgen::manifest` (with
+     auto-derived `PLOW_SPEECH_OPS` / backend defines), and dispatch from `plowc --emit devblob[+cubin]`.
+     Every egglog-approved hot-path fusion (`NormLinear`, `AddNorm`, `ConvOutputAct`, `ConvResidual`,
+     `GatedMlp`, `NormRope`) MUST be actively lowered into a fused op (never merely asserted without
+     lowering, and never left as separate `LayerNorm` + `Linear` on low-latency rungs without written
+     roofline justification).
   4. Build all CUDA/C++ objects through `runtime/CMakeLists.txt` (driven by `plowc` from `build.json`).
      Never add per-model `*_build.sh` scripts, direct `nvcc` shell commands, `[build]` recipes,
      standalone `examples/*compile*.rs` drivers, or `PLOW_EMIT_REWRITE=0` in canonical recipes.
-  5. Verify layout, workspace deps, CMake interface, and recipe rules with
-     `python3 -m unittest scripts/tests/test_repo_structure.py`.
+  5. Explicitly set `PLOW_EMIT_REWRITE = "1"` in `[emit.env]` of every new production recipe, and
+     verify layout, egglog test/emitter/recipe gates, workspace deps, and CMake interface with
+     `python3 -m unittest scripts/tests/test_repo_structure.py` (enforced in CI) and
+     `python3 scripts/check_recipe.py --strict <recipe>`.
 * `plowrt` MUST stay statically linked except for base glibc/libgcc_s (`libc`, `libm`, `libgcc_s`,
   `ld-linux`) needed to `dlopen` vendor GPU driver `.so`s (`libcuda`, `libcublasLt`,
   `libamdhip64`, `libhsa-runtime64`); never add dynamic links to CUDA, ROCm, OpenSSL, or `libstdc++`.

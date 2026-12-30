@@ -1628,6 +1628,53 @@ impl SpeechQ8GemmArgs {
     }
 }
 
+/// Typed `DevOp::Q8GemmF32` emitter with fused input LayerNorm (`SPEECH_GEMM_PATH_FUSED_LN`).
+/// Computes `LayerNorm(x, ln_gamma, ln_beta, ln_eps)` in SMEM (BF16-rounded) before the BF16 GEMM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechQ8GemmFusedLnArgs {
+    pub out: u32,
+    pub x: u32,
+    pub weight: u32,
+    pub bias: Option<u32>,
+    pub residual: Option<(u32, f32)>,
+    pub ln_gamma: u32,
+    pub ln_beta: u32,
+    pub ln_eps: f32,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub activation: u32,
+    pub path: u32,
+}
+
+impl SpeechQ8GemmFusedLnArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::Q8GemmF32 as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.x;
+        inst.t[2] = self.weight;
+        inst.t[3] = self.bias.unwrap_or(TENSOR_NONE);
+        if let Some((res, scale)) = self.residual {
+            inst.t[4] = res;
+            inst.f[0] = scale;
+        }
+        inst.t[5] = self.ln_gamma;
+        inst.t[6] = self.ln_beta;
+        inst.f[1] = self.ln_eps;
+        inst.i = [
+            self.m,
+            self.n,
+            self.k,
+            self.activation,
+            0,
+            0,
+            0,
+            self.path | crate::dev::SPEECH_GEMM_PATH_FUSED_LN,
+        ];
+    }
+}
+
 /// Typed `DevOp::DenseGemmF32` emitter (speech/ASR F32 dense linear with optional implicit one-hot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechDenseGemmArgs {

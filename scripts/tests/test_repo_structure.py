@@ -66,6 +66,73 @@ LEGACY_COMPILE_EXAMPLES = {
     "crates/plowrt/examples/maya2_depth_compile.rs",
 }
 
+# Frozen legacy nn-graph models without an egglog rewrite test in crates/rewrite/tests/: may shrink, never grow.
+LEGACY_NN_GRAPH_MODELS_WITHOUT_REWRITE_TEST = {
+    "flux",
+    "gemma4_multimodal",
+    "qwen3_asr",
+}
+
+# Frozen legacy ASR emitters without rewrite_lower consumption: may shrink, never grow.
+LEGACY_DEVGEN_ASR_WITHOUT_REWRITE = {
+    "qwen.rs",
+}
+DEVGEN_ASR_HELPERS = {
+    "mod.rs",
+    "frontend.rs",
+}
+
+# Frozen legacy production recipes that predate explicit PLOW_EMIT_REWRITE = "1": may shrink, never grow.
+LEGACY_RECIPES_WITHOUT_EXPLICIT_REWRITE = {
+    "recipes/infervisor/breeze-tts-2/sm90a-h100-tp1.toml",
+    "recipes/infervisor/chatterbox/sm89-l40s-tp1.toml",
+    "recipes/infervisor/chatterbox/sm90a-h100-tp1.toml",
+    "recipes/infervisor/chatterbox-mtl/sm89-l4-tp1.toml",
+    "recipes/infervisor/chatterbox-mtl/sm89-l40s-tp1.toml",
+    "recipes/infervisor/chatterbox-mtl/sm90a-h100-tp1.toml",
+    "recipes/infervisor/deepseek-v4/gfx942-mi300x-tp8.toml",
+    "recipes/infervisor/deepseek-v4.1/gfx950-mi350x-tp4.toml",
+    "recipes/infervisor/deepseek-v4.1/gfx950-mi350x-tp8-fp8.toml",
+    "recipes/infervisor/fish-s2-pro/sm90a-h100-tp1.toml",
+    "recipes/infervisor/gemma-4-12b/sm90a-h100-tp1.toml",
+    "recipes/infervisor/gemma-4-12b/xeon6-amx-bf16.toml",
+    "recipes/infervisor/gemma-4-26b-a4b/sm90a-h100-tp1-bf16.toml",
+    "recipes/infervisor/gemma-4-26b-a4b/sm90a-h100-tp1-fp8.toml",
+    "recipes/infervisor/gemma-4-26b-a4b/xeon6-amx-bf16.toml",
+    "recipes/infervisor/gemma-4-31b/sm90a-h100-tp1-bf16.toml",
+    "recipes/infervisor/gemma-4-31b/sm90a-h100-tp1-fp8.toml",
+    "recipes/infervisor/gemma-4-31b/xeon6-amx-bf16.toml",
+    "recipes/infervisor/gemma-4-e2b/xeon6-amx-bf16.toml",
+    "recipes/infervisor/gemma-4-e4b/sm89-l40s-tp1.toml",
+    "recipes/infervisor/gemma-4-e4b/sm90a-h100-tp1.toml",
+    "recipes/infervisor/gemma-4-e4b/xeon6-amx-bf16.toml",
+    "recipes/infervisor/glm-5.3/gfx942-mi300x-tp4-18k-fp8.toml",
+    "recipes/infervisor/glm-5.3-flash/gfx950-mi350x-tp8-fp8.toml",
+    "recipes/infervisor/inkling-2-mini/sm90a-h100-tp1-nvfp4.toml",
+    "recipes/infervisor/kimi-k3/gfx942-mi325x-tp8-32k-fp8kv-mxfp4.toml",
+    "recipes/infervisor/maya2-native/sm89-l40s-tp1.toml",
+    "recipes/infervisor/maya2-native/sm90a-h100-tp1.toml",
+    "recipes/infervisor/muse-spark-open/gfx950-mi350x-tp8-32k-mxfp4.toml",
+    "recipes/infervisor/orpheus/sm89-l4-tp1.toml",
+    "recipes/infervisor/orpheus/sm89-l40s-tp1.toml",
+    "recipes/infervisor/orpheus/sm90a-h100-tp1.toml",
+    "recipes/infervisor/qwen3-0.6b/metal3-apple-m4-pro-tp1-2k.toml",
+    "recipes/infervisor/qwen3-asr/sm120a-rtx5090-tp1.toml",
+    "recipes/infervisor/qwen3-asr/sm89-l40s-tp1.toml",
+    "recipes/infervisor/qwen3-asr/sm90a-h100-tp1.toml",
+    "recipes/infervisor/qwen3-asr-0.6b/sm120a-rtx5090-tp1.toml",
+    "recipes/infervisor/qwen3-asr-0.6b/sm89-l40s-tp1.toml",
+    "recipes/infervisor/qwen3-asr-0.6b/sm90a-h100-tp1.toml",
+    "recipes/infervisor/qwen3.5-gdn/gfx942-mi300x-tp1.toml",
+    "recipes/infervisor/qwen3.8-27b/sm90a-h100-tp1-fp8.toml",
+    "recipes/infervisor/qwen3.8-27b/sm90a-h100-tp1.toml",
+    "recipes/infervisor/qwen4-35b-a3b/sm90a-h100-tp1-fp8.toml",
+    "recipes/infervisor/qwen4-35b-a3b/sm90a-h100-tp1.toml",
+    "recipes/infervisor/smollm2-360m/metal3-apple-m4-pro-tp1-2k.toml",
+    "recipes/infervisor/veena/sm89-l40s-tp1.toml",
+    "recipes/infervisor/veena/sm90a-h100-tp1.toml",
+}
+
 MODALITY_SCRIPT_DIRS = ("asr", "tts", "voice", "llm", "mm")
 
 
@@ -338,6 +405,93 @@ class RepoStructureTests(unittest.TestCase):
             "with_siblings",
             shared_pfx,
             "crates/plowrt/src/exec/amd/shared_prefix.rs must aggregate sibling VMM pools in prefix_probe()",
+        )
+
+    def test_nn_graph_models_have_egglog_rewrite_tests(self):
+        models_dir = ROOT / "crates" / "nn-graph" / "src" / "models"
+        mod_rs = (models_dir / "mod.rs").read_text()
+        cfg_mod_rs = (models_dir / "config" / "mod.rs").read_text()
+        rewrite_tests = "\n".join(
+            p.read_text()
+            for p in sorted((ROOT / "crates" / "rewrite" / "tests").glob("*.rs"))
+        )
+
+        # Map each model module stem -> its ModelConfig variant(s) and from_json config tokens.
+        stem_variants: dict[str, set[str]] = defaultdict(set)
+        for m in re.finditer(
+            r"ModelConfig::([A-Za-z0-9_]+)\([^)]*\)\s*=>\s*([a-z0-9_]+)::build",
+            mod_rs,
+        ):
+            stem_variants[m.group(2)].add(m.group(1))
+
+        variant_tokens: dict[str, set[str]] = defaultdict(set)
+        for m in re.finditer(
+            r'((?:"[A-Za-z0-9_.-]+"\s*\|\s*)*"[A-Za-z0-9_.-]+")\s*=>\s*\{?[^}]*?ModelConfig::([A-Za-z0-9_]+)',
+            cfg_mod_rs,
+            re.DOTALL,
+        ):
+            for tok in re.findall(r'"([A-Za-z0-9_.-]+)"', m.group(1)):
+                variant_tokens[m.group(2)].add(tok)
+
+        untested = []
+        for p in sorted(models_dir.glob("*.rs")):
+            if p.name == "mod.rs":
+                continue
+            stem = p.stem
+            if stem in LEGACY_NN_GRAPH_MODELS_WITHOUT_REWRITE_TEST:
+                continue
+            candidates = {stem}
+            for var in stem_variants.get(stem, ()):
+                candidates.update(variant_tokens.get(var, ()))
+            if not any(tok in rewrite_tests for tok in candidates):
+                untested.append(f"{p.relative_to(ROOT).as_posix()} (checked {sorted(candidates)})")
+        self.assertEqual(
+            untested,
+            [],
+            "Every nn-graph model MUST have an egglog rewrite test in crates/rewrite/tests/:\n  "
+            + "\n  ".join(untested),
+        )
+
+    def test_devgen_model_emitters_consume_rewrite_lower(self):
+        devgen_src = ROOT / "crates" / "devgen" / "src"
+        missing = []
+        # Every new ASR emitter under crates/devgen/src/asr/ must consume rewrite_lower.
+        for p in sorted((devgen_src / "asr").glob("*.rs")):
+            if p.name in DEVGEN_ASR_HELPERS or p.name in LEGACY_DEVGEN_ASR_WITHOUT_REWRITE:
+                continue
+            if "rewrite_lower" not in p.read_text():
+                missing.append(p.relative_to(ROOT).as_posix())
+        # Every `pub fn compile_*` model compiler across crates/devgen/src/ must consume
+        # rewrite_lower / ConvFusions (fail-closed egglog lowering).
+        for p in sorted(devgen_src.rglob("*.rs")):
+            rel = p.relative_to(ROOT).as_posix()
+            txt = p.read_text()
+            if re.search(r"\bpub(?:\(crate\))?\s+fn\s+compile_", txt):
+                if "rewrite_lower" not in txt and "ConvFusions" not in txt:
+                    if rel not in missing:
+                        missing.append(rel)
+        self.assertEqual(
+            missing,
+            [],
+            "Every new devgen model emitter MUST consume crate::rewrite_lower / ConvFusions "
+            "(egglog fusion sites): " + ", ".join(missing),
+        )
+
+    def test_production_recipes_require_explicit_egglog_rewrite(self):
+        missing = []
+        for p in sorted((ROOT / "recipes" / "infervisor").glob("*/*.toml")):
+            rel = p.relative_to(ROOT).as_posix()
+            if rel in LEGACY_RECIPES_WITHOUT_EXPLICIT_REWRITE:
+                continue
+            doc = tomllib.loads(p.read_text())
+            emit_env = (doc.get("emit") or {}).get("env") or {}
+            if str(emit_env.get("PLOW_EMIT_REWRITE", "")).strip() != "1":
+                missing.append(rel)
+        self.assertEqual(
+            missing,
+            [],
+            "Every new production recipe MUST explicitly set PLOW_EMIT_REWRITE = \"1\" in [emit.env]: "
+            + ", ".join(missing),
         )
 
 

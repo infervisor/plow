@@ -438,6 +438,47 @@ fn emit_bf16_gemm(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_bf16_fused_ln_gemm(
+    b: &mut Builder,
+    dep: Option<u32>,
+    out: u32,
+    x: u32,
+    w: u32,
+    bias: u32,
+    res: u32,
+    res_scale: f32,
+    ln_gamma: u32,
+    ln_beta: u32,
+    ln_eps: f32,
+    m: u32,
+    n: u32,
+    k: u32,
+    activation: u32,
+    path: u32,
+) -> u32 {
+    let deps: Vec<u32> = dep.into_iter().collect();
+    let all = b.all();
+    b.emit(DevOp::Q8GemmF32, all, &deps, |inst| {
+        packet::typed_abi::SpeechQ8GemmFusedLnArgs {
+            out,
+            x,
+            weight: w,
+            bias: (bias != TENSOR_NONE).then_some(bias),
+            residual: (res != TENSOR_NONE).then_some((res, res_scale)),
+            ln_gamma,
+            ln_beta,
+            ln_eps,
+            m,
+            n,
+            k,
+            activation,
+            path,
+        }
+        .apply(inst);
+    })
+}
+
 fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
     let mut val = 0u64;
     let mut shift = 0u32;
@@ -689,17 +730,22 @@ pub fn compile_canary_model(
     let (ec, dc) = cfg.resolved();
     let indic = cfg.is_indic();
 
-    let dec_fc1_anchor = if indic {
-        "model.decoder.layers.0.third_sub_layer.dense_in.weight"
+    let (dec_self_q_anchor, dec_cross_q_anchor, dec_fc1_anchor, dec_fc2_anchor) = if indic {
+        (
+            "model.decoder.layers.1.first_sub_layer.query_net.weight",
+            "model.decoder.layers.0.second_sub_layer.query_net.weight",
+            "model.decoder.layers.0.third_sub_layer.dense_in.weight",
+            "model.decoder.layers.0.third_sub_layer.dense_out.weight",
+        )
     } else {
-        "model.decoder.layers.0.mlp.fc1.weight"
+        (
+            "model.decoder.layers.1.self_attn.q_proj.weight",
+            "model.decoder.layers.0.encoder_attn.q_proj.weight",
+            "model.decoder.layers.0.mlp.fc1.weight",
+            "model.decoder.layers.0.mlp.fc2.weight",
+        )
     };
-    let dec_fc2_anchor = if indic {
-        "model.decoder.layers.0.third_sub_layer.dense_out.weight"
-    } else {
-        "model.decoder.layers.0.mlp.fc2.weight"
-    };
-    for (lowering, anchor) in [
+    let mut required_sites = vec![
         (
             crate::rewrite_lower::Lowering::ConvOutputAct,
             "model.encoder.layers.0.feed_forward1.linear1.weight",
@@ -713,17 +759,39 @@ pub fn compile_canary_model(
             "model.encoder.layers.0.conv.depthwise_conv.weight",
         ),
         (
+            crate::rewrite_lower::Lowering::NormLinear,
+            dec_cross_q_anchor,
+        ),
+        (crate::rewrite_lower::Lowering::NormLinear, dec_fc1_anchor),
+        (
             crate::rewrite_lower::Lowering::ConvOutputAct,
             dec_fc1_anchor,
         ),
         (crate::rewrite_lower::Lowering::ConvResidual, dec_fc2_anchor),
-    ] {
-        if crate::rewrite_lower::fused_weight(lowering, anchor) == Some(false) {
-            return Err(format!(
-                "PLOW_EMIT_REWRITE: egglog did not approve {lowering:?} at {anchor}"
-            ));
-        }
+    ];
+    if dc.num_hidden_layers > 1 {
+        required_sites.push((
+            crate::rewrite_lower::Lowering::NormLinear,
+            dec_self_q_anchor,
+        ));
     }
+    crate::rewrite_lower::require_fused_sites(&required_sites)?;
+    let fuse_dec_self_ln = dc.num_hidden_layers > 1
+        && crate::rewrite_lower::fused_weight(
+            crate::rewrite_lower::Lowering::NormLinear,
+            dec_self_q_anchor,
+        )
+        .unwrap_or(true);
+    let fuse_dec_cross_ln = crate::rewrite_lower::fused_weight(
+        crate::rewrite_lower::Lowering::NormLinear,
+        dec_cross_q_anchor,
+    )
+    .unwrap_or(true);
+    let fuse_dec_fc1_ln = crate::rewrite_lower::fused_weight(
+        crate::rewrite_lower::Lowering::NormLinear,
+        dec_fc1_anchor,
+    )
+    .unwrap_or(true);
 
     let enc_layers_n = ec.num_hidden_layers as usize;
     let enc_dim = ec.hidden_size as u32;
@@ -1316,6 +1384,7 @@ pub fn compile_canary_model(
     const PATH_BF16_F32: u32 = SPEECH_GEMM_PATH_BF16 | SPEECH_GEMM_PATH_ACT_IN;
     const PATH_BF16_IO: u32 =
         SPEECH_GEMM_PATH_BF16 | SPEECH_GEMM_PATH_ACT_IN | SPEECH_GEMM_PATH_ACT_OUT;
+    const PATH_BF16_FUSED_LN_OUT: u32 = SPEECH_GEMM_PATH_BF16 | SPEECH_GEMM_PATH_ACT_OUT;
 
     // 7. Emit one-time `init` program: precompute BF16 relative keys for all encoder layers.
     {
@@ -1799,35 +1868,56 @@ pub fn compile_canary_model(
         );
 
         for (l_idx, dlw) in dec_layers.iter().enumerate() {
-            if l_idx > 0 {
-                d = emit_ln_bf16(
+            // Causal Self-Attention (MHA Q=8, KV=8, HD=128, no QK-norm, no RoPE)
+            if l_idx > 0 && bs <= 16 && fuse_dec_self_ln {
+                d = emit_bf16_fused_ln_gemm(
                     &mut b,
                     Some(d),
-                    dec_norm_bf16,
+                    dec_s0,
                     dec_x,
+                    dlw.self_qkv_w,
+                    dlw.self_qkv_b,
+                    TENSOR_NONE,
+                    0.0,
                     dlw.self_norm_w,
                     dlw.self_norm_b,
-                    bs,
-                    dec_dim,
                     dec_eps,
+                    bs,
+                    3 * dec_dim,
+                    dec_dim,
+                    0,
+                    PATH_BF16_FUSED_LN_OUT,
+                );
+            } else {
+                if l_idx > 0 {
+                    d = emit_ln_bf16(
+                        &mut b,
+                        Some(d),
+                        dec_norm_bf16,
+                        dec_x,
+                        dlw.self_norm_w,
+                        dlw.self_norm_b,
+                        bs,
+                        dec_dim,
+                        dec_eps,
+                    );
+                }
+                d = emit_bf16_gemm(
+                    &mut b,
+                    Some(d),
+                    dec_s0,
+                    dec_norm_bf16,
+                    dlw.self_qkv_w,
+                    dlw.self_qkv_b,
+                    TENSOR_NONE,
+                    0.0,
+                    bs,
+                    3 * dec_dim,
+                    dec_dim,
+                    0,
+                    PATH_BF16_IO,
                 );
             }
-            // Causal Self-Attention (MHA Q=8, KV=8, HD=128, no QK-norm, no RoPE)
-            d = emit_bf16_gemm(
-                &mut b,
-                Some(d),
-                dec_s0,
-                dec_norm_bf16,
-                dlw.self_qkv_w,
-                dlw.self_qkv_b,
-                TENSOR_NONE,
-                0.0,
-                bs,
-                3 * dec_dim,
-                dec_dim,
-                0,
-                PATH_BF16_IO,
-            );
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
                 packet::typed_abi::SpeechEncDecExtOpArgs {
                     subop: packet::typed_abi::SpeechEncDecSubOp::DecSelfAttn,
@@ -1870,32 +1960,53 @@ pub fn compile_canary_model(
             );
 
             // Cross-Attention (Q=8, KV=8, HD=128, no Q-norm)
-            d = emit_ln_bf16(
-                &mut b,
-                Some(d),
-                dec_norm_bf16,
-                dec_x,
-                dlw.cross_norm_w,
-                dlw.cross_norm_b,
-                bs,
-                dec_dim,
-                dec_eps,
-            );
-            d = emit_bf16_gemm(
-                &mut b,
-                Some(d),
-                dec_s0,
-                dec_norm_bf16,
-                dlw.cross_q_w,
-                dlw.cross_q_b,
-                TENSOR_NONE,
-                0.0,
-                bs,
-                dec_dim,
-                dec_dim,
-                0,
-                PATH_BF16_IO,
-            );
+            if bs <= 16 && fuse_dec_cross_ln {
+                d = emit_bf16_fused_ln_gemm(
+                    &mut b,
+                    Some(d),
+                    dec_s0,
+                    dec_x,
+                    dlw.cross_q_w,
+                    dlw.cross_q_b,
+                    TENSOR_NONE,
+                    0.0,
+                    dlw.cross_norm_w,
+                    dlw.cross_norm_b,
+                    dec_eps,
+                    bs,
+                    dec_dim,
+                    dec_dim,
+                    0,
+                    PATH_BF16_FUSED_LN_OUT,
+                );
+            } else {
+                d = emit_ln_bf16(
+                    &mut b,
+                    Some(d),
+                    dec_norm_bf16,
+                    dec_x,
+                    dlw.cross_norm_w,
+                    dlw.cross_norm_b,
+                    bs,
+                    dec_dim,
+                    dec_eps,
+                );
+                d = emit_bf16_gemm(
+                    &mut b,
+                    Some(d),
+                    dec_s0,
+                    dec_norm_bf16,
+                    dlw.cross_q_w,
+                    dlw.cross_q_b,
+                    TENSOR_NONE,
+                    0.0,
+                    bs,
+                    dec_dim,
+                    dec_dim,
+                    0,
+                    PATH_BF16_IO,
+                );
+            }
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
                 packet::typed_abi::SpeechEncDecExtOpArgs {
                     subop: packet::typed_abi::SpeechEncDecSubOp::DecCrossAttn,
@@ -1938,32 +2049,53 @@ pub fn compile_canary_model(
             );
 
             // ReLU FFN: fc1 + ReLU -> BF16 -> fc2 (+1.0 res)
-            d = emit_ln_bf16(
-                &mut b,
-                Some(d),
-                dec_norm_bf16,
-                dec_x,
-                dlw.ffn_norm_w,
-                dlw.ffn_norm_b,
-                bs,
-                dec_dim,
-                dec_eps,
-            );
-            d = emit_bf16_gemm(
-                &mut b,
-                Some(d),
-                dec_act_bf16,
-                dec_norm_bf16,
-                dlw.fc1_w,
-                dlw.fc1_b,
-                TENSOR_NONE,
-                0.0,
-                bs,
-                dec_ffn,
-                dec_dim,
-                4, // ReLU
-                PATH_BF16_IO,
-            );
+            if bs <= 16 && fuse_dec_fc1_ln {
+                d = emit_bf16_fused_ln_gemm(
+                    &mut b,
+                    Some(d),
+                    dec_act_bf16,
+                    dec_x,
+                    dlw.fc1_w,
+                    dlw.fc1_b,
+                    TENSOR_NONE,
+                    0.0,
+                    dlw.ffn_norm_w,
+                    dlw.ffn_norm_b,
+                    dec_eps,
+                    bs,
+                    dec_ffn,
+                    dec_dim,
+                    4, // ReLU
+                    PATH_BF16_FUSED_LN_OUT,
+                );
+            } else {
+                d = emit_ln_bf16(
+                    &mut b,
+                    Some(d),
+                    dec_norm_bf16,
+                    dec_x,
+                    dlw.ffn_norm_w,
+                    dlw.ffn_norm_b,
+                    bs,
+                    dec_dim,
+                    dec_eps,
+                );
+                d = emit_bf16_gemm(
+                    &mut b,
+                    Some(d),
+                    dec_act_bf16,
+                    dec_norm_bf16,
+                    dlw.fc1_w,
+                    dlw.fc1_b,
+                    TENSOR_NONE,
+                    0.0,
+                    bs,
+                    dec_ffn,
+                    dec_dim,
+                    4, // ReLU
+                    PATH_BF16_IO,
+                );
+            }
             d = emit_bf16_gemm(
                 &mut b,
                 Some(d),

@@ -10740,6 +10740,15 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
     arena = sp_smem;
     switch (in->op) {
     SP_CASE(Q8_GEMM_F32)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900) && PLOW_SPEECH_ADA_BF16
+        if (in->i[7] & PLOW_SPEECH_GEMM_PATH_FUSED_LN) {
+            sp_bf16_fused_ln_gemm_ada((float*)SP_TEN(0), (const float*)SP_TEN(1), (const uint16_t*)SP_TEN(2),
+                                      (const float*)SP_TEN(3), (const float*)SP_TEN(4), (const float*)SP_TEN(5),
+                                      (const float*)SP_TEN(6), in->i[0], in->i[1], in->i[2], in->i[3], in->i[7],
+                                      in->fj[0].f, in->fj[1].f, slice, nblk, arena);
+            break;
+        }
+#endif
         d_q8_gemm_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const uint8_t*)SP_TEN(2), (const float*)SP_TEN(3),
                       in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[7], slice, nblk, arena,
                       (const float*)SP_TEN(4), in->fj[0].f, (const unsigned*)SP_TEN(5));
