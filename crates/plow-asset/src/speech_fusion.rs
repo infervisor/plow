@@ -10,7 +10,12 @@
 //! a write inside the GEMM's own program counts as intervening whatever its pc, since ops of one
 //! program may overlap. An instruction whose writes are not audited (`logical_effects`) rejects.
 
-use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
+use packet::dev::{
+    DevInst64, DevOp, SPEECH_ENCDEC_FLAG_BF16, SPEECH_ENCDEC_FLAG_FUSED_QKV,
+    SPEECH_ENCDEC_FLAG_IN_F16, SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_GEMM_PATH_ACT_IN,
+    SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16, SPEECH_GEMM_PATH_DYN_M,
+    SPEECH_GEMM_PATH_FUSED_LN, TENSOR_NONE16,
+};
 use serde_json::{json, Value};
 
 use crate::logical_effects::{outputs, CONV1D_SPLITK};
@@ -95,6 +100,46 @@ fn conv_site(p: &Packet<'_>, d: &DevInst64) -> Result<Value, String> {
     }))
 }
 
+fn bf16_fused_ln_site(p: &Packet<'_>, d: &DevInst64) -> Result<Value, String> {
+    let path = d.i[7];
+    let out_aliases_input = d.t[0] == d.t[1]
+        || (d.t[5] != TENSOR_NONE16 && d.t[0] == d.t[5])
+        || (d.t[6] != TENSOR_NONE16 && d.t[0] == d.t[6]);
+    Ok(json!({
+        "kind": "bf16_fused_ln",
+        "m": d.i[0], "n": d.i[1], "k": d.i[2], "activation": d.i[3],
+        "bf16": (path & SPEECH_GEMM_PATH_BF16) != 0,
+        "act_in": (path & SPEECH_GEMM_PATH_ACT_IN) != 0,
+        "act_out": (path & SPEECH_GEMM_PATH_ACT_OUT) != 0,
+        "dyn_m": (path & SPEECH_GEMM_PATH_DYN_M) != 0,
+        "x_bytes": bytes(p, d.t[1])?, "w_bytes": bytes(p, d.t[2])?,
+        "bias_bytes": bytes(p, d.t[3])?, "res_bytes": bytes(p, d.t[4])?,
+        "gamma_bytes": bytes(p, d.t[5])?, "beta_bytes": bytes(p, d.t[6])?,
+        "out_bytes": bytes(p, d.t[0])?,
+        "out_aliases_input": out_aliases_input,
+    }))
+}
+
+fn dec_self_attn_site(p: &Packet<'_>, d: &DevInst64) -> Result<Value, String> {
+    let flags = d.i[5];
+    let num_layers = if d.i[6] == 0 { 8 } else { d.i[6] };
+    let kv_heads = if d.i[7] == 0 { 4 } else { d.i[7] };
+    let dec_meta_bytes = bytes(p, d.t[7])?;
+    Ok(json!({
+        "kind": "dec_self_attn",
+        "batch": d.i[0], "layer_idx": d.i[1], "num_layers": num_layers,
+        "max_slots": dec_meta_bytes / 16, "max_dec": d.i[2],
+        "q_heads": 8, "kv_heads": kv_heads, "head_dim": 128,
+        "io_bf16": (flags & SPEECH_ENCDEC_FLAG_BF16) != 0,
+        "in_f16": (flags & SPEECH_ENCDEC_FLAG_IN_F16) != 0,
+        "fused_qkv": (flags & SPEECH_ENCDEC_FLAG_FUSED_QKV) != 0,
+        "out_bytes": bytes(p, d.t[0])?, "q_bytes": bytes(p, d.t[1])?,
+        "k_bytes": bytes(p, d.t[2])?, "v_bytes": bytes(p, d.t[3])?,
+        "self_kv_bytes": bytes(p, d.t[4])?, "dec_meta_bytes": dec_meta_bytes,
+        "q_norm_bytes": bytes(p, d.t[5])?, "k_norm_bytes": bytes(p, d.t[6])?,
+    }))
+}
+
 /// The `speech_fusion.v1` request for a packet; `None` when it has no fused speech site.
 pub fn request(p: &Packet<'_>) -> Result<Option<Value>, String> {
     let mut sites = Vec::new();
@@ -110,6 +155,12 @@ pub fn request(p: &Packet<'_>) -> Result<Option<Value>, String> {
                         && !crate::speech_flag_layout::conv_stream_in(d.op, d.fj[2]) =>
                 {
                     sites.push(conv_site(p, d)?)
+                }
+                Some(DevOp::Q8GemmF32) if d.i[7] & SPEECH_GEMM_PATH_FUSED_LN != 0 => {
+                    sites.push(bf16_fused_ln_site(p, d)?)
+                }
+                Some(DevOp::GroupedAttentionF32) if d.i[4] == SPEECH_ENCDEC_OP_DEC_SELF_ATTN => {
+                    sites.push(dec_self_attn_site(p, d)?)
                 }
                 _ => {}
             }

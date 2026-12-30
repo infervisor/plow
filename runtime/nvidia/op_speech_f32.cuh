@@ -4984,7 +4984,7 @@ static __device__ __noinline__ void d_relative_attention_f32(float* __restrict__
 #if PLOW_NV_SPEECH && defined(PLOW_SPEECH_RING_KV) && PLOW_SPEECH_RING_KV
 #include "op_stream_ring_f32.cuh"
 #endif
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900) && PLOW_SPEECH_ADA_VOXCPM
 #include "op_voxcpm_ada_bf16.cuh"
 #endif
 /* ---- generic signal ops (195-203): golden f32_primitives.c, codes packet::dev::ACT_* ---------- */
@@ -5538,7 +5538,7 @@ static __device__ __noinline__ void d_trim_silence_f32(const PlowDevInst* in, vo
 
 /* UnaryF32 (199). */
 static __device__ __noinline__ void d_unary_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900) && PLOW_SPEECH_ADA_VOXCPM
     if (in->i[2] >= 100u) {
         sp_ada_bf16_elem(in, T, slice, nblk);
         return;
@@ -10447,7 +10447,7 @@ static __device__ __noinline__ void sp_attention_short(const PlowDevInst* in, vo
 
 static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk,
                                        float* arena) {
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900) && PLOW_SPEECH_ADA_VOXCPM
     if (in->i[7] == 0x564F5800u) {
         if (in->i[6] == 0x200u) { sp_ada_bf16_gqa_decode_kv(in, T, slice, nblk); return; }
         if (in->i[6] == 0x201u) { sp_ada_bf16_gqa_bidir(in, T, slice, nblk, sp_smem); return; }
@@ -10553,7 +10553,7 @@ static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void*
 
 /* RmsNormF32 (206): grouped RMSNorm, `out[r][g*gs + c] = x * (mean_c x^2 + eps)^-1/2 * gamma`. */
 static __device__ __noinline__ void d_rmsnorm_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900) && PLOW_SPEECH_ADA_VOXCPM
     if (in->i[4] & 256u) {
         sp_ada_bf16_rmsnorm(in, T, slice, nblk);
         return;

@@ -123,4 +123,49 @@ theorem conv_row_scale_residual_eq {α : Type} (A : Arith α)
     convFused A post y scale residual = convUnfused A post y scale residual := by
   simp [convFused, convUnfused, mulComm (post y) scale, addComm residual]
 
+/-! ## Inline BF16 fused LayerNorm GEMM (`sp_bf16_fused_ln_gemm_ada`) -/
+
+/-- The GEMM's A operand under inline fused LayerNorm (`SPEECH_GEMM_PATH_FUSED_LN`):
+    each FP32 row `x r` is normalized with `rowStats (x r)` and rounded to BF16 in SMEM
+    before feeding the BF16 GEMM without materializing an intermediate buffer. -/
+def bf16FusedLnA {α : Type} (A : Arith α) (rowStats : (Nat → α) → α × α)
+    (x : Nat → Nat → α) (gamma beta : Nat → Option α) (r k : Nat) : α :=
+  lnValue A true (x r k) (rowStats (x r)).1 (rowStats (x r)).2 (gamma k) (beta k)
+
+/-- Any GEMM that reads A only through its elements gives the same output for inline
+    BF16 fused LayerNorm and for a materialized BF16-rounded `LayerNormF32` output. -/
+theorem bf16_fused_ln_gemm_eq {α β : Type} (A : Arith α)
+    (rowStats : (Nat → α) → α × α)
+    (x : Nat → Nat → α) (gamma beta : Nat → Option α) (M : Nat)
+    (gemm : (Nat → Nat → α) → Nat → β)
+    (hlocal : ∀ a a' : Nat → Nat → α,
+      (∀ r k, r < M → a r k = a' r k) → ∀ n, gemm a n = gemm a' n) :
+    ∀ n, gemm (bf16FusedLnA A rowStats x gamma beta) n
+      = gemm (fun r k => layerNorm A (fun r => rowStats (x r)) true x gamma beta r k) n :=
+  hlocal _ _ (fun _ _ _ => rfl)
+
+/-! ## Ragged multi-token decoder self-attention (`sp_encdec_dec_self_attn_ada`) -/
+
+/-- A ragged multi-token decode row `b < B` at position `pos` with contiguous same-slot
+    preceding prefix length `runLen` (`runLen ≤ b`, `runLen ≤ pos`, `p0 = pos - runLen`)
+    splits causal KV positions `t ≤ pos` into two disjoint ranges:
+    * historical KV `t < p0` read from `self_kv` (written by earlier launches), and
+    * in-batch KV `p0 ≤ t ≤ pos` read from `QKV` at row `b - runLen + (t - p0)`.
+    Every causal position is covered exactly once and every in-batch row index stays in
+    `[b - runLen, b] ⊂ [0, B)`. -/
+theorem ragged_causal_partition (B b pos runLen t : Nat)
+    (hb : b < B) (hrunB : runLen ≤ b) (hrunPos : runLen ≤ pos) (ht : t ≤ pos) :
+    let p0 := pos - runLen
+    (t < p0 ∨ (p0 ≤ t ∧ t ≤ pos)) ∧
+    ¬ (t < p0 ∧ p0 ≤ t) ∧
+    (p0 ≤ t → b - runLen + (t - p0) ≤ b ∧ b - runLen + (t - p0) < B) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · by_cases h : t < pos - runLen
+    · exact Or.inl h
+    · exact Or.inr ⟨by omega, ht⟩
+  · omega
+  · intro hge
+    omega
+
 end Plow.Speech

@@ -1,0 +1,101 @@
+# VoxCPM2 (openbmb/VoxCPM2) on H100 (sm_90a, 132 SMs, 80 GB HBM3): native BF16 acoustic LM
+# (28L MiniCPM-4 Base LM + 8L no-RoPE Residual LM + 12L LocEnc + 9-step Euler CFM LocDiT with
+# CFG-zero-star, driver `tts.voxcpm.v1`) + FP32 48 kHz causal streaming AudioVAE V2
+# (`codec/audiovae.pkt`, `voxcpm.audiovae.v1`).
+#
+# Elastic VMM memory & burst-resilient serving (`crates/plowrt/src/tts/voxcpm.rs`):
+# - 513 VMM demand-backed slots (512 user slots + 1 dedicated scratch pad slot @ 2048 ctx):
+#   36.9 GiB LM KV + 318 MiB AudioVAE virtual address space reserved with 0 B physical upfront
+#   (6.02 GiB resident VRAM idle), growing on demand and reclaiming idle 2 MiB chunks.
+# - Supports OpenAI `/v1/audio/speech` (WAV/PCM + chunked streaming + `/v1/tts/stream` WS) and
+#   Leher-compatible routes (`/readyz`, `/v1/voices`, `/v1/text-to-speech/{voice_id}[/stream]`,
+#   WS `/stream-input` and `/multi-stream-input`).
+# - Lean-qualified (`voxcpm2.pkt`: 67/67 obligations including `media_geometry.v1` `VoxCpm`
+#   contract; `codec/audiovae.pkt`: 14/14 obligations).
+#
+# H100 Pure BF16+FP32 serving validation (`tts_bench.py`, Chatterbox 48 kHz, 0 failed, 0 gaps, 0 stalls):
+#   plowrt serve (RT=1, idle VRAM 6.02 GiB):
+#     stream_c1:   10.60x RT (RTF 0.094, med TTFA 20.1 ms, p99 TTFA 20.5 ms, 0 gaps, 0 stalls)
+#     ws_c1:       10.59x RT (RTF 0.094, med TTFA 20.5 ms, p99 TTFA 20.8 ms, 0 gaps, 0 stalls)
+#     stream_c4:   31.34x RT (RTF 0.124, med TTFA 41.2 ms, 0 gaps, 0 stalls)
+#     stream_c8:   46.72x RT (RTF 0.159, med TTFA 51.4 ms, 0 gaps, 0 stalls)
+#     stream_c16:  66.65x RT (RTF 0.222, med TTFA 73.9 ms, 0 gaps, 0 stalls)
+#     stream_c32: 102.44x RT (RTF 0.257, steady med TTFA 81.8 ms, 0 gaps, 0 stalls)
+#   plowrt serve (PLOW_TTS_REALTIME=0, max throughput):
+#     tput_c64:   120.08x RT (292.3 s audio in 2.43 s)
+#   Leher WS `/stream-input`: serverTtfaMs 19 ms; `/multi-stream-input` 2 concurrent contexts OK.
+#   Whisper large-v3-turbo CER (stream_c1, n=16): MEDIAN_CER 0.0000 (mean 0.0287).
+#
+#   PYREF=<python with torch + safetensors> nix develop --command \
+#     python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/voxcpm2/sm90a-h100-tp1.toml --out <fresh dir>
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "voxcpm2"
+label = "sm90a-h100-tp1"
+plow_git = "4a97fa504f13d58d077eb8471b2b74b3defbed3d"
+network = "minicpm4-cfm"
+doc = "docs/runtime/tts.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_90a"
+sku = "H100 SXM5"
+toolchain = "cuda-12.9-nix"
+units = 132
+num_gpus = 1
+parallel = "tp"
+max_ctx = 2048
+
+[checkpoint]
+source = "hf:openbmb/VoxCPM2"
+revision = "7936080b41163874f38610f46f438e2c0757f9fd"
+
+[cell]
+name = "voxcpm2-h100"
+hf_dir = "{out}/prep/lm"
+gpu = "h100"
+arch = "sm_90a"
+n_cu = 132
+n_gpu = 1
+max_ctx = 2048
+
+[[prep]]
+name = "voxcpm2-prep"
+script = "scripts/tts/voxcpm2_prep.py"
+python = "{env:PYREF}"
+args = ["{out}/prep", "--source", "{hf:openbmb/VoxCPM2@7936080b41163874f38610f46f438e2c0757f9fd}"]
+
+[emit]
+emit = "devblob+cubin"
+output = "voxcpm2.pkt"
+args = ["--served-name", "voxcpm2"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+PLOW_TTS_CODEC_DIR = "{out}/prep/audiovae"
+
+[bench]
+kind = "speech"
+client = "scripts/tts/tts_bench.py"
+arms = [
+  "--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default",
+  "--conc 4 --stream --n 24 --prompt-set chatterbox --voice default",
+  "--conc 8 --stream --n 32 --prompt-set chatterbox --voice default",
+  "--conc 16 --stream --n 48 --prompt-set chatterbox --voice default",
+  "--conc 32 --stream --n 64 --prompt-set chatterbox --voice default",
+]
+
+[gates.tts_cer]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default"]
+cer_median_max = 0.05
+
+[serve]
+served_name = "voxcpm2"
+backend = "cuda"
+
+[speech_tags]
+version = 1
+waiver = "openbmb/VoxCPM2 is trained on plain text without inline paralinguistic control tokens"
+evidence = ["hf:openbmb/VoxCPM2@7936080b41163874f38610f46f438e2c0757f9fd tokenizer.json; H100 Whisper CER 0.0000 (n=16)"]

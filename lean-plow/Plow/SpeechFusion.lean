@@ -138,16 +138,188 @@ theorem conv_site_eq {α : Type} (A : Arith α) (s : ConvSite) (_h : s.Contract)
       = convUnfused A post (y b t c) (scale b t) (residual b t c) :=
   fun _ _ _ => conv_row_scale_residual_eq A mulComm addComm post _ _ _
 
+/-! ## Inline BF16 fused LayerNorm GEMM (`Q8GemmF32` with `SPEECH_GEMM_PATH_FUSED_LN`) -/
+
+structure Bf16FusedLnSite where
+  m : Nat
+  n : Nat
+  k : Nat
+  activation : Nat
+  bf16 : Bool
+  actIn : Bool
+  actOut : Bool
+  dynM : Bool
+  xBytes : Nat
+  wBytes : Nat
+  biasBytes : Nat
+  resBytes : Nat
+  gammaBytes : Nat
+  betaBytes : Nat
+  outBytes : Nat
+  outAliasesInput : Bool
+  deriving Repr
+
+def Bf16FusedLnSite.outElemBytes (s : Bf16FusedLnSite) : Nat :=
+  if s.actOut then 2 else 4
+
+def Bf16FusedLnSite.Contract (s : Bf16FusedLnSite) : Prop :=
+  s.bf16 = true ∧ s.actIn = false ∧ s.dynM = false ∧
+  s.k = 1024 ∧ 0 < s.m ∧ s.m ≤ 16 ∧ 0 < s.n ∧ s.n % 2 = 0 ∧ s.activation ≠ 3 ∧
+  4 * (s.m * s.k) ≤ s.xBytes ∧
+  2 * (s.n * s.k) ≤ s.wBytes ∧
+  (s.biasBytes = 0 ∨ 4 * s.n ≤ s.biasBytes) ∧
+  s.outElemBytes * (s.m * s.n) ≤ s.outBytes ∧
+  (s.resBytes = 0 ∨ s.outElemBytes * (s.m * s.n) ≤ s.resBytes) ∧
+  (s.gammaBytes = 0 ∨ 4 * s.k ≤ s.gammaBytes) ∧
+  (s.betaBytes = 0 ∨ 4 * s.k ≤ s.betaBytes) ∧
+  s.outAliasesInput = false
+
+instance (s : Bf16FusedLnSite) : Decidable s.Contract := by
+  unfold Bf16FusedLnSite.Contract; infer_instance
+
+/-- Every `(r, k, n)` access to `x`, `w`, `out`, and optional `bias`/`res`/`gamma`/`beta`
+    stays strictly within the tensor's byte capacity. -/
+theorem bf16_fused_ln_in_bounds (s : Bf16FusedLnSite) (h : s.Contract) (r k n : Nat)
+    (hr : r < s.m) (hk : k < s.k) (hn : n < s.n) :
+    4 * (r * s.k + k) + 4 ≤ s.xBytes ∧
+    2 * (n * s.k + k) + 2 ≤ s.wBytes ∧
+    s.outElemBytes * (r * s.n + n) + s.outElemBytes ≤ s.outBytes ∧
+    (s.biasBytes ≠ 0 → 4 * n + 4 ≤ s.biasBytes) ∧
+    (s.resBytes ≠ 0 → s.outElemBytes * (r * s.n + n) + s.outElemBytes ≤ s.resBytes) ∧
+    (s.gammaBytes ≠ 0 → 4 * k + 4 ≤ s.gammaBytes) ∧
+    (s.betaBytes ≠ 0 → 4 * k + 4 ≤ s.betaBytes) := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, hx, hw, hbias, hout, hres, hgamma, hbeta, _⟩ := h
+  have hxk := row_lt hr hk
+  have hwk := row_lt hn hk
+  have hrn := row_lt hr hn
+  have hmul : s.outElemBytes * (r * s.n + n) + s.outElemBytes ≤ s.outElemBytes * (s.m * s.n) := by
+    have : (r * s.n + n + 1) * s.outElemBytes ≤ (s.m * s.n) * s.outElemBytes :=
+      Nat.mul_le_mul_right _ hrn
+    rw [Nat.add_mul, Nat.one_mul] at this
+    simpa [Nat.mul_comm] using this
+  refine ⟨by omega, by omega, by omega, ?_, ?_, ?_, ?_⟩
+  · intro hb; rcases hbias with h0 | hle; exact absurd h0 hb; omega
+  · intro hrb; rcases hres with h0 | hle; exact absurd h0 hrb; omega
+  · intro hg; rcases hgamma with h0 | hle; exact absurd h0 hg; omega
+  · intro hbt; rcases hbeta with h0 | hle; exact absurd h0 hbt; omega
+
+/-- The inline BF16 fused LayerNorm GEMM equals a materialized BF16-rounded `LayerNormF32`
+    followed by the GEMM, for every accepted site. -/
+theorem bf16_fused_ln_site_eq {α β : Type} (A : Arith α) (s : Bf16FusedLnSite) (_h : s.Contract)
+    (rowStats : (Nat → α) → α × α) (x : Nat → Nat → α) (gamma beta : Nat → Option α)
+    (gemm : (Nat → Nat → α) → Nat → β)
+    (hlocal : ∀ a a' : Nat → Nat → α,
+      (∀ r k, r < s.m → a r k = a' r k) → ∀ n, gemm a n = gemm a' n) :
+    ∀ n, gemm (bf16FusedLnA A rowStats x gamma beta) n
+      = gemm (fun r k => layerNorm A (fun r => rowStats (x r)) true x gamma beta r k) n :=
+  bf16_fused_ln_gemm_eq A rowStats x gamma beta s.m gemm hlocal
+
+/-! ## Ragged multi-token decoder self-attention (`SPEECH_ENCDEC_OP_DEC_SELF_ATTN`) -/
+
+structure DecSelfAttnSite where
+  batch : Nat
+  layerIdx : Nat
+  numLayers : Nat
+  maxSlots : Nat
+  maxDec : Nat
+  qHeads : Nat
+  kvHeads : Nat
+  headDim : Nat
+  ioBf16 : Bool
+  inF16 : Bool
+  fusedQkv : Bool
+  outBytes : Nat
+  qBytes : Nat
+  kBytes : Nat
+  vBytes : Nat
+  selfKvBytes : Nat
+  decMetaBytes : Nat
+  qNormBytes : Nat
+  kNormBytes : Nat
+  deriving Repr
+
+def DecSelfAttnSite.inElemBytes (s : DecSelfAttnSite) : Nat :=
+  if s.ioBf16 || s.inF16 then 2 else 4
+
+def DecSelfAttnSite.qRowElems (s : DecSelfAttnSite) : Nat :=
+  if s.fusedQkv then (s.qHeads + 2 * s.kvHeads) * s.headDim else s.qHeads * s.headDim
+
+def DecSelfAttnSite.outMinBytes (s : DecSelfAttnSite) : Nat :=
+  if s.ioBf16 then 2 * (s.batch * s.qHeads * s.headDim)
+  else s.batch * s.qHeads * s.headDim + 4 * s.batch
+
+def DecSelfAttnSite.Contract (s : DecSelfAttnSite) : Prop :=
+  0 < s.batch ∧ s.batch ≤ s.maxSlots ∧ 0 < s.maxSlots ∧
+  s.layerIdx < s.numLayers ∧ 0 < s.maxDec ∧
+  s.qHeads = 8 ∧ (s.kvHeads = 4 ∨ s.kvHeads = 8) ∧ s.headDim = 128 ∧
+  (s.ioBf16 = true → s.kvHeads = 8 → s.qNormBytes = 0 → s.kNormBytes = 0 → s.maxSlots = 256) ∧
+  s.outMinBytes ≤ s.outBytes ∧
+  s.inElemBytes * (s.batch * s.qRowElems) ≤ s.qBytes ∧
+  (s.fusedQkv = true ∨
+    (s.inElemBytes * (s.batch * (s.kvHeads * s.headDim)) ≤ s.kBytes ∧
+     s.inElemBytes * (s.batch * (s.kvHeads * s.headDim)) ≤ s.vBytes)) ∧
+  2 * (s.numLayers * s.maxSlots * 2 * s.kvHeads * s.maxDec * s.headDim) ≤ s.selfKvBytes ∧
+  16 * s.batch ≤ s.decMetaBytes ∧
+  (s.qNormBytes = 0 ∨ 4 * s.headDim ≤ s.qNormBytes) ∧
+  (s.kNormBytes = 0 ∨ 4 * s.headDim ≤ s.kNormBytes)
+
+instance (s : DecSelfAttnSite) : Decidable s.Contract := by
+  unfold DecSelfAttnSite.Contract; infer_instance
+
+/-- Every `self_kv` element in both layer-outer (`[layer][slot][2][kvh][maxDec][hd]`) and
+    slot-outer (`[slot][layer][2][kvh][maxDec][hd]`) layouts, plus every `dec_meta[b]` 16-byte
+    tuple, stays strictly inside its tensor bytes. -/
+theorem dec_self_attn_in_bounds (s : DecSelfAttnSite) (h : s.Contract)
+    (b slot plane head pos d : Nat)
+    (hb : b < s.batch) (hs : slot < s.maxSlots) (hp : plane < 2)
+    (hh : head < s.kvHeads) (ht : pos < s.maxDec) (hd : d < s.headDim) :
+    2 * (((((s.layerIdx * s.maxSlots + slot) * 2 + plane) * s.kvHeads + head) * s.maxDec + pos) * s.headDim + d) + 2 ≤ s.selfKvBytes ∧
+    2 * (((((slot * s.numLayers + s.layerIdx) * 2 + plane) * s.kvHeads + head) * s.maxDec + pos) * s.headDim + d) + 2 ≤ s.selfKvBytes ∧
+    16 * b + 16 ≤ s.decMetaBytes := by
+  obtain ⟨_, _, _, hlayer, _, _, _, _, _, _, _, _, hkv, hmeta, _, _⟩ := h
+  have h1 := row_lt hlayer hs
+  have h2 := row_lt h1 hp
+  have h3 := row_lt h2 hh
+  have h4 := row_lt h3 ht
+  have h5 := row_lt h4 hd
+  have g1 := row_lt hs hlayer
+  have g2 := row_lt g1 hp
+  have g3 := row_lt g2 hh
+  have g4 := row_lt g3 ht
+  have g5 := row_lt g4 hd
+  have hcomm : s.maxSlots * s.numLayers * 2 * s.kvHeads * s.maxDec * s.headDim =
+      s.numLayers * s.maxSlots * 2 * s.kvHeads * s.maxDec * s.headDim := by
+    rw [Nat.mul_comm s.maxSlots s.numLayers]
+  refine ⟨by omega, ?_, by omega⟩
+  rw [hcomm] at g5
+  omega
+
+/-- Every ragged multi-token decode row `b < s.batch` partitions its causal context `[0, pos]`
+    disjointly across `self_kv` (`[0, pos - runLen)`) and in-batch `QKV` (`[pos - runLen, pos]`),
+    with every in-batch QKV lookup strictly below `s.batch`. -/
+theorem dec_self_attn_ragged_causal (s : DecSelfAttnSite) (_h : s.Contract)
+    (b pos runLen t : Nat)
+    (hb : b < s.batch) (hrunB : runLen ≤ b) (hrunPos : runLen ≤ pos) (ht : t ≤ pos) :
+    let p0 := pos - runLen
+    (t < p0 ∨ (p0 ≤ t ∧ t ≤ pos)) ∧
+    ¬ (t < p0 ∧ p0 ≤ t) ∧
+    (p0 ≤ t → b - runLen + (t - p0) ≤ b ∧ b - runLen + (t - p0) < s.batch) :=
+  ragged_causal_partition s.batch b pos runLen t hb hrunB hrunPos ht
+
 /-! ## Checker -/
 
 inductive Site where
   | ln (s : LnSite)
   | conv (s : ConvSite)
+  | bf16FusedLn (s : Bf16FusedLnSite)
+  | decSelfAttn (s : DecSelfAttnSite)
   deriving Repr
 
 def Site.Contract : Site → Prop
   | .ln s => s.Contract
   | .conv s => s.Contract
+  | .bf16FusedLn s => s.Contract
+  | .decSelfAttn s => s.Contract
 
 instance (s : Site) : Decidable s.Contract := by cases s <;> unfold Site.Contract <;> infer_instance
 
@@ -200,6 +372,30 @@ def parseSite (j : Json) : Except String Site := do
       outBytes := ← nat j "out_bytes", residualBytes := ← nat j "residual_bytes",
       rowScaleBytes := ← nat j "row_scale_bytes", rowScaleIsOut := ← bool j "row_scale_is_out",
       rowScaleIsResidual := ← bool j "row_scale_is_residual" }
+  | "bf16_fused_ln" =>
+    exactKeys j ["kind", "m", "n", "k", "activation", "bf16", "act_in", "act_out", "dyn_m",
+      "x_bytes", "w_bytes", "bias_bytes", "res_bytes", "gamma_bytes", "beta_bytes", "out_bytes",
+      "out_aliases_input"]
+    return .bf16FusedLn {
+      m := ← nat j "m", n := ← nat j "n", k := ← nat j "k", activation := ← nat j "activation",
+      bf16 := ← bool j "bf16", actIn := ← bool j "act_in", actOut := ← bool j "act_out",
+      dynM := ← bool j "dyn_m", xBytes := ← nat j "x_bytes", wBytes := ← nat j "w_bytes",
+      biasBytes := ← nat j "bias_bytes", resBytes := ← nat j "res_bytes",
+      gammaBytes := ← nat j "gamma_bytes", betaBytes := ← nat j "beta_bytes",
+      outBytes := ← nat j "out_bytes", outAliasesInput := ← bool j "out_aliases_input" }
+  | "dec_self_attn" =>
+    exactKeys j ["kind", "batch", "layer_idx", "num_layers", "max_slots", "max_dec", "q_heads",
+      "kv_heads", "head_dim", "io_bf16", "in_f16", "fused_qkv", "out_bytes", "q_bytes", "k_bytes",
+      "v_bytes", "self_kv_bytes", "dec_meta_bytes", "q_norm_bytes", "k_norm_bytes"]
+    return .decSelfAttn {
+      batch := ← nat j "batch", layerIdx := ← nat j "layer_idx", numLayers := ← nat j "num_layers",
+      maxSlots := ← nat j "max_slots", maxDec := ← nat j "max_dec", qHeads := ← nat j "q_heads",
+      kvHeads := ← nat j "kv_heads", headDim := ← nat j "head_dim",
+      ioBf16 := ← bool j "io_bf16", inF16 := ← bool j "in_f16", fusedQkv := ← bool j "fused_qkv",
+      outBytes := ← nat j "out_bytes", qBytes := ← nat j "q_bytes", kBytes := ← nat j "k_bytes",
+      vBytes := ← nat j "v_bytes", selfKvBytes := ← nat j "self_kv_bytes",
+      decMetaBytes := ← nat j "dec_meta_bytes", qNormBytes := ← nat j "q_norm_bytes",
+      kNormBytes := ← nat j "k_norm_bytes" }
   | other => throw s!"unknown fused site kind {other}"
 
 def run (j : Json) : Except String String := do
@@ -210,6 +406,6 @@ def run (j : Json) : Except String String := do
   for (s, i) in sites.zip (List.range sites.length) do
     if !decide s.Contract then throw s!"site {i} precondition violated: {repr s}"
   if !check sites then throw "no fused sites"
-  return s!"check_sound + ln_site_gemm_eq / conv_site_eq, conv_site_in_bounds: {sites.length} fused sites meet the Plow.Speech preconditions; instruction semantics and program order assumed"
+  return s!"check_sound + ln_site_gemm_eq / conv_site_eq / bf16_fused_ln_site_eq / dec_self_attn_ragged_causal: {sites.length} fused sites meet the Plow.Speech preconditions; instruction semantics and program order assumed"
 
 end Plow.SpeechFusion

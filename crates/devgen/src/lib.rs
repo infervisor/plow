@@ -1667,6 +1667,7 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         }
         if let Some(out_dir) = outp.parent() {
             for fname in [
+                "tokenizer.json",
                 "tokenizer_config.json",
                 "special_tokens_map.json",
                 "time_mlp.safetensors",

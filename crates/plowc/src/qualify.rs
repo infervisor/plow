@@ -1453,5 +1453,135 @@ mod tests {
         orphan.progs.remove(0);
         orphan.prog_t.remove(0);
         assert!(derive(&orphan).unwrap_err().contains("no earlier writer"));
+
+        // Inline BF16 fused LayerNorm GEMM + Ragged Multi-Token DecSelfAttn sites.
+        let mut eb = Builder::new(1);
+        let x_f32 = eb.tensor("dec.x", 16 * 1024 * 4);
+        let w_bf16 = eb.tensor("dec.w", 3072 * 1024 * 2);
+        let bias = eb.tensor("dec.b", 3072 * 4);
+        let gamma = eb.tensor("dec.ln_g", 1024 * 4);
+        let beta = eb.tensor("dec.ln_b", 1024 * 4);
+        let qkv_bf16 = eb.tensor("dec.qkv", 16 * 3072 * 2);
+        let out_bf16 = eb.tensor("dec.out", 16 * 1024 * 2);
+        let self_kv = eb.tensor("state.self_kv", 256 * 24 * 2 * 8 * 256 * 128 * 2);
+        let dec_meta = eb.tensor("io.dec.meta", 256 * 16);
+        let i0 = eb.emit(DevOp::Q8GemmF32, vec![0], &[], |d| {
+            packet::typed_abi::SpeechQ8GemmFusedLnArgs {
+                out: qkv_bf16,
+                x: x_f32,
+                weight: w_bf16,
+                bias: Some(bias),
+                residual: None,
+                ln_gamma: gamma,
+                ln_beta: beta,
+                ln_eps: 1e-5,
+                m: 16,
+                n: 3072,
+                k: 1024,
+                activation: 0,
+                path: packet::dev::SPEECH_GEMM_PATH_BF16 | packet::dev::SPEECH_GEMM_PATH_ACT_OUT,
+            }
+            .apply(d);
+        });
+        eb.emit(DevOp::GroupedAttentionF32, vec![0], &[i0], |d| {
+            packet::typed_abi::SpeechEncDecOpArgs {
+                subop: packet::typed_abi::SpeechEncDecSubOp::DecSelfAttn,
+                t: [
+                    out_bf16,
+                    qkv_bf16,
+                    packet::dev::TENSOR_NONE,
+                    packet::dev::TENSOR_NONE,
+                    self_kv,
+                    packet::dev::TENSOR_NONE,
+                    packet::dev::TENSOR_NONE,
+                    dec_meta,
+                ],
+                i0: 16,
+                i1: 23,
+                i2: 256,
+                flags: packet::dev::SPEECH_ENCDEC_FLAG_BF16
+                    | packet::dev::SPEECH_ENCDEC_FLAG_FUSED_QKV,
+                f0: 0.0,
+                f1: 0.0,
+            }
+            .apply(d);
+            d.i[6] = 24;
+            d.i[7] = 8;
+        });
+        let ep = eb.finish();
+        let encdec_model = Model {
+            n_cu: 1,
+            target: 0,
+            tensors: ep.tensors.clone(),
+            progs: vec![ep],
+            kv_row_insts: vec![],
+            prog_t: vec![16],
+            gen: vec![],
+        };
+        let ed_req = derive(&encdec_model)
+            .unwrap()
+            .expect("bf16_fused_ln + dec_self_attn");
+        assert_eq!(ed_req["sites"].as_array().unwrap().len(), 2);
+        let mutate_idx = |idx: usize, field: &str, value: serde_json::Value| {
+            let mut req = ed_req.clone();
+            req["sites"][idx][field] = value;
+            req
+        };
+        let ed_cases = vec![
+            ("valid encdec sites", ed_req.clone(), true),
+            ("bf16_fused_ln m > 16", mutate_idx(0, "m", json!(17)), false),
+            (
+                "bf16_fused_ln k != 1024",
+                mutate_idx(0, "k", json!(512)),
+                false,
+            ),
+            (
+                "bf16_fused_ln odd n",
+                mutate_idx(0, "n", json!(3071)),
+                false,
+            ),
+            (
+                "bf16_fused_ln aliases input",
+                mutate_idx(0, "out_aliases_input", json!(true)),
+                false,
+            ),
+            (
+                "bf16_fused_ln x short",
+                mutate_idx(0, "x_bytes", json!(16 * 1024 * 4 - 4)),
+                false,
+            ),
+            (
+                "dec_self_attn layer >= num_layers",
+                mutate_idx(1, "layer_idx", json!(24)),
+                false,
+            ),
+            (
+                "dec_self_attn self_kv short",
+                mutate_idx(
+                    1,
+                    "self_kv_bytes",
+                    json!(256 * 24 * 2 * 8 * 256 * 128 * 2 - 2),
+                ),
+                false,
+            ),
+            (
+                "dec_self_attn dec_meta short",
+                mutate_idx(1, "dec_meta_bytes", json!(16 * 16 - 4)),
+                false,
+            ),
+            (
+                "dec_self_attn batch > max_slots",
+                mutate_idx(1, "batch", json!(257)),
+                false,
+            ),
+        ];
+        let ed_requests: Vec<_> = ed_cases
+            .iter()
+            .map(|(_, r, _)| (plow_asset::speech_fusion::ENDPOINT, r.clone()))
+            .collect();
+        let ed_certs = lean_verify::call_batch(&ed_requests).unwrap();
+        for ((what, _, ok), cert) in ed_cases.iter().zip(ed_certs) {
+            assert_eq!(cert.ok, *ok, "{what}: {:?}", cert.reason);
+        }
     }
 }

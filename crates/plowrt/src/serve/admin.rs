@@ -1625,7 +1625,7 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
             continue;
         }
         let resident = crate::asr::serving::is_packet_hosted(&name)
-            || crate::tts::serving::voxcpm_model_names()
+            || crate::tts::serving::packet_model_names(&state)
                 .iter()
                 .any(|n| n == &name);
         let is_standby = resident && state.is_standby(&name);

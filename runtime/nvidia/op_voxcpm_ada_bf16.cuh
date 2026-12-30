@@ -2,10 +2,10 @@
 /* Ada (sm_89) native BF16 transformer & CFM kernels for VoxCPM2 (`tts.voxcpm.v1`).
  *
  * Dispatched from existing speech opcodes (`RmsNormF32`, `AttentionF32`, `UnaryF32`) under
- * `#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890`.
+ * `#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900)`.
  * All projections reuse `sp_bf16_ada_dispatch` (`Q8GemmF32` with `PLOW_SPEECH_GEMM_PATH_BF16`).
  */
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900)
 #include <cuda_bf16.h>
 #include <stdint.h>
 
