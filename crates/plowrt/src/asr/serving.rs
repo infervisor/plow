@@ -1121,6 +1121,7 @@ impl AsrMux {
         let stream_slots = engine.stream_slots();
         let stream_stride = engine.stream_stride();
         let upload_batch = engine.upload_batch();
+        let continuous_uploads = engine.continuous_batch_uploads();
         let mel_frontend = engine.mel_frontend();
         let stream_finals =
             engine.stream_finals() && crate::config::RuntimeConfig::get().asr_stream_finals;
@@ -1306,13 +1307,14 @@ impl AsrMux {
                             step_us_bg.store(next, Ordering::Relaxed);
                         }
                     }
-                    // Whole recordings: one alone with no peer upload in flight takes a single
-                    // launch; whenever a peer HTTP upload is active (e.g. c=2 or Poisson arrivals)
-                    // or multiple are queued, step as upload streams so arrivals join the decode
-                    // batch instead of serializing behind a blocking single-clip transcribe.
-                    let peer_upload_active = !offline.is_empty()
-                        && offline.front().is_some_and(|j| j.deltas.is_none())
-                        && ACTIVE_UPLOADS.load(Ordering::Relaxed) > 1;
+                    // Whole recordings: engines with continuous upload batching (e.g. encdec) or
+                    // concurrent HTTP uploads step through `open_uploads`/`step_uploads` so new
+                    // arrivals join the active decode batch without phase-locking into blocking
+                    // single-clip `transcribe_with_mel`.
+                    let single_non_stream_upload =
+                        !offline.is_empty() && offline.front().is_some_and(|j| j.deltas.is_none());
+                    let peer_upload_active = single_non_stream_upload
+                        && (continuous_uploads || ACTIVE_UPLOADS.load(Ordering::Relaxed) > 1);
                     if upload_batch != 0
                         && (!uploading.is_empty() || offline.len() > 1 || peer_upload_active)
                     {

@@ -221,6 +221,13 @@ pub trait Transcriber: Send {
         0
     }
 
+    /// Whether even a single queued non-streaming upload should step via `open_uploads`/
+    /// `step_uploads` rather than blocking in `transcribe_with_mel`, preventing `c=2` and
+    /// low-rate Poisson arrivals from phase-locking into serial execution.
+    fn continuous_batch_uploads(&self) -> bool {
+        false
+    }
+
     /// Appends each push's audio to its stream (one push per id) and steps the next window of
     /// each, their steps sharing launches (an engine may defer some to the next round). A push
     /// answers its stream's text once the stream has no window left (a finished stream then
@@ -419,6 +426,10 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
 
     fn upload_batch(&self) -> usize {
         (**self).upload_batch()
+    }
+
+    fn continuous_batch_uploads(&self) -> bool {
+        (**self).continuous_batch_uploads()
     }
 
     fn stream_push_round(
