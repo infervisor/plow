@@ -44,6 +44,7 @@ pub struct VoxCpmRequest {
 /// Handle to a running VoxCPM2 continuous-batching engine on one CUDA device.
 pub struct VoxCpmEngine {
     pub spec: SpeechSpec,
+    pub(super) presets: BTreeMap<String, super::presets::Preset>,
     pub name: String,
     dir: PathBuf,
     tx: mpsc::Sender<Job>,
@@ -1044,7 +1045,12 @@ impl VoxCpmEngine {
             .recv()
             .map_err(|_| RuntimeError::Msg("voxcpm worker exited during init".into()))??;
 
-        let spec = SpeechSpec {
+        let presets = super::presets::load(
+            dir,
+            has_voice_cloning.then_some(enc_sample_rate.unwrap_or(16000)),
+        )
+        .map_err(RuntimeError::Msg)?;
+        let mut spec = SpeechSpec {
             tags: None,
             voices: vec!["default".into()],
             languages: Vec::new(),
@@ -1072,8 +1078,11 @@ impl VoxCpmEngine {
             text_normalization: false,
         };
 
+        spec.voices.extend(presets.keys().cloned());
+        spec.narrow_voices(&crate::config::RuntimeConfig::get().tts_voices);
         Ok(Self {
             spec,
+            presets,
             name,
             dir: dir.to_path_buf(),
             tx,

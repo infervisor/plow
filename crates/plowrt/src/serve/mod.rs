@@ -1707,6 +1707,12 @@ pub fn app(state: Arc<AppState>) -> Router {
             post(crate::tts::serving::speech).get(crate::tts::serving::ws_speech),
         )
         .route("/v1/tts/stream", get(crate::tts::serving::ws_speech));
+    #[cfg(feature = "cuda")]
+    let router = if crate::tts::serving::voxcpm_model_names().is_empty() {
+        router
+    } else {
+        crate::tts::leher::routes(router)
+    };
     let router = router
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/requests/:id/reasoning_end", post(chat::reasoning_end))
@@ -1735,7 +1741,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         // benchmark harness copied from vLLM asks for it; plowrt served only
         // `/healthz`, so all of them got a 404 from a healthy server.
         .route("/health", get(healthz))
-        .route("/healthz", get(healthz))
+        .route("/healthz", get(health_probe))
         .route("/version", get(version_handler))
         .route("/metrics", get(metrics_handler))
         .route("/v1/metrics", get(metrics_snapshot_handler))
@@ -1758,7 +1764,21 @@ async fn trace_handler(
     ([("content-type", "application/json")], state.trace_json()).into_response()
 }
 
-async fn healthz(
+async fn health_probe(state: axum::extract::State<Arc<AppState>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (code, text) = healthz(state).await;
+    #[cfg(feature = "cuda")]
+    if !crate::tts::serving::voxcpm_model_names().is_empty() {
+        return (
+            code,
+            axum::Json(serde_json::json!({"ok":code.is_success()})),
+        )
+            .into_response();
+    }
+    (code, text).into_response()
+}
+
+pub(crate) async fn healthz(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> (axum::http::StatusCode, String) {
     if *state.shutdown.borrow() {

@@ -35,7 +35,7 @@ use crate::serve::session::{InFlight, RequestIds};
 use crate::serve::stream::{self as stream_mod, StreamChunk};
 use crate::serve::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct SpeechRequest {
     #[serde(default)]
     pub tags: super::tags::Mode,
@@ -209,7 +209,7 @@ fn guided_models() -> &'static Bound<super::guided_speech::GuidedSpeech> {
 }
 
 /// Standalone packet TTS models (`tts.voxcpm.v1`) hosted by name alongside the registry.
-fn voxcpm_models() -> &'static Mutex<HashMap<String, Arc<super::voxcpm::VoxCpmEngine>>> {
+pub(super) fn voxcpm_models() -> &'static Mutex<HashMap<String, Arc<super::voxcpm::VoxCpmEngine>>> {
     static M: OnceLock<Mutex<HashMap<String, Arc<super::voxcpm::VoxCpmEngine>>>> = OnceLock::new();
     M.get_or_init(Default::default)
 }
@@ -256,6 +256,11 @@ async fn speech_on_voxcpm(
         Ok(o) => o,
         Err(e) => return bad(e, "sample_rate"),
     };
+    let preset = engine.presets.get(&checked.voice);
+    if preset.is_some() && checked.ref_audio.is_some() {
+        return bad("use either a named voice or reference audio", "ref_audio");
+    }
+    let gain = preset.map_or(1.0, |v| v.gain);
     let ref_pcm = match (&checked.ref_audio, engine.clone_input()) {
         (Some(audio), Some((rate, max))) => match reference_pcm(audio, rate, max) {
             Ok(p) => Some(p),
@@ -265,7 +270,7 @@ async fn speech_on_voxcpm(
             "this VoxCPM2 bundle lacks the 16 kHz AudioVAE encoder; rebuild with voxcpm2_prep.py",
             "ref_audio",
         ),
-        (None, _) => None,
+        (None, _) => preset.map(|v| v.pcm.clone()),
     };
     let cfg_value = checked
         .sampling
@@ -323,9 +328,17 @@ async fn speech_on_voxcpm(
                     };
                     joiner.next_segment();
                 }
-                while let Some(item) = pcm_rx.recv().await {
+                loop {
+                    let item = tokio::select! {
+                        _ = out_tx.closed() => return,
+                        item = pcm_rx.recv() => match item {
+                            Some(item) => item,
+                            None => break,
+                        },
+                    };
                     match item {
-                        Ok(pcm) => {
+                        Ok(mut pcm) => {
+                            super::presets::apply_gain(&mut pcm, gain);
                             let fresh = if multi {
                                 let mut v = Vec::with_capacity(pcm.len());
                                 joiner.push(&pcm, f64::INFINITY, &mut v);
@@ -396,6 +409,7 @@ async fn speech_on_voxcpm(
         }
     }
     let elapsed_ms = t_arrive.elapsed().as_secs_f64() * 1000.0;
+    super::presets::apply_gain(&mut all_pcm, gain);
     whole_response(&mut out_pcm, &all_pcm, elapsed_ms)
 }
 

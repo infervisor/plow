@@ -27,3 +27,75 @@ Text Tokens → Acoustic Backbone (Flow Matching / Diffusion) → Neural Vocoder
 ## 3. Verification
 
 * Acoustic parity validated via `scripts/tts/gate.py` against reference PyTorch model.
+
+## 4. Speech API and voice selection
+
+Use `POST /v1/audio/speech` for new clients. Read `x_plow_speech` on
+`GET /v1/models/{model}` for voice IDs, sample rate, formats, and model controls.
+PlowRT defaults to WAV. Request `pcm` for raw mono signed 16-bit little-endian audio.
+Set `sample_rate` explicitly when a PCM consumer expects a particular rate.
+
+```sh
+curl -fsS http://localhost:8110/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"voxcpm2","voice":"default","input":"Welcome back.","response_format":"wav"}' \
+  -o speech.wav
+```
+
+PlowRT also supports `stream: true` for chunked HTTP audio and `/v1/tts/stream`
+for binary WebSocket audio. These use the same request fields.
+
+### VoxCPM2 presets
+
+With a reference encoder, place an optional `voices/catalog.json` under the asset
+directory and a matching `voices/{voice_id}.wav` beside it for each entry.
+Use approved clips up to 30 seconds long. The server loads them at startup.
+
+```json
+[
+  {"voice_id":"demo","name":"Demo","category":"synthetic","gender":"","languages":["en"],"gain_db":0}
+]
+```
+
+IDs start with a lowercase ASCII letter or digit and can also contain `-` or `_`.
+They have a 64-byte limit. The server reserves `default` for unconditioned speech.
+Gain is optional and ranges from −12 to +12 dB. Choose either a preset or
+`ref_audio` for each request. Both frontends honor the model's voice list.
+
+### Leher-compatible clients
+
+When VoxCPM2 is loaded, a second frontend translates voice-based requests into
+the same speech pipeline. `GET /v1/voices` lists IDs and display labels.
+Use a voice unique to one model, or select the model explicitly via the OpenAI route.
+
+| Route under `/v1/text-to-speech/{voice_id}` | Input and response |
+| --- | --- |
+| POST at the base path or `/stream` | JSON `{"text":"Welcome back."}` returns complete or chunked audio |
+| WebSocket `/stream-input` | Send text fragments and then `{"text":""}` to drain audio and close |
+| WebSocket `/multi-stream-input` | Use a separate `context_id` for each turn, up to eight per socket |
+
+The `output_format` query parameter defaults to `pcm_16000`. PCM also supports
+8000, 22050, 24000, 44100 and 48000 Hz. Use `ulaw_8000` for G.711 μ-law.
+WebSocket `auto_mode=true` speaks each nonblank message immediately.
+The idle timeout defaults to 20 seconds and accepts `inactivity_timeout` from 5 to 180.
+
+For a multi-context socket, send the following messages in order. Wait for audio
+before closing a turn. Closing early interrupts synthesis.
+
+```jsonl
+{"context_id":"turn-1","text":" ","voice_settings":{"speed":1.0}}
+{"context_id":"turn-1","text":"Welcome back."}
+{"context_id":"turn-1","flush":true}
+{"context_id":"turn-1","close_context":true}
+{"close_socket":true}
+```
+
+Audio frames contain base64 `audio`, `alignment` and `normalizedAlignment`.
+Character timings are estimates. The first audio frame includes `serverTtfaMs`.
+Multi-context responses echo `contextId`. Wait for `isFinal: true` before
+reusing an interrupted ID. An empty text message keeps a multi-context socket alive.
+Invalid messages close the connection with code 1008.
+
+Set `voice_settings.speed` between 0.7 and 1.2 when opening a context.
+The frontend accepts stability, style, similarity and speaker boost for client
+compatibility. They have no effect on VoxCPM2 synthesis.

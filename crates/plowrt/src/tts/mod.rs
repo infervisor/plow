@@ -18,6 +18,10 @@ pub mod guided_speech;
 #[cfg(feature = "cuda")]
 pub(crate) mod handoff;
 #[cfg(feature = "cuda")]
+pub(crate) mod leher;
+#[cfg(feature = "cuda")]
+mod presets;
+#[cfg(feature = "cuda")]
 pub mod realtime;
 #[cfg(feature = "cuda")]
 pub mod ref_encoder;
