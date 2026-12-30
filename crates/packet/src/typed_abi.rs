@@ -7,16 +7,17 @@
 use crate::dev::{
     DevInst, DevOp, RESIDUAL_F32_FLAG, SPEECH_ATTN_OUT_BF16, SPEECH_ATTN_OUT_FP8_BLK128,
     SPEECH_ATTN_OUT_Q8, SPEECH_ATTN_QKV_F16, SPEECH_CONV2D_FUSED_C0_C2,
-    SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD,
-    SPEECH_DWCONV_PW1_F16, SPEECH_DWCONV_WEIGHT_F32, SPEECH_ENCDEC_FLAG_FUSED_QKV,
-    SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
-    SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
-    SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
+    SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_IO_BF16, SPEECH_DWCONV_MODE_PACKED_GLU,
+    SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_DWCONV_PW1_F16, SPEECH_DWCONV_WEIGHT_F32,
+    SPEECH_ENCDEC_FLAG_FUSED_QKV, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
+    SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
+    SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
+    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_REL_BIDIR_ATTN_TC,
     SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
     SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_JOINT_WEIGHT_F32, SPEECH_LM_HEAD_ARGMAX_PART,
-    SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8,
-    SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART,
-    SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE,
+    SPEECH_LM_HEAD_ARGMAX_PART_BF16, SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC,
+    SPEECH_RMSNORM_OUT_FP8, SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE,
+    SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE,
 };
 
 /// Builder interface for typed instruction assembly.
@@ -857,6 +858,7 @@ pub enum SpeechEncDecSubOp {
     EncBidirAttn = SPEECH_ENCDEC_OP_BIDIR_ATTN,
     EncQkvNormRopeF16 = SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
     EncBidirAttnTc = SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
+    EncRelBidirAttnTc = SPEECH_ENCDEC_OP_REL_BIDIR_ATTN_TC,
     CrossKvPack = SPEECH_ENCDEC_OP_CROSS_KV_PACK,
     DecSelfAttn = SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
     DecCrossAttn = SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
@@ -883,19 +885,24 @@ impl SpeechEncDecOpArgs {
             SpeechEncDecSubOp::EncBidirAttnTc | SpeechEncDecSubOp::SubPackFp8 => {
                 !self.t[..3].contains(&TENSOR_NONE)
             }
+            SpeechEncDecSubOp::EncRelBidirAttnTc => !self.t[..6].contains(&TENSOR_NONE),
             SpeechEncDecSubOp::CrossKvPack if fused => {
-                ![self.t[0], self.t[1], self.t[3], self.t[4]].contains(&TENSOR_NONE)
+                ![self.t[0], self.t[1], self.t[4]].contains(&TENSOR_NONE)
             }
-            SpeechEncDecSubOp::DecSelfAttn if fused => ![
-                self.t[0], self.t[1], self.t[4], self.t[5], self.t[6], self.t[7],
-            ]
-            .contains(&TENSOR_NONE),
+            SpeechEncDecSubOp::DecSelfAttn if fused => {
+                ![self.t[0], self.t[1], self.t[4], self.t[7]].contains(&TENSOR_NONE)
+            }
+            SpeechEncDecSubOp::DecCrossAttn => {
+                ![self.t[0], self.t[1], self.t[2], self.t[4]].contains(&TENSOR_NONE)
+            }
             SpeechEncDecSubOp::EncQkNormRope
             | SpeechEncDecSubOp::EncBidirAttn
             | SpeechEncDecSubOp::EncQkvNormRopeF16
-            | SpeechEncDecSubOp::CrossKvPack
-            | SpeechEncDecSubOp::DecCrossAttn => !self.t[..5].contains(&TENSOR_NONE),
-            SpeechEncDecSubOp::DecSelfAttn => !self.t.contains(&TENSOR_NONE),
+            | SpeechEncDecSubOp::CrossKvPack => !self.t[..5].contains(&TENSOR_NONE),
+            SpeechEncDecSubOp::DecSelfAttn => ![
+                self.t[0], self.t[1], self.t[2], self.t[3], self.t[4], self.t[7],
+            ]
+            .contains(&TENSOR_NONE),
         };
         if !ok {
             return Err("SpeechEncDecOpArgs missing required tensor operand");
@@ -1069,6 +1076,98 @@ impl SpeechLmHeadArgmaxPartArgs {
     }
 }
 
+/// Native BF16 fused `lm_head` + split-V register argmax (`DevOp::ArgmaxF32`).
+/// Zero `[rows, vocab]` FP32 logit HBM traffic, zero FP8 quantization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechLmHeadArgmaxPartBf16Args {
+    pub out: u32,
+    pub x_bf16: u32,
+    pub w_bf16: u32,
+    pub bias: Option<u32>,
+    pub rows: u32,
+    pub vocab: u32,
+    pub width: u32,
+    pub n_splits: u32,
+}
+
+impl SpeechLmHeadArgmaxPartBf16Args {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [self.out, self.x_bf16, self.w_bf16].contains(&TENSOR_NONE) {
+            return Err("SpeechLmHeadArgmaxPartBf16Args requires out, x_bf16, w_bf16");
+        }
+        if self.rows == 0 || self.vocab == 0 || self.width % 64 != 0 || self.n_splits == 0 {
+            return Err("SpeechLmHeadArgmaxPartBf16Args invalid geometry");
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, inst: &mut DevInst) {
+        self.validate()
+            .expect("valid SpeechLmHeadArgmaxPartBf16Args");
+        inst.op = DevOp::ArgmaxF32 as u16;
+        inst.t[..4].copy_from_slice(&[
+            self.out,
+            self.x_bf16,
+            self.w_bf16,
+            self.bias.unwrap_or(TENSOR_NONE),
+        ]);
+        inst.i = [
+            self.rows,
+            self.vocab,
+            self.width,
+            self.n_splits,
+            SPEECH_LM_HEAD_ARGMAX_PART_BF16,
+            0,
+            0,
+            0,
+        ];
+    }
+}
+
+/// Fused packed variable-length Conformer conv module with native BF16 PW1 input & BF16 output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechDwConvPackedModBf16Args {
+    pub out_bf16: u32,
+    pub pw1_bf16: u32,
+    pub dw_weight: u32,
+    pub dw_bias: u32,
+    pub row_bounds: u32,
+    pub rows: u32,
+    pub channels: u32,
+    pub kernel: u32,
+}
+
+impl SpeechDwConvPackedModBf16Args {
+    pub fn apply(&self, inst: &mut DevInst) {
+        assert!(![
+            self.out_bf16,
+            self.pw1_bf16,
+            self.dw_weight,
+            self.dw_bias,
+            self.row_bounds
+        ]
+        .contains(&TENSOR_NONE));
+        inst.op = DevOp::CausalDepthwiseConv1dF32 as u16;
+        inst.t[..5].copy_from_slice(&[
+            self.out_bf16,
+            self.pw1_bf16,
+            self.dw_weight,
+            self.dw_bias,
+            self.row_bounds,
+        ]);
+        inst.i = [
+            self.rows,
+            self.channels,
+            self.kernel,
+            0,
+            SPEECH_DWCONV_IO_BF16,
+            0,
+            SPEECH_DWCONV_MODE_PACKED_MOD,
+            0,
+        ];
+    }
+}
+
 /// NHWC SiLU + valid-length mask (`DevOp::SiluF32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechSiluMaskNhwcArgs {
@@ -1091,6 +1190,88 @@ impl SpeechSiluMaskNhwcArgs {
             self.width,
             self.channels,
             0,
+            0,
+            0,
+            0,
+        ];
+    }
+}
+
+/// Strongly-typed emit builder for encoder-decoder speech sub-ops with explicit decoder layer
+/// count / KV heads / relative-position geometry (`DevOp::GroupedAttentionF32`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechEncDecExtOpArgs {
+    pub subop: SpeechEncDecSubOp,
+    pub t: [u32; 8],
+    pub i0: u32,
+    pub i1: u32,
+    pub i2: u32,
+    pub i3: u32,
+    pub flags: u32,
+    pub i6: u32,
+    pub i7: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+
+impl SpeechEncDecExtOpArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        SpeechEncDecOpArgs {
+            subop: self.subop,
+            t: self.t,
+            i0: self.i0,
+            i1: self.i1,
+            i2: self.i2,
+            flags: self.flags,
+            f0: self.f0,
+            f1: self.f1,
+        }
+        .apply(inst);
+        inst.i[3] = self.i3;
+        inst.i[6] = self.i6;
+        inst.i[7] = self.i7;
+    }
+}
+
+/// Batched FP16/BF16->F32 token + sinusoidal position embedding lookup (`DevOp::EmbedF16F32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechEmbedPosBatchArgs {
+    pub out: u32,
+    pub table: u32,
+    pub tokens: u32,
+    pub pos_table: u32,
+    pub dec_meta: u32,
+    pub vocab: u32,
+    pub width: u32,
+    pub batch: u32,
+    pub is_bf16: bool,
+    pub max_pos: u32,
+}
+
+impl SpeechEmbedPosBatchArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        assert!(![
+            self.out,
+            self.table,
+            self.tokens,
+            self.pos_table,
+            self.dec_meta
+        ]
+        .contains(&TENSOR_NONE));
+        inst.op = DevOp::EmbedF16F32 as u16;
+        inst.t[..5].copy_from_slice(&[
+            self.out,
+            self.table,
+            self.tokens,
+            self.pos_table,
+            self.dec_meta,
+        ]);
+        inst.i = [
+            self.vocab,
+            self.width,
+            self.batch,
+            u32::from(self.is_bf16),
+            self.max_pos,
             0,
             0,
             0,

@@ -1160,6 +1160,36 @@ fn fuse_voxcpm2_and_nemotron_asr() {
         );
     }
 
+    let canary_cfg = r#"{"model_type":"canary","architectures":["CanaryForConditionalGeneration"],"encoder_config":{"hidden_size":1024,"intermediate_size":4096,"num_hidden_layers":2,"num_attention_heads":8,"conv_kernel_size":9},"decoder_config":{"hidden_size":1024,"intermediate_size":4096,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":8,"head_dim":128,"vocab_size":16384}}"#;
+    let canary_sites = rewrite::fused_sites_for_config(canary_cfg).expect("rewrite canary");
+    for (kind, anchor) in [
+        (
+            "FusedLayerNormLinearBiasAct",
+            "model.encoder.layers.0.feed_forward1.linear1.weight",
+        ),
+        (
+            "FusedResidualLayerNorm",
+            "model.encoder.layers.0.norm_self_att.weight",
+        ),
+        (
+            "FusedConv1dAct",
+            "model.encoder.layers.0.conv.depthwise_conv.weight",
+        ),
+        (
+            "FusedLayerNormLinearBiasAct",
+            "model.decoder.layers.0.mlp.fc1.weight",
+        ),
+        (
+            "FusedLinearBiasResidual",
+            "model.decoder.layers.0.mlp.fc2.weight",
+        ),
+    ] {
+        assert!(
+            canary_sites.get(kind).is_some_and(|s| s.contains(anchor)),
+            "canary missing {kind} anchor {anchor}: {canary_sites:?}"
+        );
+    }
+
     let vad_cfg = r#"{"model_type":"silero_vad_v5","sample_rate":16000,"frame":512,"context":64}"#;
     let vad_sites = rewrite::fused_sites_for_config(vad_cfg).expect("rewrite silero vad");
     assert!(

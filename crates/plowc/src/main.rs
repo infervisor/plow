@@ -2714,6 +2714,8 @@ fn speech_packet_filename(dir: &std::path::Path) -> &'static str {
     {
         match v.get("model_type").and_then(|m| m.as_str()) {
             Some("voxcpm2") => return "voxcpm2.pkt",
+            Some("canary") => return "canary.pkt",
+            Some("indic_canary") => return "indic_canary.pkt",
             Some("cohere_asr" | "cohere_asr_v2" | "cohere_transcribe") => return "cohere.pkt",
             Some("silero_vad_v5") => return "silero_vad.pkt",
             Some(

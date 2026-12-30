@@ -1,0 +1,80 @@
+# NVIDIA Canary-1B-v2 (978M) on H100 SXM5 (sm_90a, 132 SMs): unified single-packet
+# 32L FastConformer encoder (relative-positional self-attention) + 8L Transformer decoder
+# (`encdec.greedy.v1`, 100% Lean qualified across all 38 programs) in 8.25 GiB VRAM.
+#
+# Hopper (sm_90a) native unquantized BF16 lowering via `plowc --emit devblob+cubin`
+# (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS`, `-DPLOW_SPEECH_ADA_FP8=0`):
+# - Zero-quantization BF16 Tensor Core weights + FP32 accumulation, LayerNorm, residuals, softmax, DWConv1d.
+# - Top-level Hopper WGMMA (`HGMMA.64x128x16`, `BM=128, BN=128, BK=64, NS=3`, zero `ptxas C7510`,
+#   deterministic single-wave Split-K `splits=2|4`) + 132-SM small/medium-M BF16 TC tiles (`16x8`, `32x16`).
+# - Zero-spill L1-cached BF16-output LayerNorm (3,461 GB/s) + coalesced `FrameChannelsWidth` subsampler
+#   (`sub_c6` binds `subsampling.linear.weight` directly with zero transpose) + 128-split BF16 LM head argmax.
+# - Precomputed relative-position keys (`init` program at load) + per-request multilingual prompt routing
+#   (`en`, `de`, `fr`, `es`, and all 25 Canary languages via `/v1/audio/transcriptions` `language` field).
+#
+#   nix develop --command python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/canary-1b-v2/sm90a-h100-tp1.toml --hf-dir <canary-1b-v2 dir> --out <fresh dir>
+#
+# Gate (73-clip LibriSpeech set, 256 reqs/level x 2 repeats, 0 errors, vs PyTorch/HF BF16 on H100):
+# - c=1:   112.3 RTFx / 45.5 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 6.24x throughput, 6.14x lower p50)
+# - c=4:   211.1 RTFx / 102.7 ms p50 (vs HF bs=4  45.3 RTFx / 376.1 ms -> 4.66x throughput)
+# - c=16:  665.6 RTFx / 135.3 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 12.01x throughput)
+# - c=32:  957.9 RTFx / 183.9 ms p50 (vs HF bs=32 66.5 RTFx / 1123.0 ms -> 14.40x throughput)
+# - c=64:  1413.4 RTFx / 201.8 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 18.43x throughput, 15.5x lower p50)
+# - c=128: 1651.3 RTFx (2319.3 RTFx steady @ 1024 reqs) | c=256: 1905.1 RTFx (2562.2 RTFx steady @ 1024 reqs, 33.4x HF peak)
+# - WER: 3.57% exact match on 73-clip LibriSpeech (3.56%-3.59% served) vs HF BF16 3.57%
+# - flash_crowd_http (715 reqs, waves 64/128/192): 558.4 RTFx, 100.0% SLO <=1500 ms, p50 161.9 ms, p99 535.2 ms, WER 3.56%, 0 errors.
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "canary-1b-v2"
+label = "sm90a-h100-tp1"
+plow_git = "b1203e1dc998300766f68945c83d429dab633a66"
+network = "fastconformer-seq2seq"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_90a"
+sku = "H100 SXM5"
+toolchain = "cuda-12.9-nix"
+units = 132
+num_gpus = 1
+parallel = "tp"
+max_ctx = 3000
+
+[checkpoint]
+source = "hf:nvidia/canary-1b-v2"
+revision = "d455706339a6b32e1aa40f82c713a482a0c938e2"
+
+[cell]
+name = "canary-1b-v2-h100"
+hf_dir = "{hf:nvidia/canary-1b-v2@d455706339a6b32e1aa40f82c713a482a0c938e2}"
+gpu = "h100"
+arch = "sm_90a"
+n_cu = 132
+n_gpu = 1
+max_ctx = 3000
+
+[emit]
+emit = "devblob+cubin"
+output = "canary.pkt"
+args = ["--served-name", "canary-1b-v2"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+
+[bench]
+kind = "asr"
+client = "crates/plowrt/examples/asr/packet_dataset.rs"
+manifest = "scripts/asr/nvidia/get_audio.py"
+
+[serve]
+# plowrt asr --packet <dir>/canary.pkt --tokenizer <dir>/tokenizer.json --port <port> --served-model-name canary-1b-v2
+served_name = "canary-1b-v2"
+backend = "cuda"
+
+[gates.asr_wer]
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,4,16,32,64,128,256"
+wer_max = 0.038

@@ -192,6 +192,17 @@ pub trait Transcriber: Send {
         self.upload_open()
     }
 
+    /// Like [`Self::upload_open_with_mel`], carrying the request's optional language code for
+    /// multilingual engines that select per-request prompt tokens.
+    fn upload_open_with_mel_and_language(
+        &mut self,
+        mel: &mut Option<frontend::LogMelFeatures>,
+        language: Option<&str>,
+    ) -> crate::Result<Option<u64>> {
+        self.language(language)?;
+        self.upload_open_with_mel(mel)
+    }
+
     /// Like [`Self::transcribe`], reusing precomputed log-mel features when provided.
     fn transcribe_with_mel(
         &mut self,
@@ -385,6 +396,14 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
         mel: &mut Option<frontend::LogMelFeatures>,
     ) -> crate::Result<Option<u64>> {
         (**self).upload_open_with_mel(mel)
+    }
+
+    fn upload_open_with_mel_and_language(
+        &mut self,
+        mel: &mut Option<frontend::LogMelFeatures>,
+        language: Option<&str>,
+    ) -> crate::Result<Option<u64>> {
+        (**self).upload_open_with_mel_and_language(mel, language)
     }
 
     fn transcribe_with_mel(

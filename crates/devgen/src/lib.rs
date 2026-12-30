@@ -1682,6 +1682,49 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         }
         return;
     }
+    if matches!(model_type.as_str(), "canary" | "indic_canary") {
+        assert!(
+            embed_cubin.is_none() && embed_hsaco.is_none(),
+            "canary runs on speech interpreter objects; do not embed LLM cubins"
+        );
+        let (model, sections) =
+            asr::canary::compile_canary_model(&dir, n_cu).expect("lower canary");
+        let lean = match verify.as_ref() {
+            Some(hook) => hook(&model).expect("canary lean verification failed"),
+            None => LeanReport::skipped("no verification hook"),
+        };
+        let outp = std::path::Path::new(&out);
+        write_sidecar_packet(outp, &model, &sections);
+        eprintln!(
+            "{model_type}: {} tensors, {} programs -> {}",
+            model.tensors.len(),
+            model.progs.len(),
+            outp.display(),
+        );
+        if let Some(out_dir) = outp.parent() {
+            for fname in [
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+            ] {
+                let src = dir.join(fname);
+                if src.is_file() {
+                    let _ = std::fs::copy(&src, out_dir.join(fname));
+                }
+            }
+        }
+        if !arch.is_empty() {
+            let speech_cubins = vec![serde_json::json!({
+                "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
+                "defines": manifest::speech_cubin_defines(&model, &arch, &[]),
+            })];
+            let ext = sections
+                .iter()
+                .any(|s| s.name == plow_asset::packet_weights::SECTION);
+            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins, ext);
+        }
+        return;
+    }
     if matches!(
         model_type.as_str(),
         "cohere_asr" | "cohere_asr_v2" | "cohere_transcribe"

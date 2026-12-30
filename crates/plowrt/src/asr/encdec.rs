@@ -28,6 +28,7 @@ struct SlotState {
     enc_len: usize,
     pos: usize,
     last_token: u32,
+    prompt_override: Option<Vec<u32>>,
     generated: Vec<u32>,
     done: bool,
 }
@@ -69,6 +70,8 @@ pub struct PacketEncDecTranscriber {
     max_enc_rows: usize,
     eos_id: u32,
     prompt_ids: Vec<u32>,
+    lang_src_idx: Option<usize>,
+    lang_tgt_idx: Option<usize>,
 
     // Slot pool
     slots: Vec<Option<SlotState>>,
@@ -212,6 +215,15 @@ impl PacketEncDecTranscriber {
             t_dec_tokens_in,
             t_dec_meta,
         ]);
+        if let Some((_, init_prog)) = bound.programs().find(|&(name, _)| name == "init") {
+            runtime.step_programs(&[], &[init_prog], None)?;
+        }
+        let lang_src_idx = bound
+            .optional_parameter("encdec.lang_prompt_src_idx")
+            .map(|v| v as usize);
+        let lang_tgt_idx = bound
+            .optional_parameter("encdec.lang_prompt_tgt_idx")
+            .map(|v| v as usize);
 
         let mut slots = Vec::with_capacity(max_slots);
         slots.resize_with(max_slots, || None);
@@ -247,6 +259,8 @@ impl PacketEncDecTranscriber {
             max_enc_rows,
             eos_id,
             prompt_ids,
+            lang_src_idx,
+            lang_tgt_idx,
             slots,
             stream_to_slot: BTreeMap::new(),
             next_stream_id: 1,
@@ -274,6 +288,7 @@ impl PacketEncDecTranscriber {
             enc_len: 0,
             pos: 0,
             last_token: 0,
+            prompt_override: None,
             generated: Vec::with_capacity(64),
             done: false,
         });
@@ -504,11 +519,12 @@ impl PacketEncDecTranscriber {
         }
         let (b_cap, dec_prog) = Self::pick_rung(&self.dec_rungs, count)?;
 
-        let prompt_len = self.prompt_ids.len();
+        let default_prompt_len = self.prompt_ids.len();
         for (i, &slot_idx) in active_slots.iter().enumerate() {
             let slot = self.slots[slot_idx].as_ref().unwrap();
-            let tok = if slot.pos < prompt_len {
-                self.prompt_ids[slot.pos]
+            let prompt = slot.prompt_override.as_deref().unwrap_or(&self.prompt_ids);
+            let tok = if slot.pos < prompt.len() {
+                prompt[slot.pos]
             } else {
                 slot.last_token
             };
@@ -520,6 +536,7 @@ impl PacketEncDecTranscriber {
                 active: 1,
             };
         }
+        let _ = default_prompt_len;
         self.dec_tok_in_buf[count..b_cap].fill(0);
         self.dec_meta_buf[count..b_cap].fill(SpeechEncDecDecMeta::default());
 
@@ -556,6 +573,10 @@ impl PacketEncDecTranscriber {
         let mut any_finished = false;
         for (i, &slot_idx) in active_slots.iter().enumerate() {
             let slot = self.slots[slot_idx].as_mut().unwrap();
+            let prompt_len = slot
+                .prompt_override
+                .as_ref()
+                .map_or(self.prompt_ids.len(), Vec::len);
             slot.pos += 1;
             if slot.pos >= prompt_len {
                 let tok = out_u32[i];
@@ -593,9 +614,18 @@ impl Transcriber for PacketEncDecTranscriber {
     fn language(&self, requested: Option<&str>) -> Result<Option<String>> {
         match requested {
             None | Some("en") | Some("EN") => Ok(Some("en".into())),
-            Some(other) => Err(RuntimeError::Rejected(format!(
-                "encdec.greedy.v1 packet currently pinned to en (requested {other})"
-            ))),
+            Some(other) => {
+                #[cfg(feature = "hf-tokenizer")]
+                if self.lang_src_idx.is_some() && self.lang_tgt_idx.is_some() {
+                    let norm = other.trim().to_ascii_lowercase();
+                    if self.tokenizer.token_to_id(&format!("<|{norm}|>")).is_some() {
+                        return Ok(Some(norm));
+                    }
+                }
+                Err(RuntimeError::Rejected(format!(
+                    "encdec.greedy.v1 packet does not support language {other}"
+                )))
+            }
         }
     }
 
@@ -635,6 +665,37 @@ impl Transcriber for PacketEncDecTranscriber {
         }
     }
 
+    fn upload_open_with_mel_and_language(
+        &mut self,
+        mel: &mut Option<LogMelFeatures>,
+        language: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let lang = self.language(language)?;
+        let Some(id) = self.upload_open_with_mel(mel)? else {
+            return Ok(None);
+        };
+        #[cfg(feature = "hf-tokenizer")]
+        if let (Some(ref lang_code), Some(src_i), Some(tgt_i)) =
+            (&lang, self.lang_src_idx, self.lang_tgt_idx)
+        {
+            if let Some(tok_id) = self.tokenizer.token_to_id(&format!("<|{lang_code}|>")) {
+                if let Some(&slot_idx) = self.stream_to_slot.get(&id) {
+                    if let Some(slot) = self.slots[slot_idx].as_mut() {
+                        let mut p = self.prompt_ids.clone();
+                        if src_i < p.len() {
+                            p[src_i] = tok_id;
+                        }
+                        if tgt_i < p.len() {
+                            p[tgt_i] = tok_id;
+                        }
+                        slot.prompt_override = Some(p);
+                    }
+                }
+            }
+        }
+        Ok(Some(id))
+    }
+
     fn stream_close(&mut self, id: u64) {
         self.free_slot(id);
     }
@@ -664,7 +725,7 @@ impl Transcriber for PacketEncDecTranscriber {
         }
         let lang = self.language(language)?;
         let id = self
-            .upload_open_with_mel(&mut mel)?
+            .upload_open_with_mel_and_language(&mut mel, language)?
             .ok_or_else(|| RuntimeError::Rejected("no free encdec slots".into()))?;
         let push = StreamPush {
             id,

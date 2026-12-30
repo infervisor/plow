@@ -775,7 +775,7 @@ fn open_uploads(
             );
             continue;
         }
-        match engine.upload_open_with_mel(&mut job.mel) {
+        match engine.upload_open_with_mel_and_language(&mut job.mel, job.language.as_deref()) {
             Ok(Some(id)) => uploading.push(Upload {
                 job,
                 id,

@@ -9,7 +9,7 @@
  * 128-byte swizzled shared memory (`BK = 64` BF16 = 128 B/row) matches `sp_ada_swz128` +
  * `sp_ada_ldsm4` (`ldmatrix.x4`) with zero bank conflicts, zero scales, and zero inner-loop FMAs.
  */
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900)
 #include <cuda_bf16.h>
 
 /* ---- 0. Tiny-M (M == 1) BF16 Warp-GEMV: LDG.128 (8 BF16 weights/load), 4 cols/warp ---- */
@@ -45,38 +45,33 @@ static __device__ __noinline__ void sp_bf16_gemv_ada(
     if (waves4 * 4u * 10u > waves1 * 12u) {
         for (unsigned c = slice * PLOW_NV_WARPS + warp; c < N; c += tot_warps) {
             const uint4* r0 = w16 + (size_t)c * k8;
-            float a0 = 0.f, a1 = 0.f;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            auto dot8 = [](uint4 q, float4 a, float4 b) -> float {
+                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
+                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
+                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
+                return fmaf(f0.x, a.x, fmaf(f0.y, a.y, fmaf(f1.x, a.z, fmaf(f1.y, a.w,
+                       fmaf(f2.x, b.x, fmaf(f2.y, b.y, fmaf(f3.x, b.z, f3.y * b.w)))))));
+            };
             unsigned i = lane;
-            for (; i + 32u < k8; i += 64u) {
+            for (; i + 96u < k8; i += 128u) {
                 const uint4 q0 = __ldg(r0 + i);
                 const uint4 q1 = __ldg(r0 + i + 32u);
-                const float4 x0 = ((const float4*)xs)[i * 2u + 0u];
-                const float4 x1 = ((const float4*)xs)[i * 2u + 1u];
-                const float4 y0 = ((const float4*)xs)[(i + 32u) * 2u + 0u];
-                const float4 y1 = ((const float4*)xs)[(i + 32u) * 2u + 1u];
-                auto dot8 = [](uint4 q, float4 a, float4 b) -> float {
-                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
-                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
-                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
-                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
-                    return fmaf(f0.x, a.x, fmaf(f0.y, a.y, fmaf(f1.x, a.z, fmaf(f1.y, a.w,
-                           fmaf(f2.x, b.x, fmaf(f2.y, b.y, fmaf(f3.x, b.z, f3.y * b.w)))))));
-                };
-                a0 += dot8(q0, x0, x1);
-                a1 += dot8(q1, y0, y1);
+                const uint4 q2 = __ldg(r0 + i + 64u);
+                const uint4 q3 = __ldg(r0 + i + 96u);
+                const float4* xp = (const float4*)xs;
+                a0 += dot8(q0, xp[(i + 0u) * 2u], xp[(i + 0u) * 2u + 1u]);
+                a1 += dot8(q1, xp[(i + 32u) * 2u], xp[(i + 32u) * 2u + 1u]);
+                a2 += dot8(q2, xp[(i + 64u) * 2u], xp[(i + 64u) * 2u + 1u]);
+                a3 += dot8(q3, xp[(i + 96u) * 2u], xp[(i + 96u) * 2u + 1u]);
             }
-            if (i < k8) {
+            for (; i < k8; i += 32u) {
                 const uint4 q0 = __ldg(r0 + i);
-                const float4 x0 = ((const float4*)xs)[i * 2u + 0u];
-                const float4 x1 = ((const float4*)xs)[i * 2u + 1u];
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q0.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q0.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q0.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q0.w));
-                a0 += fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w,
-                      fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, f3.y * x1.w)))))));
+                const float4* xp = (const float4*)xs;
+                a0 += dot8(q0, xp[i * 2u], xp[i * 2u + 1u]);
             }
-            float acc = a0 + a1;
+            float acc = (a0 + a1) + (a2 + a3);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
             if (lane == 0u) {
@@ -712,9 +707,9 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
      * where DP avoids global partial-sum traffic and cross-CTA spin-waits. */
     unsigned sk_tiles = 0u, dp_tiles = ntiles;
     const unsigned rem = ntiles % nblk;
-    if (nblk > 1u && nblk <= SP_BF16_SK_MAX_BLKS && nk >= 4u && rem != 0u) {
+    if (nblk > 1u && nblk <= SP_BF16_SK_MAX_BLKS && nk >= 8u && rem != 0u) {
         if (ntiles < nblk) {
-            if (ntiles * 4u < nblk * 3u && ntiles * nk >= nblk) {
+            if (ntiles * 4u < nblk * 3u && ntiles * nk >= nblk * 8u) {
                 sk_tiles = ntiles;
                 dp_tiles = 0u;
             }
@@ -1397,6 +1392,510 @@ static __device__ __noinline__ void sp_bf16_swiglu_tc_ada(
     }
 }
 
+/* ---- 5. High-SM-Occupancy Small/Medium-M & Hopper WGMMA BF16 Kernels (sm_90a / 132-SM H100) ---- */
+
+/* 5a. M<=16, BN=8, BK=128 (WK=8, WN=1) BF16 TC GEMM: 128 tiles at N=1024 -> 97% H100 SM occupancy. */
+template <bool OUT_BF16>
+static __device__ __noinline__ void sp_bf16_m16n8_ada(
+    const uint16_t* __restrict__ ab_g, const uint16_t* __restrict__ w,
+    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
+    unsigned slice, unsigned nblk, float* arena) {
+    constexpr unsigned BM = 16u, BN = 8u, BK = 128u, NS = 4u;
+    constexpr unsigned A_HALF = BM * 64u * 2u; /* 2048 B */
+    constexpr unsigned B_HALF = BN * 64u * 2u; /* 1024 B */
+    constexpr unsigned A_B = 2u * A_HALF;      /* 4096 B */
+    constexpr unsigned STAGE = A_B + 2u * B_HALF; /* 6144 B */
+    static_assert(NS * STAGE <= SP_ARENA_FLOATS * 4u, "m16n8 smem");
+
+    char* smem = (char*)arena;
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned h_w = warp >> 2, ks_w = warp & 3u;
+    const unsigned g = lane >> 2, t = lane & 3u;
+    const unsigned nk = K >> 7;
+    const unsigned tm = (M + BM - 1u) / BM, tn = (N + BN - 1u) / BN;
+    const unsigned ntiles = tm * tn;
+    if (nk == 0u || ntiles == 0u) return;
+
+    const unsigned a_off = h_w * A_HALF + sp_ada_swz128(lane & 15u, ks_w * 2u + ((lane >> 4) & 1u));
+    const unsigned b_off = A_B + h_w * B_HALF + sp_ada_swz128(lane & 7u, ks_w * 2u + ((lane >> 3) & 1u));
+
+    const unsigned ar_t = tid >> 4, ah_t = (tid >> 3) & 1u, ac16_t = tid & 7u;
+    const unsigned aswz = ah_t * A_HALF + sp_ada_swz128(ar_t, ac16_t);
+    const unsigned bc_t = tid >> 4, bh_t = (tid >> 3) & 1u, bc16_t = tid & 7u;
+    const unsigned bswz = A_B + bh_t * B_HALF + sp_ada_swz128(bc_t, bc16_t);
+
+    auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt, bool full) {
+        const unsigned st_u = smem_base + st * STAGE;
+        const size_t ko_a = (size_t)kt * BK + ah_t * 64u + ac16_t * 8u;
+        if (full) {
+            sp_ada_cp16_raw(st_u + aswz, ab_g + (size_t)(m0 + ar_t) * K + ko_a);
+            if (tid < 128u) {
+                const size_t ko_b = (size_t)kt * BK + bh_t * 64u + bc16_t * 8u;
+                sp_ada_cp16_raw(st_u + bswz, w + (size_t)(n0 + bc_t) * K + ko_b);
+            }
+        } else {
+            sp_ada_cp16_zfill(st_u + aswz, ab_g + (size_t)(m0 + ar_t) * K + ko_a, (m0 + ar_t < M) ? 16 : 0);
+            if (tid < 128u) {
+                const size_t ko_b = (size_t)kt * BK + bh_t * 64u + bc16_t * 8u;
+                sp_ada_cp16_zfill(st_u + bswz, w + (size_t)(n0 + bc_t) * K + ko_b, (n0 + bc_t < N) ? 16 : 0);
+            }
+        }
+        sp_ada_cp_commit();
+    };
+
+    for (unsigned tile = slice; tile < ntiles; tile += nblk) {
+        const unsigned m0 = (tile / tn) * BM, n0 = (tile % tn) * BN;
+        const bool full = (m0 + BM <= M) && (n0 + BN <= N);
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+        for (unsigned p = 0u; p < NS - 1u && p < nk; p++) issue(p, m0, n0, p, full);
+        if (nk >= NS) sp_ada_cp_wait<NS - 2>();
+        else sp_ada_cp_wait<0>();
+        __syncthreads();
+
+        for (unsigned kt = 0u; kt < nk; kt++) {
+            const unsigned cur_u = smem_base + (kt % NS) * STAGE;
+            if (kt + NS - 1u < nk) issue((kt + NS - 1u) % NS, m0, n0, kt + NS - 1u, full);
+            uint32_t a_reg[4], b_reg[2];
+            sp_ada_ldsm4_u32(a_reg, cur_u + a_off);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                         : "=r"(b_reg[0]), "=r"(b_reg[1])
+                         : "r"(cur_u + b_off));
+            sp_ada_mma_bf16(acc, a_reg, b_reg[0], b_reg[1]);
+            if (kt + 1u < nk) {
+                if (kt + NS - 1u < nk) sp_ada_cp_wait<NS - 2>();
+                else sp_ada_cp_wait<0>();
+            }
+            __syncthreads();
+        }
+
+        float* red = (float*)smem; /* [8][16][8] = 4 KB */
+        const unsigned base_w = warp * 128u;
+        *(float2*)(red + base_w + g * 8u + 2u * t) = make_float2(acc[0], acc[1]);
+        *(float2*)(red + base_w + (g + 8u) * 8u + 2u * t) = make_float2(acc[2], acc[3]);
+        __syncthreads();
+
+        if constexpr (OUT_BF16) {
+            if (tid < 64u) {
+                const unsigned r = tid >> 2, c0 = (tid & 3u) * 2u;
+                const unsigned gr = m0 + r, gc0 = n0 + c0;
+                if (gr < M && gc0 + 1u < N) {
+                    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+                    for (unsigned w_i = 0u; w_i < 8u; w_i++) {
+                        const float2 v = *(const float2*)(red + w_i * 128u + r * 8u + c0);
+                        s0 += v.x; s1 += v.y;
+                    }
+                    ((uint32_t*)ep.out)[(size_t)gr * (N >> 1) + (gc0 >> 1)] =
+                        sp_ada_pack2_bf16(ep.eval(gr, gc0, s0), ep.eval(gr, gc0 + 1u, s1));
+                }
+            }
+        } else {
+            if (tid < 128u) {
+                const unsigned r = tid >> 3, c = tid & 7u;
+                const unsigned gr = m0 + r, gc = n0 + c;
+                if (gr < M && gc < N) {
+                    float s = 0.f;
+#pragma unroll
+                    for (unsigned w_i = 0u; w_i < 8u; w_i++) s += red[w_i * 128u + tid];
+                    ep(gr, gc, s);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* 5b. M=17..64, BM=32, BN=16, BK=64 (WM=2, WK=4, WN=1) BF16 TC GEMM: 128 tiles @ 64x1024. */
+template <bool IN_BF16, bool OUT_BF16>
+static __device__ __noinline__ void sp_bf16_m32n16_ada(
+    const void* __restrict__ x_ptr, const uint16_t* __restrict__ w,
+    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
+    unsigned slice, unsigned nblk, float* arena) {
+    constexpr unsigned BM = 32u, BN = 16u, BK = 64u, NS = 4u;
+    constexpr unsigned A_B = BM * BK * 2u; /* 4096 B */
+    constexpr unsigned B_B = BN * BK * 2u; /* 2048 B */
+    constexpr unsigned STAGE = A_B + B_B;  /* 6144 B */
+    static_assert(NS * STAGE <= SP_ARENA_FLOATS * 4u, "m32n16 smem");
+
+    char* smem = (char*)arena;
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned wm_idx = warp >> 2, wk = warp & 3u;
+    const unsigned wm = wm_idx * 16u;
+    const unsigned g = lane >> 2, t = lane & 3u;
+    const unsigned nk = K >> 6;
+    const unsigned tm = (M + BM - 1u) / BM, tn = (N + BN - 1u) / BN;
+    const unsigned ntiles = tm * tn;
+    if (nk == 0u || ntiles == 0u) return;
+
+    const uint16_t* ab_g = (const uint16_t*)x_ptr;
+    const float* af_g = (const float*)x_ptr;
+
+    const unsigned a_off = sp_ada_swz128(wm + (lane & 15u), wk * 2u + ((lane >> 4) & 1u));
+    const unsigned b_off = A_B + sp_ada_swz128((lane & 7u) + ((lane >> 4) ? 8u : 0u), wk * 2u + ((lane >> 3) & 1u));
+
+    const unsigned r_t = tid >> 3, c16_t = tid & 7u;
+    const unsigned swz_a = sp_ada_swz128(r_t, c16_t);
+    const unsigned swz_b = A_B + sp_ada_swz128(r_t, c16_t);
+
+    auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt, bool full) {
+        const unsigned st_u = smem_base + st * STAGE;
+        const size_t ko = (size_t)kt * BK + c16_t * 8u;
+        if (full) {
+            if (tid < 128u) sp_ada_cp16_raw(st_u + swz_b, w + (size_t)(n0 + r_t) * K + ko);
+            if constexpr (IN_BF16) sp_ada_cp16_raw(st_u + swz_a, ab_g + (size_t)(m0 + r_t) * K + ko);
+        } else {
+            if (tid < 128u) sp_ada_cp16_zfill(st_u + swz_b, w + (size_t)(n0 + r_t) * K + ko, (n0 + r_t < N) ? 16 : 0);
+            if constexpr (IN_BF16) sp_ada_cp16_zfill(st_u + swz_a, ab_g + (size_t)(m0 + r_t) * K + ko, (m0 + r_t < M) ? 16 : 0);
+        }
+        sp_ada_cp_commit();
+        if constexpr (!IN_BF16) {
+            char* as = smem + st * STAGE;
+            const unsigned k0 = kt * BK;
+            const unsigned sub16 = lane & 15u, half_w = lane >> 4;
+            for (unsigned r0 = warp * 2u; r0 < BM; r0 += PLOW_NV_WARPS * 2u) {
+                const unsigned r = r0 + half_w;
+                const float4 fv = (m0 + r < M)
+                    ? __ldg((const float4*)(af_g + (size_t)(m0 + r) * K + k0) + sub16)
+                    : make_float4(0.f, 0.f, 0.f, 0.f);
+                ((uint2*)(as + sp_ada_swz128(r, sub16 >> 1)))[sub16 & 1u] = sp_ada_pack4_bf16(fv);
+            }
+        }
+    };
+
+    for (unsigned tile = slice; tile < ntiles; tile += nblk) {
+        const unsigned m0 = (tile / tn) * BM, n0 = (tile % tn) * BN;
+        const bool full = (m0 + BM <= M) && (n0 + BN <= N);
+        float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+        float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+
+        for (unsigned p = 0u; p < NS - 1u && p < nk; p++) issue(p, m0, n0, p, full);
+        if (nk >= NS) sp_ada_cp_wait<NS - 2>();
+        else sp_ada_cp_wait<0>();
+        __syncthreads();
+
+        for (unsigned kt = 0u; kt < nk; kt++) {
+            const unsigned cur_u = smem_base + (kt % NS) * STAGE;
+            if (kt + NS - 1u < nk) issue((kt + NS - 1u) % NS, m0, n0, kt + NS - 1u, full);
+            uint32_t a_reg[4], b_reg[4];
+            sp_ada_ldsm4_u32(a_reg, cur_u + a_off);
+            sp_ada_ldsm4_u32(b_reg, cur_u + b_off);
+            sp_ada_mma_bf16(acc0, a_reg, b_reg[0], b_reg[1]);
+            sp_ada_mma_bf16(acc1, a_reg, b_reg[2], b_reg[3]);
+            if (kt + 1u < nk) {
+                if (kt + NS - 1u < nk) sp_ada_cp_wait<NS - 2>();
+                else sp_ada_cp_wait<0>();
+            }
+            __syncthreads();
+        }
+
+        float* red = (float*)smem; /* [4][32][16] = 8 KB */
+        const unsigned plane = BM * BN;
+        const unsigned r0 = wm + g, r1 = r0 + 8u;
+        *(float2*)(red + wk * plane + r0 * BN + 2u * t) = make_float2(acc0[0], acc0[1]);
+        *(float2*)(red + wk * plane + r1 * BN + 2u * t) = make_float2(acc0[2], acc0[3]);
+        *(float2*)(red + wk * plane + r0 * BN + 8u + 2u * t) = make_float2(acc1[0], acc1[1]);
+        *(float2*)(red + wk * plane + r1 * BN + 8u + 2u * t) = make_float2(acc1[2], acc1[3]);
+        __syncthreads();
+
+        if constexpr (OUT_BF16) {
+            const unsigned r = tid >> 3, c0 = (tid & 7u) * 2u;
+            const unsigned gr = m0 + r, gc0 = n0 + c0;
+            if (gr < M && gc0 + 1u < N) {
+                float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+                for (unsigned k = 0u; k < 4u; k++) {
+                    const float2 v = *(const float2*)(red + k * plane + r * BN + c0);
+                    s0 += v.x; s1 += v.y;
+                }
+                ((uint32_t*)ep.out)[(size_t)gr * (N >> 1) + (gc0 >> 1)] =
+                    sp_ada_pack2_bf16(ep.eval(gr, gc0, s0), ep.eval(gr, gc0 + 1u, s1));
+            }
+        } else {
+            for (unsigned idx = tid; idx < plane; idx += PLOW_NV_THREADS) {
+                const unsigned r = idx >> 4, c = idx & 15u;
+                const unsigned gr = m0 + r, gc = n0 + c;
+                if (gr < M && gc < N) {
+                    float s = red[idx] + red[plane + idx] + red[2u * plane + idx] + red[3u * plane + idx];
+                    ep(gr, gc, s);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+#if defined(PLOW_NV_HOPPER)
+/* 5c. Top-level inlined Hopper Native WGMMA BF16 GEMM (BM=128, BN=128, BK=64, NS=3, 2 warpgroups).
+ * Inlined directly at interp_sm120.cu top-level switch (matching sp_wg_conv1d) so wgmma.mma_async
+ * NEVER crosses a call boundary (zero ptxas C7510 serialization, 4 back-to-back HGMMA.64x128x16).
+ * Includes single-wave deterministic Split-K (splits=2 or 4 when ntiles*splits <= nblk) to keep
+ * 96-128 SMs saturated at M=256..1024, N=1024..4096. */
+static __device__ __forceinline__ bool sp_wg_bf16_gemm(
+    const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
+    if (in->op != PLOW_DOP_Q8_GEMM_F32) return false;
+    const unsigned path = in->i[7];
+    if (!(path & PLOW_SPEECH_GEMM_PATH_BF16)) return false;
+    if (!(path & PLOW_SPEECH_GEMM_PATH_ACT_IN)) return false;
+    const unsigned M = in->i[0], N = in->i[1], K = in->i[2], act = in->i[3], a_row0 = in->i[4];
+    const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
+    const bool out_f16 = (path & PLOW_SPEECH_GEMM_PATH_OUT_F16) != 0u;
+    const bool dyn_m = (path & PLOW_SPEECH_GEMM_PATH_DYN_M) != 0u;
+    const float* res = (in->t[4] != PLOW_TENSOR_NONE) ? (const float*)T[in->t[4]] : nullptr;
+    if (dyn_m || out_f16 || (out_bf16 && res) || act == 2u || act == 3u || (K & 63u) ||
+        a_row0 != 0u || M < 128u || N < 128u) {
+        return false;
+    }
+    constexpr unsigned BM = 128u, BN = 128u, BK = 64u, NS = 3u;
+    const unsigned nk = K >> 6;
+    const unsigned tm = (M + BM - 1u) / BM, tn = (N + BN - 1u) / BN;
+    const unsigned ntiles = tm * tn;
+    if (nk == 0u || ntiles < 16u) return false;
+    if (ntiles < 32u && nk < 32u) return false; /* keep tiny 256x1024x1024 on m32n32 */
+
+    /* Single-wave deterministic Split-K: only when ntiles*splits <= nblk (guaranteed co-resident). */
+    unsigned splits = 1u;
+    if (nblk <= SP_BF16_SK_MAX_BLKS && ntiles < 96u) {
+        if (ntiles * 4u <= nblk && nk >= 32u) splits = 4u;
+        else if (ntiles * 2u <= nblk && nk >= 16u) splits = 2u;
+    }
+
+    float* out_ptr = (float*)T[in->t[0]];
+    const uint16_t* ab_g = (const uint16_t*)T[in->t[1]];
+    const uint16_t* w = (const uint16_t*)T[in->t[2]];
+    const float* bias = (in->t[3] != PLOW_TENSOR_NONE) ? (const float*)T[in->t[3]] : nullptr;
+    const float res_scale = in->fj[0].f;
+
+    constexpr unsigned A_B = BM * BK * 2u; /* 16384 B (1024B aligned) */
+    constexpr unsigned B_B = BN * BK * 2u; /* 16384 B (1024B aligned) */
+    constexpr unsigned STAGE = A_B + B_B;  /* 32768 B (1024B aligned) */
+    static_assert(NS * STAGE + 1024u <= SP_ARENA_FLOATS * 4u, "wgmma 128x128 smem");
+
+    char* smem = (char*)sm90_align1024(sp_smem);
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned wg = warp >> 2, w_in_wg = warp & 3u;
+    const unsigned g = lane >> 2, t = lane & 3u;
+
+    const unsigned r_base = tid >> 3, c16 = tid & 7u;
+    unsigned swz[4];
+#pragma unroll
+    for (unsigned i = 0u; i < 4u; i++) swz[i] = sp_ada_swz128(r_base + i * 32u, c16);
+
+    uint64_t da_stage[NS], db_stage[NS];
+#pragma unroll
+    for (unsigned s = 0u; s < NS; s++) {
+        char* as_s = smem + s * STAGE;
+        da_stage[s] = sm90_desc(as_s + wg * (64u * 128u));
+        db_stage[s] = sm90_desc(as_s + A_B);
+    }
+
+    auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt, bool full) {
+        const unsigned as_u = smem_base + st * STAGE;
+        const unsigned bs_u = as_u + A_B;
+        const size_t ko = (size_t)kt * BK + c16 * 8u;
+        if (full) {
+#pragma unroll
+            for (unsigned i = 0u; i < 4u; i++) {
+                sp_ada_cp16_raw(bs_u + swz[i], w + (size_t)(n0 + r_base + i * 32u) * K + ko);
+                sp_ada_cp16_raw(as_u + swz[i], ab_g + (size_t)(m0 + r_base + i * 32u) * K + ko);
+            }
+        } else {
+#pragma unroll
+            for (unsigned i = 0u; i < 4u; i++) {
+                const unsigned r = r_base + i * 32u;
+                sp_ada_cp16_zfill(bs_u + swz[i], w + (size_t)(n0 + r) * K + ko, (n0 + r < N) ? 16 : 0);
+                sp_ada_cp16_zfill(as_u + swz[i], ab_g + (size_t)(m0 + r) * K + ko, (m0 + r < M) ? 16 : 0);
+            }
+        }
+        sp_ada_cp_commit();
+    };
+
+    const unsigned total_jobs = ntiles * splits;
+    for (unsigned job = slice; job < total_jobs; job += nblk) {
+        const unsigned tile = (splits == 1u) ? job : (job / splits);
+        const unsigned sp = (splits == 1u) ? 0u : (job - tile * splits);
+        const unsigned k_beg = (splits == 1u) ? 0u : ((sp * nk) / splits);
+        const unsigned k_end = (splits == 1u) ? nk : (((sp + 1u) * nk) / splits);
+        const unsigned k_len = k_end - k_beg;
+
+        constexpr unsigned GRP = 8u;
+        const unsigned panel_tiles = GRP * tn;
+        const unsigned panel = tile / panel_tiles;
+        const unsigned in_panel = tile - panel * panel_tiles;
+        const unsigned gm = (panel * GRP + GRP <= tm) ? GRP : (tm - panel * GRP);
+        const unsigned m0 = (panel * GRP + (in_panel % gm)) * BM;
+        const unsigned n0 = (in_panel / gm) * BN;
+        const bool full = (m0 + BM <= M) && (n0 + BN <= N);
+
+        float acc[64];
+        for (unsigned p = 0u; p < NS - 1u && p < k_len; p++) issue(p, m0, n0, k_beg + p, full);
+        if (k_len >= NS) sp_ada_cp_wait<NS - 2>();
+        else sp_ada_cp_wait<0>();
+        __syncthreads();
+
+        unsigned st_r = 0u, st_w = 2u;
+        for (unsigned kt = 0u; kt < k_len; kt++) {
+            const bool has_next = (kt + NS - 1u < k_len);
+            const uint64_t da0 = da_stage[st_r], db0 = db_stage[st_r];
+            const uint64_t da1 = da0 + 2ull, db1 = db0 + 2ull;
+            const uint64_t da2 = da0 + 4ull, db2 = db0 + 4ull;
+            const uint64_t da3 = da0 + 6ull, db3 = db0 + 6ull;
+            sm90_wg_fence();
+            wgmma_m64n128k16(acc, da0, db0, (kt == 0u) ? 0 : 1);
+            wgmma_m64n128k16(acc, da1, db1, 1);
+            wgmma_m64n128k16(acc, da2, db2, 1);
+            wgmma_m64n128k16(acc, da3, db3, 1);
+            sm90_wg_commit();
+            if (has_next) issue(st_w, m0, n0, k_beg + kt + NS - 1u, full);
+            sm90_wg_wait<0>();
+            if (kt + 1u < k_len) {
+                if (has_next) sp_ada_cp_wait<NS - 2>();
+                else sp_ada_cp_wait<0>();
+            }
+            __syncthreads();
+            st_r = (st_r + 1u == NS) ? 0u : (st_r + 1u);
+            st_w = (st_w + 1u == NS) ? 0u : (st_w + 1u);
+        }
+
+        if (sp > 0u) {
+            float4* pb4 = (float4*)(sp_bf16_sk_buf + (size_t)slice * (128u * 128u));
+#pragma unroll
+            for (unsigned ni = 0u; ni < 16u; ni++) {
+                pb4[ni * PLOW_NV_THREADS + tid] =
+                    make_float4(acc[4u * ni + 0u], acc[4u * ni + 1u], acc[4u * ni + 2u], acc[4u * ni + 3u]);
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                __threadfence();
+                atomicExch(&sp_bf16_sk_flag[slice], 1u);
+            }
+            continue;
+        }
+        if (splits > 1u) {
+            for (unsigned p = 1u; p < splits; p++) {
+                const unsigned peer = slice + p;
+                if (tid == 0u) {
+                    while (atomicAdd(&sp_bf16_sk_flag[peer], 0u) == 0u) {}
+                    __threadfence();
+                }
+                __syncthreads();
+                const float4* pb4 = (const float4*)(sp_bf16_sk_buf + (size_t)peer * (128u * 128u));
+#pragma unroll
+                for (unsigned ni = 0u; ni < 16u; ni++) {
+                    const float4 v = pb4[ni * PLOW_NV_THREADS + tid];
+                    acc[4u * ni + 0u] += v.x; acc[4u * ni + 1u] += v.y;
+                    acc[4u * ni + 2u] += v.z; acc[4u * ni + 3u] += v.w;
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    __threadfence();
+                    atomicExch(&sp_bf16_sk_flag[peer], 0u);
+                }
+            }
+        }
+
+        auto fast_act = [&](float v) -> float {
+            if (act == 1u) return __fdividef(v, 1.0f + __expf(-v));
+            if (act == 4u) return fmaxf(v, 0.0f);
+            return v;
+        };
+        const unsigned lr0 = wg * 64u + w_in_wg * 16u + g, lr1 = lr0 + 8u;
+        if (out_bf16) {
+            constexpr unsigned LD = 136u;
+            uint16_t* bs_out = (uint16_t*)smem;
+#pragma unroll
+            for (unsigned ni = 0u; ni < 16u; ni++) {
+                const unsigned lc0 = ni * 8u + 2u * t;
+                const unsigned gc0 = n0 + lc0;
+                const float2 bv = (bias && gc0 + 1u < N)
+                    ? __ldg((const float2*)(bias + gc0))
+                    : make_float2(0.f, 0.f);
+                float v0 = acc[4u * ni + 0u] + bv.x, v1 = acc[4u * ni + 1u] + bv.y;
+                float v2 = acc[4u * ni + 2u] + bv.x, v3 = acc[4u * ni + 3u] + bv.y;
+                if (act) {
+                    v0 = fast_act(v0); v1 = fast_act(v1);
+                    v2 = fast_act(v2); v3 = fast_act(v3);
+                }
+                *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) = sp_ada_pack2_bf16(v0, v1);
+                *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) = sp_ada_pack2_bf16(v2, v3);
+            }
+            __syncthreads();
+            uint4* out16 = (uint4*)out_ptr;
+            const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
+            const unsigned r_in = tid >> 4, c8 = tid & 15u;
+            if (n0 + BN <= N && ((N & 7u) == 0u) && sp_aligned(out_ptr, 16)) {
+#pragma unroll
+                for (unsigned r0 = 0u; r0 < BM; r0 += 16u) {
+                    const unsigned gr = m0 + r0 + r_in;
+                    if (gr < M) out16[(size_t)gr * n8 + n0_8 + c8] = *(const uint4*)(bs_out + (size_t)(r0 + r_in) * LD + c8 * 8u);
+                }
+            } else {
+                uint16_t* ob = (uint16_t*)out_ptr;
+                for (unsigned idx = tid; idx < BM * BN; idx += PLOW_NV_THREADS) {
+                    const unsigned r = idx >> 7, c = idx & 127u;
+                    if (m0 + r < M && n0 + c < N) ob[(size_t)(m0 + r) * N + n0 + c] = bs_out[(size_t)r * LD + c];
+                }
+            }
+            __syncthreads();
+        } else {
+            constexpr unsigned LD = 132u;
+            float* fs = (float*)smem;
+#pragma unroll
+            for (unsigned ni = 0u; ni < 16u; ni++) {
+                const unsigned lc0 = ni * 8u + 2u * t;
+                const unsigned gc0 = n0 + lc0;
+                const float2 bv = (bias && gc0 + 1u < N)
+                    ? __ldg((const float2*)(bias + gc0))
+                    : make_float2(0.f, 0.f);
+                float v0 = acc[4u * ni + 0u] + bv.x, v1 = acc[4u * ni + 1u] + bv.y;
+                float v2 = acc[4u * ni + 2u] + bv.x, v3 = acc[4u * ni + 3u] + bv.y;
+                if (act) {
+                    v0 = fast_act(v0); v1 = fast_act(v1);
+                    v2 = fast_act(v2); v3 = fast_act(v3);
+                }
+                *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(v0, v1);
+                *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(v2, v3);
+            }
+            __syncthreads();
+            const unsigned r_in = tid >> 5, c4 = tid & 31u;
+            if (n0 + BN <= N && ((N & 3u) == 0u) && sp_aligned(out_ptr, 16) && (!res || sp_aligned(res, 16))) {
+                const unsigned n4 = N >> 2, n0_4 = n0 >> 2;
+                float4* out4 = (float4*)out_ptr;
+                const float4* res4 = (const float4*)res;
+#pragma unroll
+                for (unsigned r0 = 0u; r0 < BM; r0 += 8u) {
+                    const unsigned gr = m0 + r0 + r_in;
+                    if (gr < M) {
+                        float4 v = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c4 * 4u);
+                        if (res4) {
+                            const float4 rv = res4[(size_t)gr * n4 + n0_4 + c4];
+                            v = make_float4(fmaf(res_scale, v.x, rv.x), fmaf(res_scale, v.y, rv.y),
+                                            fmaf(res_scale, v.z, rv.z), fmaf(res_scale, v.w, rv.w));
+                        }
+                        out4[(size_t)gr * n4 + n0_4 + c4] = v;
+                    }
+                }
+            } else {
+                for (unsigned idx = tid; idx < BM * BN; idx += PLOW_NV_THREADS) {
+                    const unsigned r = idx >> 7, c = idx & 127u;
+                    const unsigned gr = m0 + r, gc = n0 + c;
+                    if (gr < M && gc < N) {
+                        float v = fs[(size_t)r * LD + c];
+                        if (res) v = fmaf(res_scale, v, res[(size_t)gr * N + gc]);
+                        out_ptr[(size_t)gr * N + gc] = v;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    return true;
+}
+#endif
+
 template <bool IN_BF16, bool OUT_BF16>
 static __device__ __forceinline__ void sp_bf16_ada_dispatch(
     const void* __restrict__ x, const uint16_t* __restrict__ w,
@@ -1423,10 +1922,30 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
         return;
     }
     if (m <= 16u) {
+        if constexpr (IN_BF16) {
+            if (nblk >= 96u && (k & 127u) == 0u && n <= 2048u) {
+                sp_bf16_m16n8_ada<OUT_BF16>((const uint16_t*)x, w, ep, m, n, k, slice, nblk, arena);
+                return;
+            }
+        }
         sp_bf16_smallm_ada<16, 32, 4, 2, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
     } else if (m <= 32u) {
+        if (nblk >= 96u && n <= 2048u) {
+            sp_bf16_m32n16_ada<IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+            return;
+        }
+        sp_bf16_m32n32_ada<IN_BF16>(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
+    } else if (nblk >= 96u && m <= 64u) {
+        if (n <= 1024u) {
+            sp_bf16_m32n16_ada<IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+        } else {
+            sp_bf16_m32n32_ada<IN_BF16>(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
+        }
+    } else if (nblk >= 96u && m <= 512u && n <= 2048u) {
+        /* Zero-spill high-occupancy 32x32 TC for M=65..512, N<=2048 (avoids 1333-LDL tc_ada<64,128>). */
         sp_bf16_m32n32_ada<IN_BF16>(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
     } else {
+#if !defined(PLOW_NV_HOPPER)
         if (m >= 256u && n >= 128u) {
             const unsigned t128 = ((m + 127u) >> 7) * ((n + 127u) >> 7);
             if (t128 * 4u >= nblk * 3u) {
@@ -1440,6 +1959,7 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
                 return;
             }
         }
+#endif
         sp_bf16_tc_ada<64, 128, 2, 4, 3, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
     }
 }

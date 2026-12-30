@@ -28,6 +28,7 @@ __device__ __forceinline__ float2 sp_ada_e4m3x2_to_f32x2(uint16_t raw) {
     return __half22float2(__half2(h));
 }
 
+#if PLOW_SPEECH_ADA_FP8
 /* ---- 0. Tiny-M (M == 1) Coalesced LDG.128 FP8 Warp-GEMV (streams weights at ~250 GB/s) ---- */
 template <bool IN_FP8, bool ROW_SCALE_A>
 static __device__ __noinline__ void sp_fp8_gemv_ada(
@@ -873,3 +874,4 @@ static __device__ __forceinline__ void sp_fp8_ada_dispatch(
         sp_fp8_tc_ada<64, 128, 2, 4, 3, IN_FP8, OUT_FP8, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
     }
 }
+#endif
