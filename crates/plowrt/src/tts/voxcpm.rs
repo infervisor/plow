@@ -1234,6 +1234,29 @@ impl VoxCpmEngine {
     }
 }
 
+fn packed_slot_target(
+    pending: &VecDeque<Job>,
+    free_slots: &BTreeSet<u32>,
+    cap: usize,
+    mut budget: usize,
+) -> Option<u32> {
+    let mut slots = pending
+        .iter()
+        .filter(|job| !job.out.is_closed())
+        .take_while(|job| {
+            if job.ref_pcm.is_some() || job.tokens.len() > budget {
+                return false;
+            }
+            budget -= job.tokens.len();
+            true
+        })
+        .zip(free_slots)
+        .take(cap)
+        .map(|(_, &slot)| slot);
+    slots.next()?;
+    slots.last()
+}
+
 fn worker_loop(
     lm_rt: &mut dyn PacketRuntime,
     lm: &LmHandles,
@@ -1438,6 +1461,20 @@ fn worker_loop(
                         && pending[0].ref_pcm.is_none()
                         && pending[0].tokens.len() <= tok_budget
                     {
+                        // CUDA backs slots through the requested index. Map a packed wave once,
+                        // keeping the per-slot checks below for cancellations and partial OOM.
+                        if lm.scratch_slot.is_some() {
+                            if let Some(hi) =
+                                packed_slot_target(&pending, &free_slots, cap_reqs, tok_budget)
+                            {
+                                vmm_dirty = true;
+                                let _ = vae_rt
+                                    .ensure_slot_mapped(hi, vae.max_slots as u32)
+                                    .and_then(|()| {
+                                        lm_rt.ensure_slot_mapped(hi, lm.max_slots as u32)
+                                    });
+                            }
+                        }
                         let mut batch_jobs: Vec<(u32, Job)> = Vec::with_capacity(cap_reqs);
                         let mut tot_toks = 0usize;
                         while batch_jobs.len() < cap_reqs && !pending.is_empty() {
@@ -2236,6 +2273,32 @@ fn as_bytes_mut<T>(s: &mut [T]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_mapping_stops_at_the_last_eligible_slot() {
+        let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = |n| Job {
+            tokens: vec![0; n],
+            ref_pcm: None,
+            continuation: false,
+            cfg_value: 2.0,
+            inference_timesteps: 10,
+            seed: 0,
+            min_len: 1,
+            max_len: 10,
+            out: out.clone(),
+        };
+        let mut jobs = VecDeque::from([job(2), job(3), job(4), job(1)]);
+        let free = BTreeSet::from([0, 3, 7]);
+        assert_eq!(packed_slot_target(&jobs, &free, 4, 4), None);
+        assert_eq!(packed_slot_target(&jobs, &free, 4, 5), Some(3));
+        assert_eq!(packed_slot_target(&jobs, &free, 2, 10), Some(3));
+        assert_eq!(packed_slot_target(&jobs, &free, 4, 10), Some(7));
+        jobs[2].ref_pcm = Some(vec![0.0]);
+        assert_eq!(packed_slot_target(&jobs, &free, 4, 10), Some(3));
+        jobs[1].out = tokio::sync::mpsc::unbounded_channel().0;
+        assert_eq!(packed_slot_target(&jobs, &free, 4, 10), None);
+    }
 
     #[test]
     fn patch_limit_never_exceeds_request_or_remaining_context() {
