@@ -6,8 +6,11 @@
 # (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS`, `-DPLOW_SPEECH_ADA_FP8=0`):
 # - Zero-quantization BF16 Tensor Core weights + FP32 accumulation, LayerNorm, residuals, softmax, DWConv1d.
 # - Top-level Hopper WGMMA (`HGMMA.64x128x16`, `BM=128, BN=128, BK=64, NS=3`, zero `ptxas C7510`,
-#   overlapped `wg_wait<1>` K-loop, hoisted 4-wide SFU SiLU epilogue, deterministic Split-K `splits=2|4`)
-#   + 132-SM small/medium-M BF16 TC tiles (`16x8`, `32x16`) + zero-spill L1-cached BF16 LayerNorm.
+#   overlapped `wg_wait<1>` K-loop, register-computed descriptors, hoisted 4-wide SFU SiLU epilogue,
+#   deterministic Split-K `splits=2|4`, up to 397 TFLOP/s BF16) + top-level Hopper WGMMA `BQ=64, BKV=64`
+#   relative-positional FlashAttention (`EncRelAttn`: 2.17x faster) + zero-spill register-shift `GLU+DWConv`
+#   (2.09x faster) + 4-token tiled `ex2.approx` intra-CTA warp-split-KV & layer-outer KV `DecSelfAttn`/`DecCrossAttn`
+#   (up to 2,078 GB/s, 67% H100 HBM floor; `dec.1`: 2.21x, `dec.256`: 1.58x faster).
 # - Direct `position_embedding.pos_enc` BF16 binding + auto-synthesized HF `tokenizer.json` from
 #   aggregate SentencePiece (`tokenizer_spl_tokens.model` + `tokenizer_multilingual.model`).
 # - Per-request multilingual & script-mode routing via `/v1/audio/transcriptions` `language` field:
@@ -18,14 +21,12 @@
 #     recipes/infervisor/indic-transcribe-flex/sm90a-h100-tp1.toml --hf-dir <indic-transcribe-flex dir> --out <fresh dir>
 #
 # Gate (73-clip LibriSpeech set, 256 reqs/level x 2 repeats, 0 errors, vs PyTorch/HF BF16 on H100):
-# - c=1:   36.3 RTFx / 133.4 ms p50 (vs HF bs=1  8.8 RTFx / 594.0 ms -> 4.15x throughput, 4.45x lower p50)
-# - c=4:   66.3 RTFx / 286.2 ms p50 (vs HF bs=4  18.8 RTFx / 915.5 ms -> 3.52x throughput)
-# - c=16:  215.2 RTFx / 394.7 ms p50 (vs HF bs=16 32.2 RTFx / 1612.9 ms -> 6.68x throughput)
-# - c=32:  295.9 RTFx / 538.7 ms p50 (vs HF bs=32 43.1 RTFx / 1616.9 ms -> 6.87x throughput)
-# - c=64:  479.2 RTFx (637.1 steady @ 1024 reqs) / 543.0 ms p50 (vs HF bs=64 49.6 RTFx / 4844.3 ms -> 9.66x / 12.8x)
-# - c=128: 584.1 RTFx (990.8 steady @ 1024 reqs) | c=256: 701.5 RTFx (1096.3 steady @ 1024 reqs, 22.1x HF peak)
-# - WER: 3.91% (73/73 character-exact match vs PyTorch/HF BF16 3.91%; 3.82%-3.91% served)
-# - flash_crowd_http (715 reqs, waves 64/128/192): 521.3 RTFx, 97.9% SLO <=1500 ms, p50 601.8 ms, p99 2007.4 ms, WER 3.82%, 0 errors.
+# - c=1:   68.4 RTFx /  86.0 ms p50 (vs HF bs=1  8.8 RTFx / 594.0 ms ->  7.77x throughput,  6.91x lower p50)
+# - c=16: 615.6 RTFx / 143.2 ms p50 (vs HF bs=16 32.2 RTFx / 1612.9 ms -> 19.1x throughput, 11.3x lower p50)
+# - c=64: 1172.3 RTFx / 248.9 ms p50 (vs HF bs=64 49.6 RTFx / 4844.3 ms -> 23.6x throughput, 19.5x lower p50)
+# - c=256: 1450.7 RTFx / 406.2 ms p50 (1904.9 RTFx steady @ 1024 reqs, 546.1 ms p50 -> 38.4x HF peak)
+# - WER: 3.91% (45/1150, 73/73 character-exact match vs PyTorch/HF BF16 3.91%; 3.89%-3.91% served)
+# - Rungs (realistic enc_clip=128, dec_pos=32): enc.4096 = 25.96 ms (42.3% floor), dec.1 = 1.84 ms, dec.256 = 5.41 ms.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"

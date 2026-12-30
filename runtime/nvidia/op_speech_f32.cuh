@@ -11029,14 +11029,14 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                                         (__nv_bfloat16*)SP_TEN(4), (const float*)SP_TEN(5),
                                         (const float*)SP_TEN(6), (const unsigned*)SP_TEN(7),
                                         in->i[0], in->i[1], in->i[2], in->fj[0].f, in->fj[1].f,
-                                        in->i[5], slice, nblk, in->i[6], in->i[7]);
+                                        in->i[5], slice, nblk, in->i[6], in->i[7], arena);
             break;
         }
         if (in->i[4] == PLOW_SPEECH_ENCDEC_OP_DEC_CROSS_ATTN) {
             sp_encdec_dec_cross_attn_ada((uint8_t*)SP_TEN(0), SP_TEN(1),
                                          (const __nv_bfloat16*)SP_TEN(2), (const float*)SP_TEN(3),
                                          (const unsigned*)SP_TEN(4), in->i[0], in->i[1], in->i[2],
-                                         in->fj[0].f, in->i[5], slice, nblk, in->i[6]);
+                                         in->fj[0].f, in->i[5], slice, nblk, in->i[6], arena);
             break;
         }
         if (in->i[4] == PLOW_SPEECH_ENCDEC_OP_SUB_PACK_FP8) {

@@ -54,13 +54,31 @@ static __device__ __noinline__ void sp_bf16_gemv_ada(
                 return fmaf(f0.x, a.x, fmaf(f0.y, a.y, fmaf(f1.x, a.z, fmaf(f1.y, a.w,
                        fmaf(f2.x, b.x, fmaf(f2.y, b.y, fmaf(f3.x, b.z, f3.y * b.w)))))));
             };
+            const float4* xp = (const float4*)xs;
             unsigned i = lane;
+            for (; i + 224u < k8; i += 256u) {
+                const uint4 q0 = __ldg(r0 + i + 0u);
+                const uint4 q1 = __ldg(r0 + i + 32u);
+                const uint4 q2 = __ldg(r0 + i + 64u);
+                const uint4 q3 = __ldg(r0 + i + 96u);
+                const uint4 q4 = __ldg(r0 + i + 128u);
+                const uint4 q5 = __ldg(r0 + i + 160u);
+                const uint4 q6 = __ldg(r0 + i + 192u);
+                const uint4 q7 = __ldg(r0 + i + 224u);
+                a0 += dot8(q0, xp[(i + 0u) * 2u], xp[(i + 0u) * 2u + 1u]);
+                a1 += dot8(q1, xp[(i + 32u) * 2u], xp[(i + 32u) * 2u + 1u]);
+                a2 += dot8(q2, xp[(i + 64u) * 2u], xp[(i + 64u) * 2u + 1u]);
+                a3 += dot8(q3, xp[(i + 96u) * 2u], xp[(i + 96u) * 2u + 1u]);
+                a0 += dot8(q4, xp[(i + 128u) * 2u], xp[(i + 128u) * 2u + 1u]);
+                a1 += dot8(q5, xp[(i + 160u) * 2u], xp[(i + 160u) * 2u + 1u]);
+                a2 += dot8(q6, xp[(i + 192u) * 2u], xp[(i + 192u) * 2u + 1u]);
+                a3 += dot8(q7, xp[(i + 224u) * 2u], xp[(i + 224u) * 2u + 1u]);
+            }
             for (; i + 96u < k8; i += 128u) {
                 const uint4 q0 = __ldg(r0 + i);
                 const uint4 q1 = __ldg(r0 + i + 32u);
                 const uint4 q2 = __ldg(r0 + i + 64u);
                 const uint4 q3 = __ldg(r0 + i + 96u);
-                const float4* xp = (const float4*)xs;
                 a0 += dot8(q0, xp[(i + 0u) * 2u], xp[(i + 0u) * 2u + 1u]);
                 a1 += dot8(q1, xp[(i + 32u) * 2u], xp[(i + 32u) * 2u + 1u]);
                 a2 += dot8(q2, xp[(i + 64u) * 2u], xp[(i + 64u) * 2u + 1u]);
@@ -68,7 +86,6 @@ static __device__ __noinline__ void sp_bf16_gemv_ada(
             }
             for (; i < k8; i += 32u) {
                 const uint4 q0 = __ldg(r0 + i);
-                const float4* xp = (const float4*)xs;
                 a0 += dot8(q0, xp[i * 2u], xp[i * 2u + 1u]);
             }
             float acc = (a0 + a1) + (a2 + a3);
@@ -1653,13 +1670,12 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
     const unsigned tm = (M + BM - 1u) / BM, tn = (N + BN - 1u) / BN;
     const unsigned ntiles = tm * tn;
     if (nk == 0u || ntiles < 16u) return false;
-    if (ntiles < 32u && nk < 32u) return false; /* keep tiny 256x1024x1024 on m32n32 */
 
     /* Single-wave deterministic Split-K: only when ntiles*splits <= nblk (guaranteed co-resident). */
     unsigned splits = 1u;
     if (nblk <= SP_BF16_SK_MAX_BLKS && ntiles < 96u) {
-        if (ntiles * 4u <= nblk && nk >= 32u) splits = 4u;
-        else if (ntiles * 2u <= nblk && nk >= 16u) splits = 2u;
+        if (ntiles * 4u <= nblk && nk >= 16u) splits = 4u;
+        else if (ntiles * 2u <= nblk && nk >= 8u) splits = 2u;
     }
 
     float* out_ptr = (float*)T[in->t[0]];
@@ -1684,13 +1700,9 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
 #pragma unroll
     for (unsigned i = 0u; i < 4u; i++) swz[i] = sp_ada_swz128(r_base + i * 32u, c16);
 
-    uint64_t da_stage[NS], db_stage[NS];
-#pragma unroll
-    for (unsigned s = 0u; s < NS; s++) {
-        char* as_s = smem + s * STAGE;
-        da_stage[s] = sm90_desc(as_s + wg * (64u * 128u));
-        db_stage[s] = sm90_desc(as_s + A_B);
-    }
+    const uint64_t da_base = sm90_desc(smem + wg * (64u * 128u));
+    const uint64_t db_base = sm90_desc(smem + A_B);
+    constexpr uint64_t STAGE_DESC = (uint64_t)(STAGE >> 4);
 
     auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt, bool full) {
         const unsigned as_u = smem_base + st * STAGE;
@@ -1734,12 +1746,14 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
         for (unsigned p = 0u; p < NS - 1u && p < k_len; p++) issue(p, m0, n0, k_beg + p, full);
         if (k_len >= NS) sp_ada_cp_wait<NS - 2>();
         else sp_ada_cp_wait<0>();
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncthreads();
 
         unsigned st_r = 0u, st_w = 2u;
         for (unsigned kt = 0u; kt < k_len; kt++) {
             const bool has_next = (kt + NS - 1u < k_len);
-            const uint64_t da0 = da_stage[st_r], db0 = db_stage[st_r];
+            const uint64_t st_off_d = (uint64_t)st_r * STAGE_DESC;
+            const uint64_t da0 = da_base + st_off_d, db0 = db_base + st_off_d;
             /* da0/db0 are 1024B-aligned so low 6 bits are 0; |2/|4/|6 avoid 64-bit carry. */
             sm90_wg_fence();
             wgmma_m64n128k16(acc, da0, db0, (kt == 0u) ? 0 : 1);
@@ -1755,6 +1769,7 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
             if (kt + 1u < k_len) {
                 if (has_next) sp_ada_cp_wait<NS - 2>();
                 else sp_ada_cp_wait<0>();
+                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
                 __syncthreads();
             }
             st_r = (st_r + 1u == NS) ? 0u : (st_r + 1u);

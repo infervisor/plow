@@ -1643,6 +1643,9 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
 #if PLOW_SPEECH_ADA_BF16
         if (sp_wg_bf16_gemm(in, T, slice, nblk, arena)) break;
 #endif
+#if PLOW_SPEECH_ADA_ENCDEC
+        if (sp_wg_enc_rel_attn(in, T, slice, nblk, arena)) break;
+#endif
 #endif
         d_speech_f32(in, T, slice, nblk, arena);
         break;
@@ -2559,6 +2562,9 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
         if (sp_wg_conv1d(in, T, slice, nblk)) break;
 #if PLOW_SPEECH_ADA_BF16
         if (sp_wg_bf16_gemm(in, T, slice, nblk, arena)) break;
+#endif
+#if PLOW_SPEECH_ADA_ENCDEC
+        if (sp_wg_enc_rel_attn(in, T, slice, nblk, arena)) break;
 #endif
 #endif
         d_speech_f32(in, T, slice, nblk, arena);
