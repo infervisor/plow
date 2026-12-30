@@ -1,5 +1,5 @@
 //! Leher's ElevenLabs-style wire protocol, using the same speech path as OpenAI requests.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Instant};
 
-use super::serving::{speech, voxcpm_models, SpeechRequest};
+use super::api::SpeechSpec;
+use super::serving::{speech, speech_spec, SpeechRequest};
 use crate::serve::AppState;
 
 pub(crate) fn routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
@@ -35,31 +36,40 @@ async fn ready(state: State<Arc<AppState>>) -> impl IntoResponse {
     (code, Json(json!({"ready":code.is_success()})))
 }
 
-async fn voices() -> Json<Value> {
-    let mut cards = BTreeMap::new();
-    for engine in voxcpm_models().lock().values() {
-        for id in &engine.spec.voices {
-            let card = engine.presets.get(id).map(|p| p.card.clone()).unwrap_or_else(|| {
-                json!({"voice_id":id,"name":id,"category":"synthetic","labels":{"gender":"","languages":""}})
-            });
-            cards.insert(id.clone(), card);
-        }
-    }
-    Json(json!({"voices":cards.into_values().collect::<Vec<_>>()}))
+fn catalog<'a>(
+    state: &'a AppState,
+    params: &HashMap<String, String>,
+) -> impl Iterator<Item = (String, SpeechSpec)> + 'a {
+    // Provider model_id values are advisory. An explicit PlowRT model must match.
+    let model = params
+        .get("model")
+        .or_else(|| {
+            params
+                .get("model_id")
+                .filter(|m| state.model_is_hosted(m) || state.registry.resolve(m).is_some())
+        })
+        .map(|m| state.registry.resolve(m).unwrap_or_else(|| m.clone()));
+    let names = model.map_or_else(|| state.all_hosted_models(), |name| vec![name]);
+    names
+        .into_iter()
+        .filter_map(move |name| speech_spec(state, &name).map(|spec| (name, spec)))
 }
 
-fn model_for(id: &str) -> Result<String, String> {
-    let models = voxcpm_models().lock();
-    let mut matches = models
-        .values()
-        .filter(|m| m.spec.voices.iter().any(|v| v == id));
-    let engine = matches
-        .next()
-        .ok_or_else(|| format!("unknown voice {id:?}"))?;
-    if matches.next().is_some() {
-        return Err("ambiguous voice, use /v1/audio/speech with a model".into());
+async fn voices(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let mut cards = Vec::new();
+    for (model, spec) in catalog(&state, &params) {
+        for id in &spec.voices {
+            let mut card = spec.presets.get(id).map(|p| p.card.clone()).unwrap_or_else(|| {
+                json!({"voice_id":id,"name":id,"category":"synthetic","labels":{"gender":"","languages":spec.languages.join(",")}})
+            });
+            card["model"] = json!(model);
+            cards.push(card);
+        }
     }
-    Ok(engine.name.clone())
+    Json(json!({"voices":cards}))
 }
 
 #[derive(Clone, Copy)]
@@ -182,14 +192,30 @@ impl Input {
 struct Target {
     model: String,
     voice: String,
+    language: Option<String>,
     format: Format,
 }
 
 impl Target {
-    fn new(voice: String, query: &HashMap<String, String>) -> Result<Self, String> {
+    fn resolve(
+        models: impl Iterator<Item = (String, SpeechSpec)>,
+        voice: String,
+        query: &HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let mut matches = models.filter(|(_, spec)| spec.voices.contains(&voice));
+        let (model, spec) = matches
+            .next()
+            .ok_or_else(|| format!("unknown voice {voice:?}"))?;
+        if matches.next().is_some() {
+            return Err("ambiguous voice, select a model with ?model=".into());
+        }
         Ok(Self {
-            model: model_for(&voice)?,
+            model,
             voice,
+            language: query
+                .get("language_code")
+                .filter(|_| !spec.languages.is_empty())
+                .cloned(),
             format: Format::parse(query)?,
         })
     }
@@ -198,6 +224,7 @@ impl Target {
         SpeechRequest {
             model: self.model.clone(),
             voice: self.voice.clone(),
+            language: self.language.clone(),
             input: text,
             response_format: Some("pcm".into()),
             sample_rate: Some(self.format.rate),
@@ -223,7 +250,7 @@ async fn http(
         )
             .into_response()
     };
-    let target = match Target::new(voice, &params) {
+    let target = match Target::resolve(catalog(&state, &params), voice, &params) {
         Ok(t) => t,
         Err(e) => return bad(e),
     };
@@ -283,7 +310,10 @@ async fn ws(
         .max_message_size(1024 * 1024)
         .max_frame_size(1024 * 1024)
         .on_upgrade(move |mut socket| async move {
-            let (target, (auto, idle)) = match (Target::new(voice, &query), connection(&query)) {
+            let (target, (auto, idle)) = match (
+                Target::resolve(catalog(&state, &query), voice, &query),
+                connection(&query),
+            ) {
                 (Ok(t), Ok(opts)) => (t, opts),
                 (Err(e), _) | (_, Err(e)) => {
                     close(&mut socket, 1008, e).await;
@@ -589,12 +619,14 @@ async fn session(
             }
             Ok(received) => {
                 let raw = match received {
-                    Some(Ok(Message::Text(raw))) => raw.into_bytes(),
-                    Some(Ok(Message::Binary(raw))) => raw,
+                    Some(Ok(Message::Text(raw))) => raw,
+                    Some(Ok(Message::Binary(_))) => {
+                        return policy("binary messages are not supported")
+                    }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => return normal(),
                 };
-                let Ok(msg) = serde_json::from_slice::<Input>(&raw) else {
+                let Ok(msg) = serde_json::from_str::<Input>(&raw) else {
                     return policy("bad message");
                 };
                 if let Err(e) = msg.validate(multi) {
@@ -669,6 +701,11 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::tokenizer::ByteTokenizer;
+    use crate::tts::serving::{host_packet_model, PacketSpeech, SpeechChunks};
+    use crate::tts::{tests as fixtures, SpeechContract};
+    use axum::http::Request;
+    use tower::ServiceExt;
 
     fn valid(input: Value, multi: bool) -> bool {
         serde_json::from_value::<Input>(input).is_ok_and(|msg| msg.validate(multi).is_ok())
@@ -724,6 +761,7 @@ mod tests {
         let target = Target {
             model: "voxcpm2".into(),
             voice: "demo".into(),
+            language: None,
             format,
         };
         let req = target.request("hello".into(), Some(0.9), true);
@@ -805,5 +843,283 @@ mod tests {
         drop(ctx);
         tokio::task::yield_now().await;
         assert!(handle.is_finished());
+    }
+
+    struct Fixture(SpeechSpec, f32);
+
+    impl PacketSpeech for Fixture {
+        fn spec(&self) -> &SpeechSpec {
+            &self.0
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn clone_input(&self) -> Option<(u32, usize)> {
+            self.0.voice_cloning.then_some((16000, 16000))
+        }
+        fn segment_chars(&self) -> usize {
+            128
+        }
+        fn synthesize(
+            &self,
+            _: String,
+            checked: &crate::tts::api::Checked,
+            reference: Option<&[f32]>,
+            _: u64,
+        ) -> Result<SpeechChunks, String> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            assert_eq!(reference.is_some(), self.0.voice_cloning);
+            if let Some(samples) = reference {
+                assert_eq!(samples.len(), 1600);
+            } else {
+                assert_eq!(checked.language.as_deref(), Some("fr"));
+            }
+            tx.send(Ok(vec![self.1; 2400])).unwrap();
+            Ok(rx)
+        }
+    }
+
+    fn state() -> Arc<AppState> {
+        Arc::new(AppState::new(
+            crate::orch::Registry::new(),
+            Arc::new(
+                crate::exec::ExecutorSet::bringup(Arc::new(crate::device::cpu::CpuBackend::new(1)))
+                    .unwrap(),
+            ),
+        ))
+    }
+
+    fn native() -> SpeechSpec {
+        let mut packet = fixtures::pipeline();
+        packet
+            .strings
+            .insert("prompt.voices".into(), "shared\nsolo".into());
+        packet
+            .strings
+            .insert("prompt.languages".into(), "en\nfr".into());
+        SpeechContract::from_pipeline(&packet)
+            .unwrap()
+            .spec(&ByteTokenizer)
+    }
+
+    async fn call(router: &Router, path: &str, data: Option<Value>, status: StatusCode) -> Bytes {
+        let req = match data {
+            Some(data) => Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap(),
+            None => Request::get(path).body(Body::empty()).unwrap(),
+        };
+        let r = router.clone().oneshot(req).await.unwrap();
+        let code = r.status();
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(code, status, "{path}: {:?}", &body[..body.len().min(140)]);
+        body
+    }
+
+    async fn get_json(router: &Router, path: &str) -> Value {
+        serde_json::from_slice(&call(router, path, None, StatusCode::OK).await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn speech_routes_follow_the_registry_and_ignore_non_speech_models() {
+        let dir =
+            std::env::temp_dir().join(format!("plow-speech-discovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = state();
+        let app = crate::serve::app(state.clone());
+        assert_eq!(get_json(&app, "/v1/voices").await, json!({"voices":[]}));
+        std::fs::write(
+            dir.join("weights.json"),
+            r#"{"network":"test","gpu":"cpu","num_gpus":1,"parallel":"none","weight_shared":false,"buckets":[]}"#,
+        ).unwrap();
+        state.registry.load(&dir, Some("chat".into())).unwrap();
+        let mut packet = fixtures::pipeline();
+        packet
+            .strings
+            .insert("prompt.voices".into(), "river\tspeaker_0".into());
+        fixtures::write_packet(&dir.join("model.pkt"), packet);
+        state.registry.load(&dir, Some("speech".into())).unwrap();
+        state.registry.add_alias("alias".into(), "speech").unwrap();
+        let voices = get_json(&app, "/v1/voices").await;
+        assert_eq!(voices["voices"].as_array().unwrap().len(), 1);
+        assert_eq!(voices["voices"][0]["voice_id"], "river");
+        assert_eq!(voices["voices"][0]["model"], "speech");
+        assert_eq!(get_json(&app, "/v1/voices?model=alias").await, voices);
+        assert_eq!(
+            get_json(&app, "/v1/voices?model=chat").await,
+            json!({"voices":[]})
+        );
+        assert_eq!(
+            get_json(&app, "/v1/models/speech").await["x_plow_speech"]["voices"],
+            json!(["river"])
+        );
+        assert_eq!(get_json(&app, "/healthz").await, json!({"ok":true}));
+        state.registry.unload("speech").unwrap();
+        assert_eq!(get_json(&app, "/v1/voices").await, json!({"voices":[]}));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_packet_http_and_websocket_share_voice_and_model_selection() {
+        use futures::SinkExt;
+        use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
+        let host = state();
+        let app = crate::serve::app(host.clone());
+        let isolated = crate::serve::app(state());
+        host_packet_model(&host, "one".into(), Arc::new(Fixture(native(), 0.25))).unwrap();
+        let mut second = native();
+        second.narrow_voices(&["shared".into()]);
+        host_packet_model(&host, "two".into(), Arc::new(Fixture(second, -0.25))).unwrap();
+        assert!(host_packet_model(&host, "two".into(), Arc::new(Fixture(native(), 0.5))).is_err());
+        assert_eq!(
+            get_json(&isolated, "/v1/voices").await,
+            json!({"voices":[]})
+        );
+        assert_eq!(
+            get_json(&app, "/v1/voices").await["voices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            get_json(&app, "/v1/voices?model=two").await["voices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        for url in [
+            "/v1/text-to-speech/shared",
+            "/v1/text-to-speech/solo?model=two",
+            "/v1/text-to-speech/solo?model=missing",
+        ] {
+            call(
+                &app,
+                url,
+                Some(json!({"text":"hello"})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await;
+        }
+        let openai = json!({
+            "model":"one","input":"hello","language":"fr","voice":"shared","response_format":"pcm"
+        });
+        let bytes = call(&app, "/v1/audio/speech", Some(openai), StatusCode::OK).await;
+        assert_eq!(bytes.len(), 4800);
+        let alt = call(
+            &app,
+            "/v1/text-to-speech/shared/stream?model=one&language_code=fr&output_format=pcm_24000",
+            Some(json!({"text":"hello"})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(bytes, alt);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url=format!("ws://{addr}/v1/text-to-speech/shared/stream-input?model_id=two&language_code=fr&output_format=pcm_24000");
+        let (mut socket, _) = connect_async(url).await.unwrap();
+        for text in ["hello", ""] {
+            socket
+                .send(Frame::Text(json!({"text":text}).to_string()))
+                .await
+                .unwrap();
+        }
+        let mut audio = Vec::new();
+        loop {
+            let frame = timeout(Duration::from_secs(3), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if msg["isFinal"] == true {
+                break;
+            }
+            audio.extend(STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap());
+        }
+        assert_eq!(audio.len(), bytes.len());
+        assert_eq!(i16::from_le_bytes([audio[0], audio[1]]), -8192);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn conditioned_packet_uses_its_encoder_and_presets_on_both_routes() {
+        let root =
+            std::env::temp_dir().join(format!("plow-conditioned-voices-{}", std::process::id()));
+        let dir = root.join("voices");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut catalog = json!([{
+            "voice_id":"guest","name":"Guest","category":"test","gender":"","languages":["en"],"gain_db":6.0
+        }]);
+        std::fs::write(dir.join("catalog.json"), catalog.to_string()).unwrap();
+        let mut wav = crate::tts::wav_header(24000, 4800);
+        crate::tts::pcm16(&[0.25; 2400], &mut wav);
+        std::fs::write(dir.join("guest.wav"), wav).unwrap();
+        assert!(native().bind_voices(&root, None).is_err());
+        let mut spec = SpeechContract::from_pipeline(&fixtures::conditioned_pipeline())
+            .unwrap()
+            .spec(&ByteTokenizer);
+        assert!(spec.bind_voices(&root, Some((16000, 100))).is_err());
+        spec.bind_voices(&root, Some((16000, 16000))).unwrap();
+        let state = state();
+        host_packet_model(&state, "conditioned".into(), Arc::new(Fixture(spec, 0.25))).unwrap();
+        let app = crate::serve::app(state);
+        let openai =
+            json!({"model":"conditioned","voice":"guest","input":"hello","response_format":"pcm"});
+        let bytes = call(
+            &app,
+            "/v1/audio/speech",
+            Some(openai.clone()),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            get_json(&app, "/v1/voices").await["voices"][0]["name"],
+            "Guest"
+        );
+        assert!(i16::from_le_bytes([bytes[0], bytes[1]]) > 16000);
+        let alt = call(
+            &app,
+            "/v1/text-to-speech/guest?output_format=pcm_24000",
+            Some(json!({"text":"hello"})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(bytes, alt);
+        let mut both = openai;
+        both["ref_audio"] = json!("AAAA");
+        call(
+            &app,
+            "/v1/audio/speech",
+            Some(both),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let mut paired = native();
+        paired.voice_cloning = true;
+        paired.clone_transcript = true;
+        paired.clone_audio_only = false;
+        assert!(paired.bind_voices(&root, Some((16000, 16000))).is_err());
+        catalog[0]["ref_text"] = json!("reference transcript");
+        std::fs::write(dir.join("catalog.json"), catalog.to_string()).unwrap();
+        paired.bind_voices(&root, Some((16000, 16000))).unwrap();
+        let checked = paired
+            .check(&SpeechRequest {
+                input: "hello".into(),
+                voice: "guest".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(checked.ref_text.as_deref(), Some("reference transcript"));
+        let mut unsupported = native();
+        unsupported.voice_cloning = true;
+        unsupported.clone_transcript = false;
+        assert!(unsupported
+            .bind_voices(&root, Some((16000, 16000)))
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

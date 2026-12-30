@@ -530,6 +530,9 @@ pub(crate) fn reference_logits_row(prompt: &[u32], out: &[u32], row: &mut [f32])
 /// Shared server state. `Arc`-wrapped for axum handlers.
 pub struct AppState {
     pub registry: Registry,
+    #[cfg(feature = "cuda")]
+    pub(crate) speech_packets:
+        RwLock<FxHashMap<String, Arc<dyn crate::tts::serving::PacketSpeech>>>,
     pub execset: Arc<ExecutorSet>,
     pub metrics: Arc<Metrics>,
     model_metrics: RwLock<FxHashMap<String, Arc<Metrics>>>,
@@ -662,6 +665,8 @@ impl AppState {
         let _ = crate::obs::serving::started_at_unix_ms();
         AppState {
             registry,
+            #[cfg(feature = "cuda")]
+            speech_packets: Default::default(),
             execset,
             metrics: Arc::new(Metrics::default()),
             model_metrics: RwLock::new(FxHashMap::default()),
@@ -1380,7 +1385,7 @@ impl AppState {
         #[cfg(feature = "cuda")]
         {
             names.extend(crate::asr::serving::packet_model_names());
-            names.extend(crate::tts::serving::voxcpm_model_names());
+            names.extend(crate::tts::serving::packet_model_names(self));
         }
         names.sort();
         names.dedup();
@@ -1389,7 +1394,7 @@ impl AppState {
 
     /// True if `slug` names any model hosted by this server (registry or standalone packet engine).
     pub fn model_is_hosted(&self, slug: &str) -> bool {
-        self.registry.contains(slug) || packet_model(slug)
+        self.registry.contains(slug) || packet_model(self, slug)
     }
 
     /// Resolve configured `PLOW_STANDBY_MODELS` / `--standby-model` aliases against hosted models
@@ -1701,18 +1706,7 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub fn app(state: Arc<AppState>) -> Router {
     let router = Router::new();
     #[cfg(feature = "cuda")]
-    let router = router
-        .route(
-            "/v1/audio/speech",
-            post(crate::tts::serving::speech).get(crate::tts::serving::ws_speech),
-        )
-        .route("/v1/tts/stream", get(crate::tts::serving::ws_speech));
-    #[cfg(feature = "cuda")]
-    let router = if crate::tts::serving::voxcpm_model_names().is_empty() {
-        router
-    } else {
-        crate::tts::leher::routes(router)
-    };
+    let router = crate::tts::serving::routes(router);
     let router = router
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/requests/:id/reasoning_end", post(chat::reasoning_end))
@@ -1766,9 +1760,9 @@ async fn trace_handler(
 
 async fn health_probe(state: axum::extract::State<Arc<AppState>>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let (code, text) = healthz(state).await;
+    let (code, text) = healthz(state.clone()).await;
     #[cfg(feature = "cuda")]
-    if !crate::tts::serving::voxcpm_model_names().is_empty() {
+    if crate::tts::serving::has_speech(&state) {
         return (
             code,
             axum::Json(serde_json::json!({"ok":code.is_success()})),
@@ -1831,7 +1825,7 @@ pub fn dead_engines(state: &AppState) -> (Vec<String>, Vec<String>) {
     let dead = [
         dead,
         crate::asr::serving::dead_encoders(),
-        crate::tts::serving::voxcpm_dead(),
+        crate::tts::serving::dead_packet_models(state),
     ]
     .concat();
     // A DP model with a live rank still serves: report the dead ranks, answer 200.
@@ -2046,17 +2040,15 @@ fn dead_rank(m: &Metrics) -> bool {
     m.engine_dead.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn packet_model(slug: &str) -> bool {
+fn packet_model(state: &AppState, slug: &str) -> bool {
     #[cfg(feature = "cuda")]
     return crate::asr::serving::packet_model_names()
         .iter()
         .any(|n| n == slug)
-        || crate::tts::serving::voxcpm_model_names()
-            .iter()
-            .any(|n| n == slug);
+        || state.speech_packets.read().contains_key(slug);
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = slug;
+        let _ = (state, slug);
         false
     }
 }
@@ -2092,7 +2084,8 @@ fn metrics_models(state: &AppState) -> Vec<(String, Arc<Metrics>, bool)> {
             (
                 slug.clone(),
                 Arc::clone(m),
-                (state.mux(slug).is_some() && state.residency(slug).admits() || packet_model(slug))
+                (state.mux(slug).is_some() && state.residency(slug).admits()
+                    || packet_model(state, slug))
                     && !state.is_standby(slug),
             )
         })

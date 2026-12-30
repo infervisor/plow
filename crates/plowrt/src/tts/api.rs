@@ -20,6 +20,7 @@ pub const MAX_OUT_RATE: u32 = crate::asr::frontend::MAX_INPUT_RATE;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeechSpec {
+    pub(super) presets: super::presets::Catalog,
     pub tags: Option<std::sync::Arc<plow_asset::speech_tags::SpeechTags>>,
     /// Sorted.
     pub voices: Vec<String>,
@@ -86,6 +87,7 @@ pub struct Sampling {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checked {
+    pub(super) preset: Option<std::sync::Arc<super::presets::Preset>>,
     pub wav: bool,
     /// The reply's sample rate: the request's, else the model's own.
     pub sample_rate: u32,
@@ -272,7 +274,8 @@ impl SpeechSpec {
             && !self.voices.iter().any(|v| v == req_voice_raw)
         {
             self.voices
-                .first()
+                .iter()
+                .find(|v| !self.presets.contains_key(*v))
                 .cloned()
                 .unwrap_or_else(|| req_voice_raw.to_owned())
         } else if self.voices.iter().any(|v| v == req_voice_raw) {
@@ -312,8 +315,20 @@ impl SpeechSpec {
                 ("prompt_text", &req.prompt_text),
             ],
         )?;
-        let external_voice = self.voices.is_empty() && self.voice_cloning;
-        if external_voice && req_ref_audio.is_none() {
+        let external_voice =
+            self.voice_cloning && self.voices.iter().all(|v| self.presets.contains_key(v));
+        let preset = self.presets.get(&voice);
+        if preset.is_some() && (req_ref_audio.is_some() || req_ref_text.is_some()) {
+            return Err(invalid(
+                "use either a named voice or a reference",
+                if req_ref_audio.is_some() {
+                    "ref_audio"
+                } else {
+                    "ref_text"
+                },
+            ));
+        }
+        if external_voice && req_ref_audio.is_none() && preset.is_none() {
             return Err(invalid(
                 "this model requires `ref_audio` to condition its voice",
                 "ref_audio",
@@ -569,7 +584,10 @@ impl SpeechSpec {
             language,
             instructions: req_instructions.map(|(s, _)| s.to_owned()),
             ref_audio: req_ref_audio.map(|(s, _)| s.to_owned()),
-            ref_text: req_ref_text.map(|(s, _)| s.to_owned()),
+            preset: preset.cloned(),
+            ref_text: req_ref_text
+                .map(|(s, _)| s.to_owned())
+                .or_else(|| preset.and_then(|p| p.transcript.clone())),
             sampling: Sampling {
                 temperature: req.temperature.or(self.temperature).unwrap_or(0.0),
                 top_p: req.top_p.or(self.top_p).unwrap_or(1.0),
@@ -759,6 +777,7 @@ mod tests {
 
     fn spec(languages: &[&str]) -> SpeechSpec {
         SpeechSpec {
+            presets: Default::default(),
             tags: None,
             voices: vec!["a".into(), "b".into()],
             languages: languages.iter().map(|s| s.to_string()).collect(),
@@ -1128,6 +1147,7 @@ mod tests {
     #[test]
     fn model_specific_settings_and_native_aliases_are_honoured_or_rejected() {
         let vox = SpeechSpec {
+            presets: Default::default(),
             tags: None,
             voices: vec!["default".into()],
             languages: Vec::new(),

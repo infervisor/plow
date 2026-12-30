@@ -45,11 +45,19 @@ curl -fsS http://localhost:8110/v1/audio/speech \
 PlowRT also supports `stream: true` for chunked HTTP audio and `/v1/tts/stream`
 for binary WebSocket audio. These use the same request fields.
 
-### VoxCPM2 presets
+### Packet voices and optional presets
 
-With a reference encoder, place an optional `voices/catalog.json` under the asset
-directory and a matching `voices/{voice_id}.wav` beside it for each entry.
-Use approved clips up to 30 seconds long. The server loads them at startup.
+The serving pipeline obtains native voices from the packet's prompt tables,
+declared voice names or tokenizer. Both speech frontends use the resulting
+`SpeechSpec` and honor `--tts-voice`. A reference-only packet needs a preset
+for voice-ID requests. It can also receive inline audio through the OpenAI API.
+
+For packets with a reference encoder, optionally place `voices/catalog.json`
+under the asset directory and a matching `voices/{voice_id}.wav` beside it for
+each entry. Use approved clips within the encoder's input limit and at most
+30 seconds long. The server resamples them at binding time to the encoder's
+declared input rate. Add `ref_text` to an entry when the packet requires a
+transcript. A packet without transcript support rejects that field.
 
 ```json
 [
@@ -58,15 +66,22 @@ Use approved clips up to 30 seconds long. The server loads them at startup.
 ```
 
 IDs start with a lowercase ASCII letter or digit and can also contain `-` or `_`.
-They have a 64-byte limit. The server reserves `default` for unconditioned speech.
-Gain is optional and ranges from −12 to +12 dB. Choose either a preset or
-`ref_audio` for each request. Both frontends honor the model's voice list.
+They have a 64-byte limit. Presets cannot shadow a native voice or use the
+reserved ID `default`. Gain is optional and ranges from −12 to +12 dB.
+Choose either a preset or inline reference audio for each request.
 
 ### Leher-compatible clients
 
-When VoxCPM2 is loaded, a second frontend translates voice-based requests into
-the same speech pipeline. `GET /v1/voices` lists IDs and display labels.
-Use a voice unique to one model, or select the model explicitly via the OpenAI route.
+The voice-based HTTP and WebSocket routes use the same speech pipeline as
+`/v1/audio/speech`. `GET /v1/voices` lists each voice with its canonical
+`model` and display labels. Append `?model=<slug>` to the list or synthesis
+URL to select a model. Registry aliases resolve to their canonical model.
+If two models share a voice ID, specify the model to avoid an ambiguity error.
+An explicit unknown `model` never falls back to another model.
+
+For existing clients, `model_id` also selects a known local model. Other provider
+IDs are ignored. `language_code` is forwarded when a packet supports language
+selection. The packet validates the language against its advertised list.
 
 | Route under `/v1/text-to-speech/{voice_id}` | Input and response |
 | --- | --- |
@@ -98,4 +113,4 @@ Invalid messages close the connection with code 1008.
 
 Set `voice_settings.speed` between 0.7 and 1.2 when opening a context.
 The frontend accepts stability, style, similarity and speaker boost for client
-compatibility. They have no effect on VoxCPM2 synthesis.
+compatibility. They have no effect on synthesis.

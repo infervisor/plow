@@ -208,101 +208,92 @@ fn guided_models() -> &'static Bound<super::guided_speech::GuidedSpeech> {
     M.get_or_init(Default::default)
 }
 
-/// Standalone packet TTS models (`tts.voxcpm.v1`) hosted by name alongside the registry.
-pub(super) fn voxcpm_models() -> &'static Mutex<HashMap<String, Arc<super::voxcpm::VoxCpmEngine>>> {
-    static M: OnceLock<Mutex<HashMap<String, Arc<super::voxcpm::VoxCpmEngine>>>> = OnceLock::new();
-    M.get_or_init(Default::default)
+pub type SpeechChunks = tokio::sync::mpsc::UnboundedReceiver<Result<Vec<f32>, String>>;
+
+/// Standalone speech packets emit mono samples at the rate in their speech spec.
+pub trait PacketSpeech: Send + Sync {
+    fn spec(&self) -> &SpeechSpec;
+    fn is_dead(&self) -> bool;
+    fn clone_input(&self) -> Option<(u32, usize)>;
+    fn segment_chars(&self) -> usize;
+    fn synthesize(
+        &self,
+        text: String,
+        checked: &Checked,
+        reference: Option<&[f32]>,
+        seed: u64,
+    ) -> Result<SpeechChunks, String>;
 }
 
-pub fn host_voxcpm_model(name: String, engine: Arc<super::voxcpm::VoxCpmEngine>) {
-    voxcpm_models().lock().insert(name, engine);
+pub fn host_packet_model(
+    state: &AppState,
+    name: String,
+    engine: Arc<dyn PacketSpeech>,
+) -> Result<(), String> {
+    let mut packets = state.speech_packets.write();
+    if packets.contains_key(&name)
+        || state.registry.contains(&name)
+        || state.registry.resolve(&name).is_some()
+        || crate::asr::serving::packet_model_names().contains(&name)
+    {
+        return Err(format!("model {name:?} is already registered"));
+    }
+    packets.insert(name, engine);
+    Ok(())
 }
 
-pub fn voxcpm_model_names() -> Vec<String> {
-    let mut names: Vec<String> = voxcpm_models().lock().keys().cloned().collect();
+pub(crate) fn packet_model_names(state: &AppState) -> Vec<String> {
+    let mut names: Vec<String> = state.speech_packets.read().keys().cloned().collect();
     names.sort_unstable();
     names
 }
 
-pub fn voxcpm_spec(name: &str) -> Option<SpeechSpec> {
-    voxcpm_models().lock().get(name).map(|e| e.spec.clone())
-}
-
-pub fn voxcpm_dead() -> Vec<String> {
-    voxcpm_models()
-        .lock()
+pub(crate) fn dead_packet_models(state: &AppState) -> Vec<String> {
+    state
+        .speech_packets
+        .read()
         .iter()
         .filter(|(_, e)| e.is_dead())
         .map(|(n, _)| n.clone())
         .collect()
 }
 
-async fn speech_on_voxcpm(
-    engine: Arc<super::voxcpm::VoxCpmEngine>,
+async fn speech_on_packet(
+    engine: Arc<dyn PacketSpeech>,
     req: SpeechRequest,
     t_arrive: Instant,
     in_flight: InFlight,
 ) -> Response {
-    let checked = match engine.spec.check(&req) {
+    let checked = match engine.spec().check(&req) {
         Ok(c) => c,
         Err(e) => return bad(e.message, e.param),
     };
-    let mut out_pcm = match super::OutPcm::new(
-        engine.spec.sample_rate,
-        checked.sample_rate,
-        checked.speed,
-        checked.wav,
-    ) {
+    let mut out_pcm = match super::OutPcm::for_request(engine.spec().sample_rate, &checked) {
         Ok(o) => o,
         Err(e) => return bad(e, "sample_rate"),
     };
-    let preset = engine.presets.get(&checked.voice);
-    if preset.is_some() && checked.ref_audio.is_some() {
-        return bad("use either a named voice or reference audio", "ref_audio");
-    }
-    let gain = preset.map_or(1.0, |v| v.gain);
-    let ref_pcm = match (&checked.ref_audio, engine.clone_input()) {
-        (Some(audio), Some((rate, max))) => match reference_pcm(audio, rate, max) {
+    let ref_pcm = match (checked.reference(), engine.clone_input()) {
+        (Some(audio), Some((rate, max))) => match audio.pcm(rate, max) {
             Ok(p) => Some(p),
             Err((msg, param)) => return bad(msg, param),
         },
-        (Some(_), None) => return bad(
-            "this VoxCPM2 bundle lacks the 16 kHz AudioVAE encoder; rebuild with voxcpm2_prep.py",
-            "ref_audio",
-        ),
-        (None, _) => preset.map(|v| v.pcm.clone()),
+        (Some(_), None) => return bad("this speech packet has no reference encoder", "ref_audio"),
+        (None, _) => None,
     };
-    let cfg_value = checked
-        .sampling
-        .cfg_weight
-        .or(engine.spec.cfg_weight)
-        .unwrap_or(2.0);
-    let inference_timesteps = checked.sampling.inference_timesteps.unwrap_or(10);
-    let min_len = checked.sampling.min_tokens.unwrap_or(2);
-    let max_len = checked
-        .sampling
-        .max_tokens
-        .unwrap_or(engine.spec.max_tokens);
-    let segs: Vec<String> = super::segments(&req.input, 400)
+    let segs: Vec<String> = super::segments(&req.input, engine.segment_chars())
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let instructions = checked.instructions.clone();
-    let ref_text = checked.ref_text.clone();
-    let seed = checked.seed;
-    let make_req = move |k: usize, text: String| super::voxcpm::VoxCpmRequest {
-        text,
-        instructions: instructions.clone(),
-        ref_pcm: ref_pcm.clone(),
-        ref_text: ref_text.clone(),
-        cfg_value,
-        inference_timesteps,
-        seed: seed.wrapping_add(k as u64),
-        min_len,
-        max_len,
+    let sr = engine.spec().sample_rate;
+    let submit = move |k: usize, text: String| {
+        engine.synthesize(
+            text,
+            &checked,
+            ref_pcm.as_deref(),
+            checked.seed.wrapping_add(k as u64),
+        )
     };
-
-    let first_rx = match engine.submit(make_req(0, segs[0].clone())) {
+    let first_rx = match submit(0, segs[0].clone()) {
         Ok(rx) => rx,
         Err(e) => return bad(e, "input"),
     };
@@ -311,7 +302,6 @@ async fn speech_on_voxcpm(
         let wav = out_pcm.header(0xFFFF_FFFF);
         let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
         let (head_tx, head_rx) = tokio::sync::oneshot::channel();
-        let sr = engine.spec.sample_rate;
         tokio::spawn(async move {
             let mut head_tx = Some(head_tx);
             let mut joiner = super::Joins::new(sr);
@@ -319,7 +309,7 @@ async fn speech_on_voxcpm(
             let mut pcm_rx = first_rx;
             for (k, seg) in segs.into_iter().enumerate() {
                 if k > 0 {
-                    pcm_rx = match engine.submit(make_req(k, seg)) {
+                    pcm_rx = match submit(k, seg) {
                         Ok(rx) => rx,
                         Err(e) => {
                             let _ = out_tx.send(Err(std::io::Error::other(e))).await;
@@ -337,8 +327,7 @@ async fn speech_on_voxcpm(
                         },
                     };
                     match item {
-                        Ok(mut pcm) => {
-                            super::presets::apply_gain(&mut pcm, gain);
+                        Ok(pcm) => {
                             let fresh = if multi {
                                 let mut v = Vec::with_capacity(pcm.len());
                                 joiner.push(&pcm, f64::INFINITY, &mut v);
@@ -384,12 +373,12 @@ async fn speech_on_voxcpm(
     }
 
     let mut all_pcm = Vec::new();
-    let mut joiner = super::Joins::new(engine.spec.sample_rate);
+    let mut joiner = super::Joins::new(sr);
     let multi = segs.len() > 1;
     let mut pcm_rx = first_rx;
     for (k, seg) in segs.into_iter().enumerate() {
         if k > 0 {
-            pcm_rx = match engine.submit(make_req(k, seg)) {
+            pcm_rx = match submit(k, seg) {
                 Ok(rx) => rx,
                 Err(e) => return server_error(e),
             };
@@ -409,7 +398,6 @@ async fn speech_on_voxcpm(
         }
     }
     let elapsed_ms = t_arrive.elapsed().as_secs_f64() * 1000.0;
-    super::presets::apply_gain(&mut all_pcm, gain);
     whole_response(&mut out_pcm, &all_pcm, elapsed_ms)
 }
 
@@ -460,17 +448,38 @@ pub fn bind(state: &AppState, slug: &str) -> Result<(), String> {
     let credit = state.downstream(slug);
     let bound = guided_model(&bundle.dir, credit, buckets, device).and_then(|g| match g {
         Some(_) => Ok(()),
-        None => speech_model(&bundle.dir, state.downstream(slug), buckets, device).map(drop),
+        None => speech_model(
+            &bundle.dir,
+            &**bundle.tokenizer(),
+            state.downstream(slug),
+            buckets,
+            device,
+        )
+        .map(drop),
     });
     bound.map_err(|e| format!("{slug}: speech pipeline failed to bind: {e}"))
 }
 
 /// `slug` has a bound speech pipeline (a TTS model): its catalogue card lists `audio/speech`.
 pub fn serves_speech(state: &AppState, slug: &str) -> bool {
-    let Ok(bundle) = state.registry.get(slug) else {
-        return false;
-    };
-    bundle.is_speech()
+    state
+        .registry
+        .get(slug)
+        .is_ok_and(|bundle| bundle.is_speech())
+        || state.speech_packets.read().contains_key(slug)
+}
+
+pub(crate) fn has_speech(state: &AppState) -> bool {
+    !state.speech_packets.read().is_empty() || state.registry.has_speech()
+}
+
+pub(crate) fn routes(router: axum::Router<Arc<AppState>>) -> axum::Router<Arc<AppState>> {
+    use axum::routing::{get, post};
+    super::leher::routes(
+        router
+            .route("/v1/audio/speech", post(speech).get(ws_speech))
+            .route("/v1/tts/stream", get(ws_speech)),
+    )
 }
 
 enum Pipeline {
@@ -497,6 +506,7 @@ fn bound_pipeline(dir: &Path, device: u8) -> Option<Pipeline> {
 /// Bind `dir`'s pipeline on `device` now (unmanaged serve: on first use).
 fn bind_pipeline(
     dir: &Path,
+    tok: &dyn crate::text::tokenizer::Tokenize,
     credit: Arc<crate::sched::admission::DownstreamCredit>,
     buckets: &Arc<crate::obs::bucket::BucketDemand>,
     device: u8,
@@ -504,7 +514,7 @@ fn bind_pipeline(
     if let Some(g) = guided_model(dir, Arc::clone(&credit), buckets, device)? {
         return Ok(Pipeline::Guided(g));
     }
-    Ok(match speech_model(dir, credit, buckets, device)? {
+    Ok(match speech_model(dir, tok, credit, buckets, device)? {
         Some(m) => Pipeline::Speech(m),
         None => Pipeline::None,
     })
@@ -512,11 +522,17 @@ fn bind_pipeline(
 
 /// `slug`'s [`SpeechSpec`] when it serves speech (its `/v1/models` card).
 pub fn speech_spec(state: &AppState, slug: &str) -> Option<SpeechSpec> {
+    if let Some(engine) = state.speech_packets.read().get(slug) {
+        return Some(engine.spec().clone());
+    }
     let bundle = state.registry.get(slug).ok()?;
+    if !bundle.is_speech() {
+        return None;
+    }
     if let Some(pipe) = bound_pipeline(&bundle.dir, state.ordinal_of(slug)) {
         return match pipe {
             Pipeline::Guided(g) => Some(g.spec.clone()),
-            Pipeline::Speech(m) => Some(m.spec(&**bundle.tokenizer()).clone()),
+            Pipeline::Speech(m) => Some(m.spec.clone()),
             Pipeline::None => None,
         };
     }
@@ -570,10 +586,10 @@ async fn speech_on_guided(
     req.instructions = rendered.instructions;
     let lang = checked.language.clone();
     let exaggeration = checked.sampling.exaggeration.unwrap_or(0.5);
-    let voice = match (&checked.ref_audio, w.clone_input()) {
+    let voice = match (checked.reference(), w.clone_input()) {
         (None, _) => super::guided_speech::Voice::Named(checked.voice.clone()),
         (Some(audio), Some((rate, max))) => {
-            let pcm = match reference_pcm(audio, rate, max) {
+            let pcm = match audio.pcm(rate, max) {
                 Ok(p) => p,
                 Err((msg, param)) => return bad(msg, param),
             };
@@ -594,12 +610,7 @@ async fn speech_on_guided(
         session: None,
         ..ids.clone()
     };
-    let mut out_pcm = match super::OutPcm::new(
-        w.sample_rate,
-        checked.sample_rate,
-        checked.speed,
-        checked.wav,
-    ) {
+    let mut out_pcm = match super::OutPcm::for_request(w.sample_rate, &checked) {
         Ok(o) => o,
         Err(e) => return server_error(e),
     };
@@ -958,7 +969,7 @@ pub struct SpeechModel {
     /// The contract's reference encoder (voice cloning).
     ref_encoder: Option<Arc<super::ref_encoder::RefEncoder>>,
     realtime: Arc<super::realtime::RealTime>,
-    spec: OnceLock<SpeechSpec>,
+    spec: SpeechSpec,
     /// Maya 2's cloned-speaker conditioning (`spk` / `icl_spk`), when the bundle carries it.
     speaker: Option<Arc<Maya2Speaker>>,
     /// Running frame period of this model's stateful streams, microseconds (0: none measured).
@@ -1085,11 +1096,6 @@ impl SpeechModel {
     fn observe_frame_period(&self, seconds: f64) {
         self.frame_period.observe(seconds, FramePeriod::now_ms());
     }
-
-    /// The model's [`SpeechSpec`] (its voices may come from the tokenizer: built once).
-    pub fn spec(&self, tok: &dyn crate::text::tokenizer::Tokenize) -> &SpeechSpec {
-        self.spec.get_or_init(|| self.contract.spec(tok))
-    }
 }
 
 /// Speech models by asset directory and device, bound on first use.
@@ -1099,8 +1105,9 @@ fn speech_models() -> &'static Bound<SpeechModel> {
 }
 
 /// `credit` is the serving model's downstream credit; the codec's backlog gates its admission.
-pub fn speech_model(
+fn speech_model(
     assets: &Path,
+    tok: &dyn crate::text::tokenizer::Tokenize,
     credit: Arc<crate::sched::admission::DownstreamCredit>,
     buckets: &Arc<crate::obs::bucket::BucketDemand>,
     device: u8,
@@ -1179,13 +1186,23 @@ pub fn speech_model(
                 .as_ref()
                 .and_then(|_| Maya2Speaker::load(assets))
                 .map(Arc::new);
+            let mut spec = contract.packet_spec(tok);
+            if contract.conditioning.is_none() && speaker.is_none() {
+                spec.clone_audio_only = false;
+            }
+            spec.bind_voices(
+                assets,
+                ref_encoder
+                    .as_ref()
+                    .map(|e| (e.sample_rate, e.max_samples())),
+            )?;
             Some(Arc::new(SpeechModel {
                 contract,
                 codec,
                 encoder,
                 ref_encoder,
                 realtime,
-                spec: OnceLock::new(),
+                spec,
                 speaker,
                 frame_period: Default::default(),
             }))
@@ -1475,8 +1492,8 @@ async fn speech_with(
     };
     let t_arrive = Instant::now();
     crate::obs::ttft::reset();
-    let voxcpm_engine = voxcpm_models().lock().get(&req.model).cloned();
-    if let Some(engine) = voxcpm_engine {
+    let packet_engine = state.speech_packets.read().get(&req.model).cloned();
+    if let Some(engine) = packet_engine {
         if state.is_standby(&req.model) {
             return crate::serve::AppState::standby_error(&req.model);
         }
@@ -1489,7 +1506,7 @@ async fn speech_with(
                 None,
             );
         };
-        return speech_on_voxcpm(engine, req, t_arrive, in_flight).await;
+        return speech_on_packet(engine, req, t_arrive, in_flight).await;
     }
     if let Some(canonical) = state.registry.resolve(&req.model) {
         req.model = canonical;
@@ -1621,6 +1638,7 @@ async fn speech_with(
         None => match tokio::task::block_in_place(|| {
             bind_pipeline(
                 &bundle.dir,
+                &**bundle.tokenizer(),
                 state.downstream(&req.model),
                 &state.model_metrics(&req.model).buckets,
                 state.ordinal_of(&req.model),
@@ -1660,7 +1678,7 @@ async fn speech_with(
         }
     };
     let tok = bundle.tokenizer();
-    let mut checked = match check(model.spec(&**tok), &req) {
+    let mut checked = match check(&model.spec, &req) {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1693,19 +1711,14 @@ async fn speech_with(
         );
     }
     let voice = checked.voice.clone();
-    let mut out_pcm = match super::OutPcm::new(
-        c.sample_rate,
-        checked.sample_rate,
-        checked.speed,
-        checked.wav,
-    ) {
+    let mut out_pcm = match super::OutPcm::for_request(c.sample_rate, &checked) {
         Ok(o) => o,
         Err(e) => return server_error(e),
     };
     if req.stream && crate::config::RuntimeConfig::get().tts_onset_trim {
         out_pcm.trim_onset(c.onset_trim, c.sample_rate);
     }
-    let reference = match (&checked.ref_audio, &checked.ref_text, &model.ref_encoder) {
+    let reference = match (checked.reference(), &checked.ref_text, &model.ref_encoder) {
         (Some(audio), text, Some(enc)) if text.is_some() || c.conditioning.is_some() => {
             match ref_clip(&model, tok, &voice, enc, audio, text.as_deref()) {
                 Ok(r) => Some(Arc::new(r)),
@@ -1726,16 +1739,16 @@ async fn speech_with(
     // a bundle without the speaker tables clones by `icl` alone and needs the transcript.
     let speaker = match (
         &c.maya2,
-        &checked.ref_audio,
+        checked.reference(),
         &model.speaker,
         &model.ref_encoder,
     ) {
         (Some(_), Some(audio), Some(sp), Some(enc)) => {
-            let pcm = match reference_pcm(audio, c.sample_rate, enc.max_samples()) {
+            let pcm = match audio.pcm(c.sample_rate, enc.max_samples()) {
                 Ok(p) => p,
                 Err((msg, param)) => return bad(msg, param),
             };
-            match tokio::task::block_in_place(|| sp.cond(audio, &pcm)) {
+            match tokio::task::block_in_place(|| sp.cond(audio.key(), &pcm)) {
                 Ok(cond) => Some(cond),
                 Err(e) => return bad(format!("reference audio: {e}"), "ref_audio"),
             }
@@ -2069,6 +2082,37 @@ async fn speech_with(
 const MUTE_RETRIES: usize = 1;
 const SPLIT_MIN_CHARS: usize = 40;
 
+#[derive(Clone, Copy)]
+enum Reference<'a> {
+    Encoded(&'a str),
+    Preset(&'a str, &'a [f32]),
+}
+
+impl Checked {
+    fn reference(&self) -> Option<Reference<'_>> {
+        if let Some(preset) = &self.preset {
+            Some(Reference::Preset(&self.voice, &preset.pcm))
+        } else {
+            self.ref_audio.as_deref().map(Reference::Encoded)
+        }
+    }
+}
+
+impl<'a> Reference<'a> {
+    fn key(self) -> &'a str {
+        match self {
+            Self::Encoded(data) | Self::Preset(data, _) => data,
+        }
+    }
+
+    fn pcm(self, rate: u32, max: usize) -> Result<Vec<f32>, (String, &'static str)> {
+        match self {
+            Self::Encoded(data) => reference_pcm(data, rate, max),
+            Self::Preset(_, pcm) => Ok(pcm.to_vec()),
+        }
+    }
+}
+
 /// A cloning reference (base64 or a data URL) as mono PCM at `rate`, at most `max` samples.
 fn reference_pcm(audio: &str, rate: u32, max: usize) -> Result<Vec<f32>, (String, &'static str)> {
     use crate::serve::mm::media;
@@ -2096,11 +2140,11 @@ fn ref_clip(
     tok: &Arc<dyn crate::text::tokenizer::Tokenize>,
     voice: &str,
     enc: &Arc<super::ref_encoder::RefEncoder>,
-    audio: &str,
+    audio: Reference<'_>,
     text: Option<&str>,
 ) -> Result<RefClip, (String, &'static str)> {
     let bad = |m: String| (m, "ref_audio");
-    let pcm = reference_pcm(audio, enc.sample_rate, enc.max_samples())?;
+    let pcm = audio.pcm(enc.sample_rate, enc.max_samples())?;
     if pcm.len() < enc.min_samples() {
         return Err(bad(
             "`ref_audio` is too short for the speaker encoder".into()
@@ -3921,7 +3965,8 @@ mod tests {
             if !languages.is_empty() {
                 model.contract.languages = languages;
             }
-            model.spec = OnceLock::new();
+            model.spec.tags = model.contract.tags.clone();
+            model.spec.languages.clone_from(&model.contract.languages);
         }
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .await
