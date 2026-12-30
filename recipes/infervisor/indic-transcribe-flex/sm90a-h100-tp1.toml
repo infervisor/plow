@@ -34,7 +34,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "indic-transcribe-flex"
 label = "sm90a-h100-tp1"
-plow_git = "e50ef80d5505942732ee4a51a8b88359b2c22d9a"
+plow_git = "9246d29a6606dcc449931b4ee4bb2ce132ad6aac"
 network = "fastconformer-seq2seq"
 doc = "docs/runtime/asr.md"
 

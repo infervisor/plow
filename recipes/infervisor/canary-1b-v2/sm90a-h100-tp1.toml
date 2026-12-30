@@ -32,7 +32,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "canary-1b-v2"
 label = "sm90a-h100-tp1"
-plow_git = "b1203e1dc998300766f68945c83d429dab633a66"
+plow_git = "9246d29a6606dcc449931b4ee4bb2ce132ad6aac"
 network = "fastconformer-seq2seq"
 doc = "docs/runtime/asr.md"
 
