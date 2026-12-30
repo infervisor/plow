@@ -4300,14 +4300,18 @@ async fn bringup_runtime(
     // CLI registration order (registry iteration is sorted by slug).
     let mut registered: Vec<String> = Vec::with_capacity(assets.len());
     #[cfg(feature = "cuda")]
-    let mut voxcpm_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut speech_packets = Vec::new();
     #[cfg(feature = "cuda")]
     let mut asr_asset_packets: Vec<(PathBuf, plowrt::config::AsrPacket)> = Vec::new();
     for (i, dir) in assets.iter().enumerate() {
         #[cfg(feature = "cuda")]
-        if let Some(pipe) = plowrt::tts::voxcpm::detect(dir)? {
-            let name = asset_slugs.get(i).cloned().flatten().unwrap_or(pipe.name);
-            voxcpm_dirs.push((name, dir.clone()));
+        if let Some(speech) = plowrt::tts::detect_packet_dir(dir)? {
+            let name = asset_slugs
+                .get(i)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| speech.pipeline.name.clone());
+            speech_packets.push((name, speech));
             continue;
         }
         #[cfg(feature = "cuda")]
@@ -4385,10 +4389,10 @@ async fn bringup_runtime(
     #[cfg(feature = "cuda")]
     if cuda.is_none()
         && (!asr_asset_packets.is_empty()
-            || !voxcpm_dirs.is_empty()
+            || !speech_packets.is_empty()
             || !RuntimeConfig::get().asr_packets.is_empty())
     {
-        return Err("packet ASR and VoxCPM serving require an available CUDA device".into());
+        return Err("packet ASR and TTS serving require an available CUDA device".into());
     }
 
     // `--served-model-name`. Registered AFTER every bundle so `ALIAS=SLUG` can
@@ -4505,7 +4509,11 @@ async fn bringup_runtime(
         }
         for dir in assets
             .iter()
-            .filter(|d| !voxcpm_dirs.iter().any(|(_, vd)| vd == *d))
+            .filter(|d| {
+                !speech_packets
+                    .iter()
+                    .any(|(_, speech)| speech.packet.parent() == Some(d.as_path()))
+            })
             .filter(|d| !asr_asset_packets.iter().any(|(ad, _)| ad == *d))
             .filter(|d| plowrt::asset::target_vendor(d) != Some(hwspec::Vendor::Amd))
         {
@@ -4558,29 +4566,26 @@ async fn bringup_runtime(
                 "asr: packet models resident"
             );
         }
-        if !voxcpm_dirs.is_empty() {
+        if !speech_packets.is_empty() {
             let free_before = cuda.mem_info()?.0;
-            for (name, dir) in &voxcpm_dirs {
-                let engine = Arc::new(plowrt::tts::voxcpm::VoxCpmEngine::start(
-                    dir,
-                    name.clone(),
-                    packet_device,
-                )?);
+            for (name, packet) in &speech_packets {
+                let engine = packet.start(packet_device)?;
                 tracing::info!(
                     name = %name,
-                    dir = %dir.display(),
-                    sample_rate = engine.spec.sample_rate,
-                    "tts: voxcpm2 packet pipeline loaded"
+                    packet = %packet.packet.display(),
+                    driver = %packet.pipeline.driver,
+                    sample_rate = engine.spec().sample_rate,
+                    "tts: packet pipeline loaded"
                 );
-                plowrt::tts::serving::host_voxcpm_model(name.clone(), engine);
+                plowrt::tts::serving::host_packet_model(&state, name.clone(), engine)?;
             }
             let used = free_before.saturating_sub(cuda.mem_info()?.0);
             packet_bytes = packet_bytes.saturating_add(used);
             tracing::info!(
-                models = voxcpm_dirs.len(),
+                models = speech_packets.len(),
                 used_mib = used >> 20,
                 device = packet_device,
-                "tts: voxcpm2 packet models resident"
+                "tts: packet models resident"
             );
         }
 

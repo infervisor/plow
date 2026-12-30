@@ -78,10 +78,8 @@ pub(crate) fn endpoints(state: &AppState, canonical: &str) -> Vec<&'static str> 
     {
         return vec!["audio/transcriptions", "audio/transcriptions/stream"];
     }
-    if crate::tts::serving::voxcpm_model_names()
-        .iter()
-        .any(|n| n == canonical)
-    {
+    #[cfg(feature = "cuda")]
+    if state.speech_packets.read().contains_key(canonical) {
         return vec!["audio/speech"];
     }
     vec!["chat/completions", "completions"]
@@ -150,10 +148,10 @@ fn audio_card(state: &AppState, id: String) -> ModelCard {
     }
 }
 
-/// A packet TTS model hosted beside the registry (`tts.voxcpm.v1`): speech only.
+/// A packet TTS model hosted beside the registry: speech only.
 #[cfg(feature = "cuda")]
-fn voxcpm_card(state: &AppState, id: String) -> ModelCard {
-    let x_plow_speech = crate::tts::serving::voxcpm_spec(&id).map(|s| s.card());
+fn speech_packet_card(state: &AppState, id: String) -> ModelCard {
+    let x_plow_speech = speech_card(state, &id);
     ModelCard {
         x_plow_endpoints: vec!["audio/speech"],
         x_plow_modalities: Vec::new(),
@@ -198,9 +196,9 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> 
     );
     #[cfg(feature = "cuda")]
     data.extend(
-        crate::tts::serving::voxcpm_model_names()
+        crate::tts::serving::packet_model_names(&state)
             .into_iter()
-            .map(|name| voxcpm_card(&state, name)),
+            .map(|name| speech_packet_card(&state, name)),
     );
     Json(ModelList {
         object: "list",
@@ -217,8 +215,8 @@ pub async fn get_model(State(state): State<Arc<AppState>>, Path(id): Path<String
         return Json(audio_card(&state, id)).into_response();
     }
     #[cfg(feature = "cuda")]
-    if crate::tts::serving::voxcpm_model_names().contains(&id) {
-        return Json(voxcpm_card(&state, id)).into_response();
+    if state.speech_packets.read().contains_key(&id) {
+        return Json(speech_packet_card(&state, id)).into_response();
     }
     let canonical = state.registry.resolve(&id).unwrap_or_else(|| id.clone());
     if !state.registry.contains(&canonical) {
