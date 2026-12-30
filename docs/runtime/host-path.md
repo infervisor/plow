@@ -74,6 +74,13 @@ libraries select CPU instructions at runtime. Packets and weights stay unchanged
 * StringZilla hashes complete VMM prefix blocks of at least 128 tokens. These
   hashes are process-local. The cache verifies token IDs on lookup. KV store
   keys and request routing use their existing hashes.
+* StringZilla searches for reasoning delimiters in chunks of at least 8 bytes.
+  At 32 bytes it can also skip clean prefixes when escaping JSON arguments
+  or scanning tool markers that share a first byte. The Rust parser still
+  resolves marker priority and holds partial markers across chunks.
+* ASR mel projection and TTS time stretching keep their Rust dot products.
+  NumKong changes some rounded mel energies and can select a different
+  overlap on nearly periodic audio.
 
 Run the host benchmarks with the same Rust version and release profile.
 The reduction benchmark alternates the Rust control and the selected implementation
@@ -85,9 +92,15 @@ nanoseconds for eight ranks. Admission times separate rehashing from keyed probe
 for features in hf-tokenizer hf-tokenizer,stringzilla hf-tokenizer,numkong hf-tokenizer,unum; do
   nix develop --command cargo test --locked --release -p plowrt --lib \
     --no-default-features --features "$features" -- --ignored --nocapture --test-threads=1 \
-    host_reductions_microbench dp_route_microbench admission_pass_microbench
+    host_reductions_microbench dp_route_microbench admission_pass_microbench \
+    host_tool_microbench host_reasoning_microbench host_mel_microbench host_stretch_microbench
 done
 ```
+
+The text benchmarks cover clean chunks, early matches, markup and escape-heavy
+arguments. The speech benchmarks compare one 128-bin mel projection and one
+overlap search at 24 and 48 kHz. Check `changed_bins` and `changed_offsets`
+alongside timing. These benchmarks only run with the corresponding library enabled.
 
 On Linux, compare `--test host_serve_bench` across the same feature sets using
 the same `HOSTBENCH_TOKENIZER` and CPU affinity. Its reference executor

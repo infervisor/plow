@@ -25,37 +25,44 @@ fn strings(path: &std::path::Path) -> Vec<String> {
     serde_json::from_slice(&std::fs::read(path).expect("read input")).expect("string array")
 }
 
+pub(crate) fn compare<T>(
+    op: &str,
+    size: usize,
+    iterations: usize,
+    mut a: impl FnMut() -> T,
+    mut b: impl FnMut() -> T,
+) {
+    use std::hint::black_box;
+    let time = |f: &mut dyn FnMut() -> T| {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            black_box(f());
+        }
+        start.elapsed().as_secs_f64() * 1e9 / iterations as f64
+    };
+    let (mut control, mut candidate) = (Vec::new(), Vec::new());
+    for i in 0..9 {
+        if i % 2 == 0 {
+            control.push(time(&mut a));
+            candidate.push(time(&mut b));
+        } else {
+            candidate.push(time(&mut b));
+            control.push(time(&mut a));
+        }
+    }
+    let (a, b) = (median(control), median(candidate));
+    println!(
+        "HOSTBENCH {op} size={size} rust_ns={a:.1} candidate_ns={b:.1} speedup={:.2}x",
+        a / b
+    );
+}
+
 #[test]
 #[ignore = "CPU-only, run in release with --nocapture"]
 fn host_reductions_microbench() {
     use crate::memory::{kv_store::chain_hashes, vmm::hash_blocks};
     use crate::text::sample::{argmax, argmax_scalar};
     use std::hint::black_box;
-
-    fn compare<T>(op: &str, size: usize, iterations: usize, a: impl Fn() -> T, b: impl Fn() -> T) {
-        let time = |f: &dyn Fn() -> T| {
-            let start = Instant::now();
-            for _ in 0..iterations {
-                black_box(f());
-            }
-            start.elapsed().as_secs_f64() * 1e9 / iterations as f64
-        };
-        let (mut control, mut candidate) = (Vec::new(), Vec::new());
-        for i in 0..9 {
-            if i % 2 == 0 {
-                control.push(time(&a));
-                candidate.push(time(&b));
-            } else {
-                candidate.push(time(&b));
-                control.push(time(&a));
-            }
-        }
-        let (a, b) = (median(control), median(candidate));
-        println!(
-            "HOSTBENCH {op} size={size} rust_ns={a:.1} candidate_ns={b:.1} speedup={:.2}x",
-            a / b
-        );
-    }
 
     println!(
         "HOSTBENCH numkong={} stringzilla={}",

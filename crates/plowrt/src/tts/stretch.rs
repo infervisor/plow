@@ -156,6 +156,22 @@ impl Stretch {
     /// The offset within `±search` of `ideal` whose head best matches the segment at `target`,
     /// by cross-correlation normalized on the candidate (the target's norm is the same for all).
     fn best(&self, ideal: u64, target: u64) -> u64 {
+        self.best_by(ideal, target, |want, cand| {
+            let (mut dot, mut norm) = (0.0f32, 0.0f32);
+            for (w, x) in want.iter().zip(cand) {
+                dot += w * x;
+                norm += x * x;
+            }
+            (dot, norm)
+        })
+    }
+
+    fn best_by(
+        &self,
+        ideal: u64,
+        target: u64,
+        correlate: impl Fn(&[f32], &[f32]) -> (f32, f32),
+    ) -> u64 {
         let want = &self.buf[self.at(target)..self.at(target) + self.hop];
         let lo = ideal.saturating_sub(self.search as u64).max(self.base);
         let hi = ideal + self.search as u64;
@@ -163,11 +179,7 @@ impl Stretch {
         let mut score = f32::NEG_INFINITY;
         for c in lo..=hi {
             let cand = &self.buf[self.at(c)..self.at(c) + self.hop];
-            let (mut dot, mut norm) = (0.0f32, 0.0f32);
-            for (w, x) in want.iter().zip(cand) {
-                dot += w * x;
-                norm += x * x;
-            }
+            let (dot, norm) = correlate(want, cand);
             let s = dot / (norm.sqrt() + 1e-9);
             if s > score {
                 (score, at) = (s, c);
@@ -182,6 +194,45 @@ mod tests {
     use super::*;
 
     const RATE: u32 = 24_000;
+
+    #[cfg(all(feature = "hf-tokenizer", feature = "numkong"))]
+    #[test]
+    #[ignore = "CPU-only, run in release with --nocapture"]
+    fn host_stretch_microbench() {
+        use crate::serve::mux::host_bench::compare;
+        use numkong::Dot;
+        use std::hint::black_box;
+
+        for rate in [24_000, 48_000] {
+            let mut stretch = Stretch::new(rate, 1.5).unwrap();
+            let ideal = (2 * stretch.hop) as u64;
+            let nk = |a: &[f32], b: &[f32]| {
+                (
+                    f32::dot(a, b).unwrap() as f32,
+                    f32::dot(b, b).unwrap() as f32,
+                )
+            };
+            for (name, noise) in [("tone", 0.0), ("near_tie", 0.0001), ("mixed", 0.2)] {
+                stretch.buf = tone(4 * stretch.hop, 220.0 * RATE as f64 / rate as f64);
+                for (i, x) in stretch.buf.iter_mut().enumerate() {
+                    *x += noise * ((i * 37 % 101) as f32 / 101.0 - 0.5);
+                }
+                let changed = (0..64)
+                    .filter(|&t| stretch.best(ideal, t) != stretch.best_by(ideal, t, nk))
+                    .count();
+                println!(
+                    "HOSTBENCH stretch rate={rate} signal={name} changed_offsets={changed}/64"
+                );
+            }
+            compare(
+                "stretch",
+                stretch.hop,
+                16,
+                || black_box(&stretch).best(ideal, 0),
+                || black_box(&stretch).best_by(ideal, 0, nk),
+            );
+        }
+    }
 
     fn tone(n: usize, hz: f64) -> Vec<f32> {
         (0..n)

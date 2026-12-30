@@ -2849,7 +2849,7 @@ mod tests;
 /// of generated outputs to replay through the detokenizer). Encode splitting follows the serve
 /// env (`PLOW_ENCODE_THREADS`, `PLOW_ENCODE_SPLIT_MIN`).
 #[cfg(all(test, feature = "hf-tokenizer"))]
-mod host_bench;
+pub(crate) mod host_bench;
 
 #[cfg(test)]
 mod session_tests;

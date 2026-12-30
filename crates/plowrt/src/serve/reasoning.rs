@@ -278,7 +278,7 @@ impl ReasoningSplit {
     fn channel_switch(&self, s: &str) -> Option<Result<(usize, usize), usize>> {
         let (chan, label) = self.chan?;
         let mut from = 0;
-        while let Some(j) = s[from..].find(chan).map(|j| from + j) {
+        while let Some(j) = find_marker(&s[from..], chan).map(|j| from + j) {
             let after = &s[j + chan.len()..];
             let n = after.bytes().take_while(u8::is_ascii_alphabetic).count();
             if n == after.len() {
@@ -295,7 +295,7 @@ impl ReasoningSplit {
 
     /// Where the trace in `s` ends, and how many framing bytes the end takes.
     fn trace_end(&self, s: &str) -> Option<(usize, usize)> {
-        let close = s.find(self.close).map(|i| (i, self.close.len()));
+        let close = find_marker(s, self.close).map(|i| (i, self.close.len()));
         match self.channel_switch(s) {
             Some(Ok(sw)) if close.is_none_or(|c| sw.0 < c.0) => Some(sw),
             _ => close,
@@ -398,8 +398,8 @@ impl ReasoningSplit {
                     break;
                 }
                 State::Answer => {
-                    let open = rest.find(self.open);
-                    match (open, rest.find(self.close)) {
+                    let open = find_marker(rest, self.open);
+                    match (open, find_marker(rest, self.close)) {
                         (Some(o), close) if close.is_none_or(|x| o < x) => {
                             ec |= self.emit_answer(&rest[..o], c);
                             at += o + self.open.len();
@@ -489,6 +489,17 @@ pub fn split(mode: ReasoningMode, prompt_opens: bool, text: &str) -> (Option<Str
     ((!reasoning.is_empty()).then_some(reasoning), content)
 }
 
+fn find_marker(s: &str, marker: &str) -> Option<usize> {
+    if s.len() < marker.len() {
+        return None;
+    }
+    #[cfg(feature = "stringzilla")]
+    if s.len() >= 8 {
+        return stringzilla::sz::find(s, marker);
+    }
+    s.find(marker)
+}
+
 /// Length of the longest suffix of `s` that is a proper prefix of `m`.
 fn prefix_tail(s: &str, m: &str) -> usize {
     (1..m.len().min(s.len() + 1))
@@ -500,6 +511,42 @@ fn prefix_tail(s: &str, m: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_reasoning_markers_match_str_find() {
+        for n in [0, 3, 4, 5, 128, 4096] {
+            for marker in ["</think>", "<|channel>", "<｜end｜>"] {
+                for end in marker.char_indices().map(|(i, _)| i).chain([marker.len()]) {
+                    let s = format!("{}🤔{}", "x".repeat(n), &marker[..end]);
+                    assert_eq!(find_marker(&s, marker), s.find(marker));
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "hf-tokenizer", feature = "stringzilla"))]
+    #[test]
+    #[ignore = "CPU-only, run in release with --nocapture"]
+    fn host_reasoning_microbench() {
+        use crate::serve::mux::host_bench::compare;
+        use std::hint::black_box;
+        for n in [4, 8, 16, 32, 64, 128, 512, 4096] {
+            let text = "text".repeat(n / 4);
+            let bench = |name: &str, s: &str| {
+                compare(
+                    name,
+                    n,
+                    524_288 / n,
+                    || black_box(s).find(black_box("</think>")),
+                    || find_marker(black_box(s), black_box("</think>")),
+                );
+            };
+            bench("reasoning", &text);
+            if n >= "</think>".len() {
+                bench("reasoning_early", &format!("</think>{text}")[..n]);
+            }
+        }
+    }
 
     fn buffered(prompt_opens: bool, text: &str) -> (Option<String>, String) {
         split(ReasoningMode::ThinkTag, prompt_opens, text)
