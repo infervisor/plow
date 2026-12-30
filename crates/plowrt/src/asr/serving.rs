@@ -1100,10 +1100,19 @@ impl AsrMux {
     /// `min_queue` floors the ingress queue (four batches otherwise; an engine with batched streams
     /// queues three jobs per stream slot: a partial and two finals).
     fn spawn_with(
-        mut engine: Box<dyn Transcriber>,
+        engine: Box<dyn Transcriber>,
         metrics: Arc<crate::obs::Metrics>,
         min_queue: usize,
     ) -> (Self, usize, FinalizationPolicy) {
+        let (mux, cap, fin, _worker) = Self::spawn_with_handle(engine, metrics, min_queue);
+        (mux, cap, fin)
+    }
+
+    fn spawn_with_handle(
+        mut engine: Box<dyn Transcriber>,
+        metrics: Arc<crate::obs::Metrics>,
+        min_queue: usize,
+    ) -> (Self, usize, FinalizationPolicy, std::thread::JoinHandle<()>) {
         metrics.serving.asr.cohort.store(true, Ordering::Relaxed);
         engine.observe_buckets(&metrics.buckets);
         let _ = crate::obs::serving::started_at_unix_ms();
@@ -1126,7 +1135,7 @@ impl AsrMux {
         let (tx, rx) = asr_queue(queue);
         let step_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let step_us_bg = step_us.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("plow-asr-engine".into())
             .spawn(move || {
                 let mut offline = VecDeque::with_capacity(batch_capacity);
@@ -1391,6 +1400,7 @@ impl AsrMux {
             },
             ingress_capacity,
             finalization,
+            worker,
         )
     }
 
@@ -1744,8 +1754,14 @@ impl AsrServer {
                 if state.is_standby(model) {
                     return Err(crate::serve::AppState::standby_error(model));
                 }
-                if let Some((mux, finalization)) = packet_models().read().get(model) {
-                    return Ok((Route::Cohort(mux.clone()), *finalization));
+                if let Some(hosted) = packet_models().read().get(model) {
+                    return Ok((Route::Cohort(hosted.mux.clone()), hosted.finalization));
+                }
+                if packet_model_specs().read().contains_key(model) {
+                    return Err(failure(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "model was unloaded by the operator — load it again to serve it",
+                    ));
                 }
                 let canonical = state
                     .registry
@@ -1877,19 +1893,34 @@ pub fn dead_encoders() -> Vec<String> {
         packet_models()
             .read()
             .iter()
-            .filter(|(_, (mux, _))| mux.tx.is_closed())
+            .filter(|(_, h)| h.mux.tx.is_closed())
             .map(|(n, _)| n.clone()),
     );
     dead
 }
 
+#[cfg(feature = "cuda")]
+struct HostedPacketModel {
+    mux: AsrMux,
+    finalization: FinalizationPolicy,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
 /// Packet ASR models `plowrt serve` hosts on their own cohort engines (`--asr-packet`), by name.
 #[cfg(feature = "cuda")]
-fn packet_models() -> &'static parking_lot::RwLock<HashMap<String, (AsrMux, FinalizationPolicy)>> {
-    static MODELS: std::sync::OnceLock<
-        parking_lot::RwLock<HashMap<String, (AsrMux, FinalizationPolicy)>>,
-    > = std::sync::OnceLock::new();
+fn packet_models() -> &'static parking_lot::RwLock<HashMap<String, HostedPacketModel>> {
+    static MODELS: std::sync::OnceLock<parking_lot::RwLock<HashMap<String, HostedPacketModel>>> =
+        std::sync::OnceLock::new();
     MODELS.get_or_init(Default::default)
+}
+
+/// Registered packet ASR model specs (retained across unload so `/v1/models/load` can reload by slug).
+#[cfg(feature = "cuda")]
+fn packet_model_specs() -> &'static parking_lot::RwLock<HashMap<String, crate::config::AsrPacket>> {
+    static SPECS: std::sync::OnceLock<
+        parking_lot::RwLock<HashMap<String, crate::config::AsrPacket>>,
+    > = std::sync::OnceLock::new();
+    SPECS.get_or_init(Default::default)
 }
 
 /// Requests a packet model on `plowrt serve` queues before 429. Its engine runs one utterance at a
@@ -1898,6 +1929,40 @@ fn packet_models() -> &'static parking_lot::RwLock<HashMap<String, (AsrMux, Fina
 #[cfg(any(feature = "cuda", test))]
 const SERVE_PACKET_QUEUE: usize = 32;
 
+/// Remember `spec` so an unloaded packet ASR model can be reloaded by name via `/v1/models/load`.
+#[cfg(feature = "cuda")]
+pub fn register_packet_spec(spec: crate::config::AsrPacket) {
+    packet_model_specs().write().insert(spec.name.clone(), spec);
+}
+
+/// Look up a registered packet ASR spec by model name.
+#[cfg(feature = "cuda")]
+pub fn packet_spec(name: &str) -> Option<crate::config::AsrPacket> {
+    packet_model_specs().read().get(name).cloned()
+}
+
+/// True if `name` is currently resident as a hosted packet ASR model.
+#[cfg(feature = "cuda")]
+pub fn is_packet_hosted(name: &str) -> bool {
+    packet_models().read().contains_key(name)
+}
+
+/// True if `name` is known to the packet ASR host (resident or unloaded).
+#[cfg(feature = "cuda")]
+pub fn packet_model_known(name: &str) -> bool {
+    packet_models().read().contains_key(name) || packet_model_specs().read().contains_key(name)
+}
+
+/// Sorted union of resident and unloaded registered packet ASR model names.
+#[cfg(feature = "cuda")]
+pub fn packet_registered_names() -> Vec<String> {
+    let mut names: Vec<_> = packet_models().read().keys().cloned().collect();
+    names.extend(packet_model_specs().read().keys().cloned());
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Serve `engine` as `name` on `plowrt serve`, counting into that model's serve metrics.
 #[cfg(feature = "cuda")]
 pub fn host_packet_model(
@@ -1905,9 +1970,38 @@ pub fn host_packet_model(
     name: String,
     engine: Box<dyn Transcriber>,
 ) {
-    let (mux, _, finalization) =
-        AsrMux::spawn_with(engine, state.model_metrics(&name), SERVE_PACKET_QUEUE);
-    packet_models().write().insert(name, (mux, finalization));
+    let (mux, _, finalization, worker) =
+        AsrMux::spawn_with_handle(engine, state.model_metrics(&name), SERVE_PACKET_QUEUE);
+    packet_models().write().insert(
+        name,
+        HostedPacketModel {
+            mux,
+            finalization,
+            worker: Some(worker),
+        },
+    );
+}
+
+/// Stop a hosted packet ASR model, join its worker thread so GPU memory is freed before returning,
+/// and optionally forget its reload spec (`deregister`). Returns `(stop_ms, unload_ms)`.
+#[cfg(feature = "cuda")]
+pub fn unhost_packet_model(name: &str, deregister: bool) -> (f64, f64) {
+    let t0 = Instant::now();
+    let hosted = packet_models().write().remove(name);
+    if deregister {
+        packet_model_specs().write().remove(name);
+    }
+    let Some(mut hosted) = hosted else {
+        return (0.0, 0.0);
+    };
+    let stop_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t1 = Instant::now();
+    drop(hosted.mux);
+    if let Some(worker) = hosted.worker.take() {
+        let _ = worker.join();
+    }
+    let unload_ms = t1.elapsed().as_secs_f64() * 1e3;
+    (stop_ms, unload_ms)
 }
 
 /// Names of the packet ASR models `plowrt serve` hosts, sorted.
@@ -1926,8 +2020,8 @@ pub fn packet_model_names() -> Vec<String> {
 /// No packet-model transcription queued, running, or holding an open session (the serve drain condition).
 #[cfg(feature = "cuda")]
 pub fn packet_models_idle() -> bool {
-    packet_models().read().values().all(|(mux, _)| {
-        let asr = &mux.metrics.serving.asr;
+    packet_models().read().values().all(|h| {
+        let asr = &h.mux.metrics.serving.asr;
         asr.queued.load(Ordering::Relaxed) == 0
             && asr.running.load(Ordering::Relaxed) == 0
             && asr.active_sessions.load(Ordering::Relaxed) == 0

@@ -1712,6 +1712,11 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
                     let _ = std::fs::copy(&src, out_dir.join(fname));
                 }
             }
+            if !out_dir.join("tokenizer.json").is_file() {
+                if let Ok(Some(json_bytes)) = asr::canary::export_indic_tokenizer_json(&dir) {
+                    let _ = std::fs::write(out_dir.join("tokenizer.json"), json_bytes);
+                }
+            }
         }
         if !arch.is_empty() {
             let speech_cubins = vec![serde_json::json!({

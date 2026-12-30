@@ -4547,6 +4547,7 @@ async fn bringup_runtime(
                 )?;
                 tracing::info!(name = %p.name, packet = %p.packet.display(), driver = %loaded.driver,
                     backend = loaded.backend, "asr: packet model loaded");
+                plowrt::asr::serving::register_packet_spec(p.clone());
                 plowrt::asr::serving::host_packet_model(&state, p.name.clone(), loaded.engine);
             }
             packet_bytes = free_before.saturating_sub(cuda.mem_info()?.0);

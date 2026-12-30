@@ -529,7 +529,6 @@ impl PacketEncDecTranscriber {
         }
         let (b_cap, dec_prog) = Self::pick_rung(&self.dec_rungs, count)?;
 
-        let default_prompt_len = self.prompt_ids.len();
         for (i, &slot_idx) in active_slots.iter().enumerate() {
             let slot = self.slots[slot_idx].as_ref().unwrap();
             let prompt = slot.prompt_override.as_deref().unwrap_or(&self.prompt_ids);
@@ -546,7 +545,6 @@ impl PacketEncDecTranscriber {
                 active: 1,
             };
         }
-        let _ = default_prompt_len;
         self.dec_tok_in_buf[count..b_cap].fill(0);
         self.dec_meta_buf[count..b_cap].fill(SpeechEncDecDecMeta::default());
 
@@ -689,11 +687,10 @@ impl Transcriber for PacketEncDecTranscriber {
     }
 
     fn upload_open_with_mel(&mut self, mel: &mut Option<LogMelFeatures>) -> Result<Option<u64>> {
-        let taken = mel.take();
-        match self.alloc_slot(taken) {
-            Some(id) => Ok(Some(id)),
-            None => Ok(None),
+        if !self.slots.iter().any(Option::is_none) {
+            return Ok(None);
         }
+        Ok(self.alloc_slot(mel.take()))
     }
 
     fn upload_open_with_mel_and_language(

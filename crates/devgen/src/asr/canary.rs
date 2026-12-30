@@ -2198,10 +2198,20 @@ pub fn compile_canary_model(
         params.insert(format!("encdec.prompt.{idx}"), u64::from(tok));
     }
 
+    let mut strings = BTreeMap::new();
+    strings.insert(
+        "served_name".into(),
+        if indic {
+            "indic-transcribe-flex".into()
+        } else {
+            "canary-1b-v2".into()
+        },
+    );
+
     let metadata = PacketPipelines {
         version: VERSION,
         pipelines: vec![PacketPipeline {
-            strings: Default::default(),
+            strings,
             name: "transcribe".into(),
             driver: "encdec.greedy.v1".into(),
             programs: program_map,
@@ -2253,5 +2263,73 @@ mod tests {
         let mid = u16::from_le_bytes([raw[512 * 2], raw[512 * 2 + 1]]);
         assert_eq!(first, 0);
         assert_eq!(mid, f32_to_bf16_bits(1.0 / 32.0));
+    }
+
+    #[test]
+    fn config_resolves_nested_canary_and_flat_indic_canary() {
+        let nested: nn_graph::models::config::CanaryConfig = serde_json::from_str(
+            r#"{"model_type":"canary","encoder_config":{"num_hidden_layers":32},"decoder_config":{"num_hidden_layers":8,"vocab_size":16384}}"#,
+        )
+        .unwrap();
+        assert!(!nested.is_indic());
+        let (ne, nd) = nested.resolved();
+        assert_eq!(
+            (ne.num_hidden_layers, nd.num_hidden_layers, nd.vocab_size),
+            (32, 8, 16384)
+        );
+
+        let flat: nn_graph::models::config::CanaryConfig = serde_json::from_str(
+            r#"{"model_type":"indic_canary","d_model":1024,"encoder_layers":32,"decoder_layers":24,"vocab_size":7152}"#,
+        )
+        .unwrap();
+        assert!(flat.is_indic());
+        let (fe, fd) = flat.resolved();
+        assert_eq!(
+            (fe.num_hidden_layers, fd.num_hidden_layers, fd.vocab_size),
+            (32, 24, 7152)
+        );
+    }
+
+    #[test]
+    fn export_indic_tokenizer_json_preserves_ids_and_duplicates() {
+        fn encode_spm(pieces: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for p in pieces {
+                let mut sub = Vec::new();
+                sub.push(0x0a); // field 1, len-delimited
+                sub.push(p.len() as u8);
+                sub.extend_from_slice(p.as_bytes());
+                out.push(0x0a);
+                out.push(sub.len() as u8);
+                out.extend_from_slice(&sub);
+            }
+            out
+        }
+        let dir = std::env::temp_dir().join(format!("plow_indic_tok_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("tokenizer_spl_tokens.model"),
+            encode_spm(&[" ", "<|endoftext|>", "<|hi|>"]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer_multilingual.model"),
+            encode_spm(&[" ", "▁नमस्ते"]),
+        )
+        .unwrap();
+
+        let bytes = export_indic_tokenizer_json(&dir).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["model"]["type"], "Unigram");
+        assert_eq!(v["decoder"]["type"], "Metaspace");
+        let vocab = v["model"]["vocab"].as_array().unwrap();
+        assert_eq!(vocab.len(), 5);
+        assert_eq!(vocab[0][0], "<unk>");
+        assert_eq!(vocab[2][0], "<|hi|>");
+        assert_eq!(vocab[3][0], " ");
+        assert_eq!(vocab[4][0], "▁नमस्ते");
+        let added = v["added_tokens"].as_array().unwrap();
+        assert_eq!(added.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

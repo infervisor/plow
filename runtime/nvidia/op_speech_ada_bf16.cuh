@@ -1645,7 +1645,7 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
     const bool dyn_m = (path & PLOW_SPEECH_GEMM_PATH_DYN_M) != 0u;
     const float* res = (in->t[4] != PLOW_TENSOR_NONE) ? (const float*)T[in->t[4]] : nullptr;
     if (dyn_m || out_f16 || (out_bf16 && res) || act == 2u || act == 3u || (K & 63u) ||
-        a_row0 != 0u || M < 128u || N < 128u) {
+        (N & 1u) || a_row0 != 0u || M < 128u || N < 128u) {
         return false;
     }
     constexpr unsigned BM = 128u, BN = 128u, BK = 64u, NS = 3u;
@@ -1970,20 +1970,20 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
     }
     if (m <= 16u) {
         if constexpr (IN_BF16) {
-            if (nblk >= 96u && (k & 127u) == 0u && n <= 2048u) {
+            if (nblk >= 96u && (k & 127u) == 0u && n <= 2048u && (!OUT_BF16 || (n & 1u) == 0u)) {
                 sp_bf16_m16n8_ada<OUT_BF16>((const uint16_t*)x, w, ep, m, n, k, slice, nblk, arena);
                 return;
             }
         }
         sp_bf16_smallm_ada<16, 32, 4, 2, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
     } else if (m <= 32u) {
-        if (nblk >= 96u && n <= 2048u) {
+        if (nblk >= 96u && n <= 2048u && (!OUT_BF16 || (n & 1u) == 0u)) {
             sp_bf16_m32n16_ada<IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
             return;
         }
         sp_bf16_m32n32_ada<IN_BF16>(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
     } else if (nblk >= 96u && m <= 64u) {
-        if (n <= 1024u) {
+        if (n <= 1024u && (!OUT_BF16 || (n & 1u) == 0u)) {
             sp_bf16_m32n16_ada<IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
         } else {
             sp_bf16_m32n32_ada<IN_BF16>(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
