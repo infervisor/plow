@@ -94,6 +94,8 @@ impl Default for CanaryDecoderConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CanaryConfig {
     #[serde(default)]
+    pub model_type: String,
+    #[serde(default)]
     pub encoder_config: CanaryEncoderConfig,
     #[serde(default)]
     pub decoder_config: CanaryDecoderConfig,
@@ -107,6 +109,85 @@ pub struct CanaryConfig {
     pub bos_token_id: u32,
     #[serde(default = "default_decoder_start")]
     pub decoder_start_token_id: u32,
+    // Flat fields used by `bodhan-ai/indic-transcribe-flex` (`model_type: "indic_canary"`).
+    #[serde(default)]
+    pub d_model: Option<i64>,
+    #[serde(default)]
+    pub encoder_layers: Option<u32>,
+    #[serde(default)]
+    pub encoder_attention_heads: Option<u32>,
+    #[serde(default)]
+    pub encoder_ffn_dim: Option<i64>,
+    #[serde(default)]
+    pub decoder_layers: Option<u32>,
+    #[serde(default)]
+    pub decoder_attention_heads: Option<u32>,
+    #[serde(default)]
+    pub decoder_ffn_dim: Option<i64>,
+    #[serde(default)]
+    pub conv_kernel_size: Option<u32>,
+    #[serde(default)]
+    pub num_mel_bins: Option<i64>,
+    #[serde(default)]
+    pub subsampling_conv_channels: Option<u32>,
+    #[serde(default)]
+    pub subsampling_factor: Option<u32>,
+    #[serde(default)]
+    pub max_target_positions: Option<i64>,
+}
+
+impl CanaryConfig {
+    pub fn is_indic(&self) -> bool {
+        self.model_type == "indic_canary"
+    }
+
+    pub fn resolved(&self) -> (CanaryEncoderConfig, CanaryDecoderConfig) {
+        let mut e = self.encoder_config.clone();
+        let mut d = self.decoder_config.clone();
+        if let Some(dm) = self.d_model {
+            e.hidden_size = dm;
+            d.hidden_size = dm;
+        }
+        if let Some(n) = self.encoder_layers {
+            e.num_hidden_layers = n;
+        }
+        if let Some(h) = self.encoder_attention_heads {
+            e.num_attention_heads = h;
+        }
+        if let Some(ff) = self.encoder_ffn_dim {
+            e.intermediate_size = ff;
+        }
+        if let Some(k) = self.conv_kernel_size {
+            e.conv_kernel_size = k;
+        }
+        if let Some(m) = self.num_mel_bins {
+            e.num_mel_bins = m;
+        }
+        if let Some(ch) = self.subsampling_conv_channels {
+            e.subsampling_conv_channels = ch;
+        }
+        if let Some(f) = self.subsampling_factor {
+            e.subsampling_factor = f;
+        }
+        if let Some(n) = self.decoder_layers {
+            d.num_hidden_layers = n;
+        }
+        if let Some(h) = self.decoder_attention_heads {
+            d.num_attention_heads = h;
+            d.num_key_value_heads = h;
+            d.head_dim = d.hidden_size / i64::from(h);
+        }
+        if let Some(ff) = self.decoder_ffn_dim {
+            d.intermediate_size = ff;
+        }
+        if let Some(mp) = self.max_target_positions {
+            d.max_position_embeddings = mp;
+        }
+        if self.is_indic() {
+            d.vocab_size = self.vocab_size;
+        }
+        (e, d)
+    }
 }
 
 fn default_hidden() -> i64 {

@@ -438,15 +438,213 @@ fn emit_bf16_gemm(
     })
 }
 
-/// Resolve Canary default English ASR prompt token IDs from `tokenizer.json` if present.
-fn resolve_default_prompt_ids(checkpoint_dir: &Path) -> (Vec<u32>, usize, usize) {
+fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= buf.len() {
+            return Err("truncated protobuf varint".into());
+        }
+        let b = buf[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("overflow in protobuf varint".into());
+        }
+    }
+}
+
+fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Result<(), String> {
+    match wire_type {
+        0 => {
+            read_pb_varint(buf, pos)?;
+            Ok(())
+        }
+        1 => {
+            if *pos + 8 > buf.len() {
+                return Err("truncated protobuf fixed64".into());
+            }
+            *pos += 8;
+            Ok(())
+        }
+        2 => {
+            let len = read_pb_varint(buf, pos)? as usize;
+            if *pos + len > buf.len() {
+                return Err("truncated protobuf len-delimited".into());
+            }
+            *pos += len;
+            Ok(())
+        }
+        5 => {
+            if *pos + 4 > buf.len() {
+                return Err("truncated protobuf fixed32".into());
+            }
+            *pos += 4;
+            Ok(())
+        }
+        other => Err(format!("unsupported protobuf wire type {other}")),
+    }
+}
+
+fn parse_spm_piece_msg(buf: &[u8]) -> Result<String, String> {
+    let mut pos = 0usize;
+    let mut piece = String::new();
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 1 && wire == 2 {
+            let len = read_pb_varint(buf, &mut pos)? as usize;
+            if pos + len > buf.len() {
+                return Err("truncated spm piece string".into());
+            }
+            piece = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
+            pos += len;
+        } else {
+            skip_pb_field(buf, &mut pos, wire)?;
+        }
+    }
+    Ok(piece)
+}
+
+/// Extract ordered SentencePiece pieces from a `.model` (`ModelProto`) file.
+fn parse_spm_pieces(path: &Path) -> Result<Vec<String>, String> {
+    let buf = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut pos = 0usize;
+    let mut pieces = Vec::new();
+    while pos < buf.len() {
+        let tag = read_pb_varint(&buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 1 && wire == 2 {
+            let len = read_pb_varint(&buf, &mut pos)? as usize;
+            if pos + len > buf.len() {
+                return Err("truncated spm ModelProto piece".into());
+            }
+            pieces.push(parse_spm_piece_msg(&buf[pos..pos + len])?);
+            pos += len;
+        } else {
+            skip_pb_field(&buf, &mut pos, wire)?;
+        }
+    }
+    Ok(pieces)
+}
+
+/// Synthesize a standard HF `tokenizer.json` (Unigram + Metaspace) from IndicCanary's
+/// aggregate SentencePiece pair (`tokenizer_spl_tokens.model` + `tokenizer_multilingual.model`)
+/// so `plowrt` serves it without requiring a separate SentencePiece runtime dependency.
+pub fn export_indic_tokenizer_json(checkpoint_dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    let spl_path = checkpoint_dir.join("tokenizer_spl_tokens.model");
+    let multi_path = checkpoint_dir.join("tokenizer_multilingual.model");
+    if !spl_path.is_file() || !multi_path.is_file() {
+        return Ok(None);
+    }
+    let spl = parse_spm_pieces(&spl_path)?;
+    let multi = parse_spm_pieces(&multi_path)?;
+    let mut added_tokens = Vec::new();
+    let mut vocab: Vec<serde_json::Value> = Vec::with_capacity(spl.len() + multi.len());
+    for (id, piece) in spl.iter().enumerate() {
+        let content = if id == 0 {
+            "<unk>".to_string()
+        } else {
+            piece.clone()
+        };
+        let is_special = id == 0 || (content.starts_with('<') && content.ends_with('>'));
+        if is_special {
+            added_tokens.push(serde_json::json!({
+                "id": id,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            }));
+        }
+        vocab.push(serde_json::json!([content, 0.0]));
+    }
+    for piece in multi {
+        vocab.push(serde_json::json!([piece, 0.0]));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": {
+            "type": "Metaspace",
+            "replacement": "▁",
+            "prepend_scheme": "always",
+            "split": true,
+        },
+        "model": {
+            "type": "Unigram",
+            "unk_id": 0,
+            "vocab": vocab,
+        },
+    });
+    serde_json::to_vec(&tok_json)
+        .map(Some)
+        .map_err(|e| format!("serialize indic tokenizer.json: {e}"))
+}
+
+/// Resolve default English ASR prompt token IDs from `tokenizer_spl_tokens.model` (IndicCanary
+/// 10-token prompt) or `tokenizer.json` (Canary-1B-v2 9-token prompt).
+fn resolve_default_prompt_ids(
+    checkpoint_dir: &Path,
+    is_indic: bool,
+) -> (Vec<u32>, usize, usize, Option<usize>, Option<usize>) {
+    if is_indic {
+        let fallback = vec![7, 4, 18, 66, 66, 5, 9, 11, 13, 15];
+        let spl_path = checkpoint_dir.join("tokenizer_spl_tokens.model");
+        if let Ok(pieces) = parse_spm_pieces(&spl_path) {
+            let mut special: BTreeMap<String, u32> = BTreeMap::new();
+            for (id, piece) in pieces.into_iter().enumerate() {
+                special.insert(piece, id as u32);
+            }
+            let tokens = [
+                "<|startofcontext|>",
+                "<|startoftranscript|>",
+                "<|emo:undefined|>",
+                "<|en|>",
+                "<|en|>",
+                "<|pnc|>",
+                "<|noitn|>",
+                "<|noromanized|>",
+                "<|notimestamp|>",
+                "<|nodiarize|>",
+            ];
+            let mut resolved = Vec::with_capacity(tokens.len());
+            let mut ok = true;
+            for tok in tokens {
+                if let Some(&id) = special.get(tok) {
+                    resolved.push(id);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return (resolved, 3, 4, Some(6), Some(7));
+            }
+        }
+        return (fallback, 3, 4, Some(6), Some(7));
+    }
+
     let fallback = vec![7, 4, 16, 64, 64, 5, 9, 11, 13];
     let tk_path = checkpoint_dir.join("tokenizer.json");
     let Ok(bytes) = std::fs::read(&tk_path) else {
-        return (fallback, 3, 4);
+        return (fallback, 3, 4, None, None);
     };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return (fallback, 3, 4);
+        return (fallback, 3, 4, None, None);
     };
     let mut special: BTreeMap<String, u32> = BTreeMap::new();
     if let Some(arr) = v.get("added_tokens").and_then(|a| a.as_array()) {
@@ -473,17 +671,34 @@ fn resolve_default_prompt_ids(checkpoint_dir: &Path) -> (Vec<u32>, usize, usize)
     let mut resolved = Vec::with_capacity(tokens.len());
     for tok in tokens {
         let Some(&id) = special.get(tok) else {
-            return (fallback, 3, 4);
+            return (fallback, 3, 4, None, None);
         };
         resolved.push(id);
     }
-    (resolved, 3, 4)
+    (resolved, 3, 4, None, None)
 }
 
 pub fn compile_canary_model(
     checkpoint_dir: &Path,
     n_cu: u32,
 ) -> Result<(Model, Vec<SectionData>), String> {
+    let cfg_bytes = std::fs::read(checkpoint_dir.join("config.json"))
+        .map_err(|e| format!("read config.json: {e}"))?;
+    let cfg: nn_graph::models::config::CanaryConfig =
+        serde_json::from_slice(&cfg_bytes).map_err(|e| format!("parse CanaryConfig: {e}"))?;
+    let (ec, dc) = cfg.resolved();
+    let indic = cfg.is_indic();
+
+    let dec_fc1_anchor = if indic {
+        "model.decoder.layers.0.third_sub_layer.dense_in.weight"
+    } else {
+        "model.decoder.layers.0.mlp.fc1.weight"
+    };
+    let dec_fc2_anchor = if indic {
+        "model.decoder.layers.0.third_sub_layer.dense_out.weight"
+    } else {
+        "model.decoder.layers.0.mlp.fc2.weight"
+    };
     for (lowering, anchor) in [
         (
             crate::rewrite_lower::Lowering::ConvOutputAct,
@@ -499,12 +714,9 @@ pub fn compile_canary_model(
         ),
         (
             crate::rewrite_lower::Lowering::ConvOutputAct,
-            "model.decoder.layers.0.mlp.fc1.weight",
+            dec_fc1_anchor,
         ),
-        (
-            crate::rewrite_lower::Lowering::ConvResidual,
-            "model.decoder.layers.0.mlp.fc2.weight",
-        ),
+        (crate::rewrite_lower::Lowering::ConvResidual, dec_fc2_anchor),
     ] {
         if crate::rewrite_lower::fused_weight(lowering, anchor) == Some(false) {
             return Err(format!(
@@ -512,13 +724,6 @@ pub fn compile_canary_model(
             ));
         }
     }
-
-    let cfg_bytes = std::fs::read(checkpoint_dir.join("config.json"))
-        .map_err(|e| format!("read config.json: {e}"))?;
-    let cfg: nn_graph::models::config::CanaryConfig =
-        serde_json::from_slice(&cfg_bytes).map_err(|e| format!("parse CanaryConfig: {e}"))?;
-    let ec = &cfg.encoder_config;
-    let dc = &cfg.decoder_config;
 
     let enc_layers_n = ec.num_hidden_layers as usize;
     let enc_dim = ec.hidden_size as u32;
@@ -560,7 +765,8 @@ pub fn compile_canary_model(
         return Err("Canary encoder scale_input=true is not yet lowered".into());
     }
 
-    let (prompt_ids, lang_src_idx, lang_tgt_idx) = resolve_default_prompt_ids(checkpoint_dir);
+    let (prompt_ids, lang_src_idx, lang_tgt_idx, lang_itn_idx, lang_rom_idx) =
+        resolve_default_prompt_ids(checkpoint_dir, indic);
     let eos_id = cfg.eos_token_id;
     let pad_id = cfg.pad_token_id;
 
@@ -587,54 +793,55 @@ pub fn compile_canary_model(
         "const.enc.rel_pos_emb#bf16",
         build_enc_rel_pos_bf16(MAX_ENC_PER_SLOT, enc_dim),
     );
-    let dec_pos_bf16 = init_b.tensor_init(
-        "const.dec.sin_pos#bf16",
-        build_dec_sin_pos_bf16(MAX_DEC_PER_SLOT, dec_dim),
-    );
+    let dec_pos_key = "model.decoder.embedding.position_embedding.pos_enc";
+    let (dec_pos_bf16, dec_pos_max) = if indic && reader.elem_count(dec_pos_key).is_ok() {
+        let max_pos = dc.max_position_embeddings as usize;
+        let t = wb.bind_bf16_rows(
+            &mut init_b,
+            format!("{dec_pos_key}#bf16"),
+            &[(dec_pos_key, max_pos)],
+            max_pos,
+            dec_dim as usize,
+        )?;
+        (t, max_pos as u32)
+    } else {
+        let t = init_b.tensor_init(
+            "const.dec.sin_pos#bf16",
+            build_dec_sin_pos_bf16(MAX_DEC_PER_SLOT, dec_dim),
+        );
+        (t, MAX_DEC_PER_SLOT)
+    };
 
     // 3. Subsampler weights (F16 convs, F32 biases, native BF16 linear in FCW order)
-    let sub_c0_w = wb.bind_f16(
-        &mut init_b,
-        "model.encoder.subsampling.layers.0.weight",
-        256 * 9,
-    )?;
-    let sub_c0_b = wb.bind_f32(&mut init_b, "model.encoder.subsampling.layers.0.bias", 256)?;
-    let sub_c2_w = wb.bind_f16(
-        &mut init_b,
-        "model.encoder.subsampling.layers.2.weight",
-        256 * 9,
-    )?;
-    let sub_c2_b = wb.bind_f32(&mut init_b, "model.encoder.subsampling.layers.2.bias", 256)?;
-    let sub_c3_w = wb.bind_f16(
-        &mut init_b,
-        "model.encoder.subsampling.layers.3.weight",
-        256 * 256,
-    )?;
-    let sub_c3_b = wb.bind_f32(&mut init_b, "model.encoder.subsampling.layers.3.bias", 256)?;
-    let sub_c5_w = wb.bind_f16(
-        &mut init_b,
-        "model.encoder.subsampling.layers.5.weight",
-        256 * 9,
-    )?;
-    let sub_c5_b = wb.bind_f32(&mut init_b, "model.encoder.subsampling.layers.5.bias", 256)?;
-    let sub_c6_w = wb.bind_f16(
-        &mut init_b,
-        "model.encoder.subsampling.layers.6.weight",
-        256 * 256,
-    )?;
-    let sub_c6_b = wb.bind_f32(&mut init_b, "model.encoder.subsampling.layers.6.bias", 256)?;
+    let sub_p = if indic {
+        "model.encoder.pre_encode.conv"
+    } else {
+        "model.encoder.subsampling.layers"
+    };
+    let sub_lin_p = if indic {
+        "model.encoder.pre_encode.out"
+    } else {
+        "model.encoder.subsampling.linear"
+    };
+    let sub_c0_w = wb.bind_f16(&mut init_b, &format!("{sub_p}.0.weight"), 256 * 9)?;
+    let sub_c0_b = wb.bind_f32(&mut init_b, &format!("{sub_p}.0.bias"), 256)?;
+    let sub_c2_w = wb.bind_f16(&mut init_b, &format!("{sub_p}.2.weight"), 256 * 9)?;
+    let sub_c2_b = wb.bind_f32(&mut init_b, &format!("{sub_p}.2.bias"), 256)?;
+    let sub_c3_w = wb.bind_f16(&mut init_b, &format!("{sub_p}.3.weight"), 256 * 256)?;
+    let sub_c3_b = wb.bind_f32(&mut init_b, &format!("{sub_p}.3.bias"), 256)?;
+    let sub_c5_w = wb.bind_f16(&mut init_b, &format!("{sub_p}.5.weight"), 256 * 9)?;
+    let sub_c5_b = wb.bind_f32(&mut init_b, &format!("{sub_p}.5.bias"), 256)?;
+    let sub_c6_w = wb.bind_f16(&mut init_b, &format!("{sub_p}.6.weight"), 256 * 256)?;
+    let sub_c6_b = wb.bind_f32(&mut init_b, &format!("{sub_p}.6.bias"), 256)?;
+    let sub_out_w_name = format!("{sub_lin_p}.weight");
     let sub_out_w = wb.bind_bf16_rows(
         &mut init_b,
-        "model.encoder.subsampling.linear.weight#bf16".into(),
-        &[("model.encoder.subsampling.linear.weight", enc_dim as usize)],
+        format!("{sub_out_w_name}#bf16"),
+        &[(&sub_out_w_name, enc_dim as usize)],
         enc_dim as usize,
         4096,
     )?;
-    let sub_out_b = wb.bind_f32(
-        &mut init_b,
-        "model.encoder.subsampling.linear.bias",
-        enc_dim as usize,
-    )?;
+    let sub_out_b = wb.bind_f32(&mut init_b, &format!("{sub_lin_p}.bias"), enc_dim as usize)?;
 
     // 4. Encoder layers (FastConformer, native BF16 weights + F32 norms/biases/folded-BN DWConv)
     let mut enc_layers = Vec::with_capacity(enc_layers_n);
@@ -643,14 +850,19 @@ pub fn compile_canary_model(
         let c_dim = enc_dim as usize;
         let ff_dim = enc_ffn as usize;
         let k_len = enc_conv_k as usize;
+        let bn_p = if indic {
+            "conv.batch_norm"
+        } else {
+            "conv.norm"
+        };
 
         let bn_names = [
             format!("{p}.conv.depthwise_conv.weight"),
             format!("{p}.conv.depthwise_conv.bias"),
-            format!("{p}.conv.norm.weight"),
-            format!("{p}.conv.norm.bias"),
-            format!("{p}.conv.norm.running_mean"),
-            format!("{p}.conv.norm.running_var"),
+            format!("{p}.{bn_p}.weight"),
+            format!("{p}.{bn_p}.bias"),
+            format!("{p}.{bn_p}.running_mean"),
+            format!("{p}.{bn_p}.running_var"),
         ];
         let mut bn_sources = Vec::with_capacity(6);
         bn_sources.push(wb.check_elems(&bn_names[0], c_dim * k_len)?);
@@ -686,9 +898,30 @@ pub fn compile_canary_model(
             },
         );
 
-        let qw = format!("{p}.self_attn.q_proj.weight");
-        let kw = format!("{p}.self_attn.k_proj.weight");
-        let vw = format!("{p}.self_attn.v_proj.weight");
+        let (q_s, k_s, v_s, o_s, rel_s, bu_s, bv_s) = if indic {
+            (
+                "linear_q",
+                "linear_k",
+                "linear_v",
+                "linear_out",
+                "linear_pos",
+                "pos_bias_u",
+                "pos_bias_v",
+            )
+        } else {
+            (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "relative_k_proj",
+                "bias_u",
+                "bias_v",
+            )
+        };
+        let qw = format!("{p}.self_attn.{q_s}.weight");
+        let kw = format!("{p}.self_attn.{k_s}.weight");
+        let vw = format!("{p}.self_attn.{v_s}.weight");
         let attn_qkv_w = wb.bind_bf16_rows(
             &mut init_b,
             format!("{p}.self_attn.qkv_proj.weight#bf16"),
@@ -696,9 +929,9 @@ pub fn compile_canary_model(
             3 * c_dim,
             c_dim,
         )?;
-        let qb = format!("{p}.self_attn.q_proj.bias");
-        let kb = format!("{p}.self_attn.k_proj.bias");
-        let vb = format!("{p}.self_attn.v_proj.bias");
+        let qb = format!("{p}.self_attn.{q_s}.bias");
+        let kb = format!("{p}.self_attn.{k_s}.bias");
+        let vb = format!("{p}.self_attn.{v_s}.bias");
         let attn_qkv_b = wb.bind_f32_concat(
             &mut init_b,
             format!("{p}.self_attn.qkv_proj.bias"),
@@ -746,21 +979,21 @@ pub fn compile_canary_model(
             attn_qkv_b,
             attn_rel_k_w: wb.bind_bf16_rows(
                 &mut init_b,
-                format!("{p}.self_attn.relative_k_proj.weight#bf16"),
-                &[(&format!("{p}.self_attn.relative_k_proj.weight"), c_dim)],
+                format!("{p}.self_attn.{rel_s}.weight#bf16"),
+                &[(&format!("{p}.self_attn.{rel_s}.weight"), c_dim)],
                 c_dim,
                 c_dim,
             )?,
-            attn_bias_u: wb.bind_f32(&mut init_b, &format!("{p}.self_attn.bias_u"), c_dim)?,
-            attn_bias_v: wb.bind_f32(&mut init_b, &format!("{p}.self_attn.bias_v"), c_dim)?,
+            attn_bias_u: wb.bind_f32(&mut init_b, &format!("{p}.self_attn.{bu_s}"), c_dim)?,
+            attn_bias_v: wb.bind_f32(&mut init_b, &format!("{p}.self_attn.{bv_s}"), c_dim)?,
             attn_o_w: wb.bind_bf16_rows(
                 &mut init_b,
-                format!("{p}.self_attn.o_proj.weight#bf16"),
-                &[(&format!("{p}.self_attn.o_proj.weight"), c_dim)],
+                format!("{p}.self_attn.{o_s}.weight#bf16"),
+                &[(&format!("{p}.self_attn.{o_s}.weight"), c_dim)],
                 c_dim,
                 c_dim,
             )?,
-            attn_o_b: wb.bind_f32(&mut init_b, &format!("{p}.self_attn.o_proj.bias"), c_dim)?,
+            attn_o_b: wb.bind_f32(&mut init_b, &format!("{p}.self_attn.{o_s}.bias"), c_dim)?,
             norm_conv_w: wb.bind_f32(&mut init_b, &format!("{p}.norm_conv.weight"), c_dim)?,
             norm_conv_b: wb.bind_f32(&mut init_b, &format!("{p}.norm_conv.bias"), c_dim)?,
             conv_pw1_w: wb.bind_bf16_rows(
@@ -826,7 +1059,24 @@ pub fn compile_canary_model(
     }
 
     // 5. Decoder weights (native BF16)
-    let tok_emb_key = "model.decoder.embed_tokens.weight";
+    let tok_emb_key = if indic {
+        "model.decoder.embedding.token_embedding.weight"
+    } else {
+        "model.decoder.embed_tokens.weight"
+    };
+    let head_p = if indic { "lm_head" } else { "proj_out" };
+    let head_w_key = format!("{head_p}.weight");
+    let head_b_key = format!("{head_p}.bias");
+    let emb_ln_p = if indic {
+        "model.decoder.embedding.layer_norm"
+    } else {
+        "model.decoder.embedding_layernorm"
+    };
+    let final_ln_p = if indic {
+        "model.decoder.final_layer_norm"
+    } else {
+        "model.decoder.norm"
+    };
     let dec_embed_bf16 = wb.bind_bf16_rows(
         &mut init_b,
         format!("{tok_emb_key}#bf16"),
@@ -834,39 +1084,68 @@ pub fn compile_canary_model(
         vocab as usize,
         dec_dim as usize,
     )?;
-    let dec_lm_head_bf16 = if reader.elem_count("proj_out.weight").is_ok() {
+    let dec_lm_head_bf16 = if reader.elem_count(&head_w_key).is_ok() {
         wb.bind_bf16_rows(
             &mut init_b,
-            "proj_out.weight#bf16".into(),
-            &[("proj_out.weight", vocab as usize)],
+            format!("{head_w_key}#bf16"),
+            &[(&head_w_key, vocab as usize)],
             vocab as usize,
             dec_dim as usize,
         )?
     } else {
         dec_embed_bf16
     };
-    let dec_lm_head_b = wb.bind_f32(&mut init_b, "proj_out.bias", vocab as usize)?;
-    let dec_emb_ln_w = wb.bind_f32(
+    let dec_lm_head_b = wb.bind_f32(&mut init_b, &head_b_key, vocab as usize)?;
+    let dec_emb_ln_w = wb.bind_f32(&mut init_b, &format!("{emb_ln_p}.weight"), dec_dim as usize)?;
+    let dec_emb_ln_b = wb.bind_f32(&mut init_b, &format!("{emb_ln_p}.bias"), dec_dim as usize)?;
+    let dec_final_ln_w = wb.bind_f32(
         &mut init_b,
-        "model.decoder.embedding_layernorm.weight",
+        &format!("{final_ln_p}.weight"),
         dec_dim as usize,
     )?;
-    let dec_emb_ln_b = wb.bind_f32(
-        &mut init_b,
-        "model.decoder.embedding_layernorm.bias",
-        dec_dim as usize,
-    )?;
-    let dec_final_ln_w = wb.bind_f32(&mut init_b, "model.decoder.norm.weight", dec_dim as usize)?;
-    let dec_final_ln_b = wb.bind_f32(&mut init_b, "model.decoder.norm.bias", dec_dim as usize)?;
+    let dec_final_ln_b =
+        wb.bind_f32(&mut init_b, &format!("{final_ln_p}.bias"), dec_dim as usize)?;
 
     let mut dec_layers = Vec::with_capacity(dec_layers_n);
     for l in 0..dec_layers_n {
         let p = format!("model.decoder.layers.{l}");
         let d = dec_dim as usize;
         let ff = dec_ffn as usize;
-        let sqw = format!("{p}.self_attn.q_proj.weight");
-        let skw = format!("{p}.self_attn.k_proj.weight");
-        let svw = format!("{p}.self_attn.v_proj.weight");
+        let (ln1, ln2, ln3) = if indic {
+            ("layer_norm_1", "layer_norm_2", "layer_norm_3")
+        } else {
+            (
+                "input_layernorm",
+                "post_attention_layernorm",
+                "final_layernorm",
+            )
+        };
+        let (sa_p, ca_p, q_s, k_s, v_s, o_s, f1_s, f2_s) = if indic {
+            (
+                "first_sub_layer",
+                "second_sub_layer",
+                "query_net",
+                "key_net",
+                "value_net",
+                "out_projection",
+                "third_sub_layer.dense_in",
+                "third_sub_layer.dense_out",
+            )
+        } else {
+            (
+                "self_attn",
+                "encoder_attn",
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "mlp.fc1",
+                "mlp.fc2",
+            )
+        };
+        let sqw = format!("{p}.{sa_p}.{q_s}.weight");
+        let skw = format!("{p}.{sa_p}.{k_s}.weight");
+        let svw = format!("{p}.{sa_p}.{v_s}.weight");
         let self_qkv_w = wb.bind_bf16_rows(
             &mut init_b,
             format!("{p}.self_attn.qkv_proj.weight#bf16"),
@@ -874,16 +1153,16 @@ pub fn compile_canary_model(
             3 * d,
             d,
         )?;
-        let sqb = format!("{p}.self_attn.q_proj.bias");
-        let skb = format!("{p}.self_attn.k_proj.bias");
-        let svb = format!("{p}.self_attn.v_proj.bias");
+        let sqb = format!("{p}.{sa_p}.{q_s}.bias");
+        let skb = format!("{p}.{sa_p}.{k_s}.bias");
+        let svb = format!("{p}.{sa_p}.{v_s}.bias");
         let self_qkv_b = wb.bind_f32_concat(
             &mut init_b,
             format!("{p}.self_attn.qkv_proj.bias"),
             &[(&sqb, d), (&skb, d), (&svb, d)],
         )?;
-        let ckw = format!("{p}.encoder_attn.k_proj.weight");
-        let cvw = format!("{p}.encoder_attn.v_proj.weight");
+        let ckw = format!("{p}.{ca_p}.{k_s}.weight");
+        let cvw = format!("{p}.{ca_p}.{v_s}.weight");
         let cross_kv_w = wb.bind_bf16_rows(
             &mut init_b,
             format!("{p}.encoder_attn.kv_proj.weight#bf16"),
@@ -891,72 +1170,64 @@ pub fn compile_canary_model(
             2 * d,
             d,
         )?;
-        let ckb = format!("{p}.encoder_attn.k_proj.bias");
-        let cvb = format!("{p}.encoder_attn.v_proj.bias");
+        let ckb = format!("{p}.{ca_p}.{k_s}.bias");
+        let cvb = format!("{p}.{ca_p}.{v_s}.bias");
         let cross_kv_b = wb.bind_f32_concat(
             &mut init_b,
             format!("{p}.encoder_attn.kv_proj.bias"),
             &[(&ckb, d), (&cvb, d)],
         )?;
         dec_layers.push(CanaryDecLayer {
-            self_norm_w: wb.bind_f32(&mut init_b, &format!("{p}.input_layernorm.weight"), d)?,
-            self_norm_b: wb.bind_f32(&mut init_b, &format!("{p}.input_layernorm.bias"), d)?,
+            self_norm_w: wb.bind_f32(&mut init_b, &format!("{p}.{ln1}.weight"), d)?,
+            self_norm_b: wb.bind_f32(&mut init_b, &format!("{p}.{ln1}.bias"), d)?,
             self_qkv_w,
             self_qkv_b,
             self_o_w: wb.bind_bf16_rows(
                 &mut init_b,
-                format!("{p}.self_attn.o_proj.weight#bf16"),
-                &[(&format!("{p}.self_attn.o_proj.weight"), d)],
+                format!("{p}.{sa_p}.{o_s}.weight#bf16"),
+                &[(&format!("{p}.{sa_p}.{o_s}.weight"), d)],
                 d,
                 d,
             )?,
-            self_o_b: wb.bind_f32(&mut init_b, &format!("{p}.self_attn.o_proj.bias"), d)?,
-            cross_norm_w: wb.bind_f32(
-                &mut init_b,
-                &format!("{p}.post_attention_layernorm.weight"),
-                d,
-            )?,
-            cross_norm_b: wb.bind_f32(
-                &mut init_b,
-                &format!("{p}.post_attention_layernorm.bias"),
-                d,
-            )?,
+            self_o_b: wb.bind_f32(&mut init_b, &format!("{p}.{sa_p}.{o_s}.bias"), d)?,
+            cross_norm_w: wb.bind_f32(&mut init_b, &format!("{p}.{ln2}.weight"), d)?,
+            cross_norm_b: wb.bind_f32(&mut init_b, &format!("{p}.{ln2}.bias"), d)?,
             cross_q_w: wb.bind_bf16_rows(
                 &mut init_b,
-                format!("{p}.encoder_attn.q_proj.weight#bf16"),
-                &[(&format!("{p}.encoder_attn.q_proj.weight"), d)],
+                format!("{p}.{ca_p}.{q_s}.weight#bf16"),
+                &[(&format!("{p}.{ca_p}.{q_s}.weight"), d)],
                 d,
                 d,
             )?,
-            cross_q_b: wb.bind_f32(&mut init_b, &format!("{p}.encoder_attn.q_proj.bias"), d)?,
+            cross_q_b: wb.bind_f32(&mut init_b, &format!("{p}.{ca_p}.{q_s}.bias"), d)?,
             cross_kv_w,
             cross_kv_b,
             cross_o_w: wb.bind_bf16_rows(
                 &mut init_b,
-                format!("{p}.encoder_attn.o_proj.weight#bf16"),
-                &[(&format!("{p}.encoder_attn.o_proj.weight"), d)],
+                format!("{p}.{ca_p}.{o_s}.weight#bf16"),
+                &[(&format!("{p}.{ca_p}.{o_s}.weight"), d)],
                 d,
                 d,
             )?,
-            cross_o_b: wb.bind_f32(&mut init_b, &format!("{p}.encoder_attn.o_proj.bias"), d)?,
-            ffn_norm_w: wb.bind_f32(&mut init_b, &format!("{p}.final_layernorm.weight"), d)?,
-            ffn_norm_b: wb.bind_f32(&mut init_b, &format!("{p}.final_layernorm.bias"), d)?,
+            cross_o_b: wb.bind_f32(&mut init_b, &format!("{p}.{ca_p}.{o_s}.bias"), d)?,
+            ffn_norm_w: wb.bind_f32(&mut init_b, &format!("{p}.{ln3}.weight"), d)?,
+            ffn_norm_b: wb.bind_f32(&mut init_b, &format!("{p}.{ln3}.bias"), d)?,
             fc1_w: wb.bind_bf16_rows(
                 &mut init_b,
-                format!("{p}.mlp.fc1.weight#bf16"),
-                &[(&format!("{p}.mlp.fc1.weight"), ff)],
+                format!("{p}.{f1_s}.weight#bf16"),
+                &[(&format!("{p}.{f1_s}.weight"), ff)],
                 ff,
                 d,
             )?,
-            fc1_b: wb.bind_f32(&mut init_b, &format!("{p}.mlp.fc1.bias"), ff)?,
+            fc1_b: wb.bind_f32(&mut init_b, &format!("{p}.{f1_s}.bias"), ff)?,
             fc2_w: wb.bind_bf16_rows(
                 &mut init_b,
-                format!("{p}.mlp.fc2.weight#bf16"),
-                &[(&format!("{p}.mlp.fc2.weight"), d)],
+                format!("{p}.{f2_s}.weight#bf16"),
+                &[(&format!("{p}.{f2_s}.weight"), d)],
                 d,
                 ff,
             )?,
-            fc2_b: wb.bind_f32(&mut init_b, &format!("{p}.mlp.fc2.bias"), d)?,
+            fc2_b: wb.bind_f32(&mut init_b, &format!("{p}.{f2_s}.bias"), d)?,
         });
     }
 
@@ -1508,7 +1779,7 @@ pub fn compile_canary_model(
                 width: dec_dim,
                 batch: bs,
                 is_bf16: true,
-                max_pos: MAX_DEC_PER_SLOT,
+                max_pos: dec_pos_max,
             }
             .apply(inst);
         });
@@ -1917,6 +2188,12 @@ pub fn compile_canary_model(
     params.insert("encdec.prompt_len".into(), prompt_ids.len() as u64);
     params.insert("encdec.lang_prompt_src_idx".into(), lang_src_idx as u64);
     params.insert("encdec.lang_prompt_tgt_idx".into(), lang_tgt_idx as u64);
+    if let Some(itn_idx) = lang_itn_idx {
+        params.insert("encdec.lang_prompt_itn_idx".into(), itn_idx as u64);
+    }
+    if let Some(rom_idx) = lang_rom_idx {
+        params.insert("encdec.lang_prompt_rom_idx".into(), rom_idx as u64);
+    }
     for (idx, &tok) in prompt_ids.iter().enumerate() {
         params.insert(format!("encdec.prompt.{idx}"), u64::from(tok));
     }

@@ -9,8 +9,8 @@ use crate::op::{ActKind, Op, PadMode};
 use crate::{DType, Dim, Graph, Nn, TensorId};
 
 pub fn build(cfg: &CanaryConfig) -> Graph {
-    let e = &cfg.encoder_config;
-    let d = &cfg.decoder_config;
+    let (e, d) = cfg.resolved();
+    let indic = cfg.is_indic();
     let mut nn = Nn::new(DType::BF16, DType::BF16);
     let b = nn.sym("B");
     let t = nn.sym("T");
@@ -56,9 +56,14 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
         // 2. Relative-positional self-attention: LN -> Q/K/V -> Attn -> O -> residual
         let residual = enc;
         let na = nn.layernorm(&format!("{p}.norm_self_att"), enc, h, eps);
-        let q = nn.linear(&format!("{p}.self_attn.q_proj"), na, h, h, e.attention_bias);
-        let k = nn.linear(&format!("{p}.self_attn.k_proj"), na, h, h, e.attention_bias);
-        let v = nn.linear(&format!("{p}.self_attn.v_proj"), na, h, h, e.attention_bias);
+        let (q_s, k_s, v_s, o_s) = if indic {
+            ("linear_q", "linear_k", "linear_v", "linear_out")
+        } else {
+            ("q_proj", "k_proj", "v_proj", "o_proj")
+        };
+        let q = nn.linear(&format!("{p}.self_attn.{q_s}"), na, h, h, e.attention_bias);
+        let k = nn.linear(&format!("{p}.self_attn.{k_s}"), na, h, h, e.attention_bias);
+        let v = nn.linear(&format!("{p}.self_attn.{v_s}"), na, h, h, e.attention_bias);
         let q = nn.reshape(
             q,
             [
@@ -89,7 +94,7 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
         let attn = nn.attention(q, k, v, nh, nh, hd as u32, false, None, None);
         let attn = nn.reshape(attn, [b.clone(), t.clone(), Dim::stat(h)]);
         let o = nn.linear(
-            &format!("{p}.self_attn.o_proj"),
+            &format!("{p}.self_attn.{o_s}"),
             attn,
             h,
             h,
@@ -193,7 +198,12 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
         nn.shape([b.clone(), s.clone(), Dim::stat(dh)]),
         DType::BF16,
     );
-    let mut dec = nn.layernorm("model.decoder.embedding_layernorm", dec_in, dh, d_eps);
+    let emb_ln_name = if indic {
+        "model.decoder.embedding.layer_norm"
+    } else {
+        "model.decoder.embedding_layernorm"
+    };
+    let mut dec = nn.layernorm(emb_ln_name, dec_in, dh, d_eps);
 
     for l in 0..d.num_hidden_layers {
         let p = format!("model.decoder.layers.{l}");
@@ -201,23 +211,39 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
 
         // Causal self-attention
         let residual = dec;
-        let n_self = nn.layernorm(&format!("{p}.input_layernorm"), dec, dh, d_eps);
+        let ln1 = if indic {
+            format!("{p}.layer_norm_1")
+        } else {
+            format!("{p}.input_layernorm")
+        };
+        let (sa_p, sa_q, sa_k, sa_v, sa_o) = if indic {
+            (
+                "first_sub_layer",
+                "query_net",
+                "key_net",
+                "value_net",
+                "out_projection",
+            )
+        } else {
+            ("self_attn", "q_proj", "k_proj", "v_proj", "o_proj")
+        };
+        let n_self = nn.layernorm(&ln1, dec, dh, d_eps);
         let sq = nn.linear(
-            &format!("{p}.self_attn.q_proj"),
+            &format!("{p}.{sa_p}.{sa_q}"),
             n_self,
             dh,
             i64::from(d_nh) * d_hd,
             d.attention_bias,
         );
         let sk = nn.linear(
-            &format!("{p}.self_attn.k_proj"),
+            &format!("{p}.{sa_p}.{sa_k}"),
             n_self,
             dh,
             i64::from(d_kvh) * d_hd,
             d.attention_bias,
         );
         let sv = nn.linear(
-            &format!("{p}.self_attn.v_proj"),
+            &format!("{p}.{sa_p}.{sa_v}"),
             n_self,
             dh,
             i64::from(d_kvh) * d_hd,
@@ -256,7 +282,7 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
             [b.clone(), s.clone(), Dim::stat(i64::from(d_nh) * d_hd)],
         );
         let so = nn.linear(
-            &format!("{p}.self_attn.o_proj"),
+            &format!("{p}.{sa_p}.{sa_o}"),
             sa,
             i64::from(d_nh) * d_hd,
             dh,
@@ -266,23 +292,39 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
 
         // Cross-attention over encoder output
         let residual = dec;
-        let n_cross = nn.layernorm(&format!("{p}.post_attention_layernorm"), dec, dh, d_eps);
+        let ln2 = if indic {
+            format!("{p}.layer_norm_2")
+        } else {
+            format!("{p}.post_attention_layernorm")
+        };
+        let (ca_p, ca_q, ca_k, ca_v, ca_o) = if indic {
+            (
+                "second_sub_layer",
+                "query_net",
+                "key_net",
+                "value_net",
+                "out_projection",
+            )
+        } else {
+            ("encoder_attn", "q_proj", "k_proj", "v_proj", "o_proj")
+        };
+        let n_cross = nn.layernorm(&ln2, dec, dh, d_eps);
         let cq = nn.linear(
-            &format!("{p}.encoder_attn.q_proj"),
+            &format!("{p}.{ca_p}.{ca_q}"),
             n_cross,
             dh,
             i64::from(d_nh) * d_hd,
             d.attention_bias,
         );
         let ck = nn.linear(
-            &format!("{p}.encoder_attn.k_proj"),
+            &format!("{p}.{ca_p}.{ca_k}"),
             enc,
             h,
             i64::from(d_kvh) * d_hd,
             d.attention_bias,
         );
         let cv = nn.linear(
-            &format!("{p}.encoder_attn.v_proj"),
+            &format!("{p}.{ca_p}.{ca_v}"),
             enc,
             h,
             i64::from(d_kvh) * d_hd,
@@ -321,7 +363,7 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
             [b.clone(), s.clone(), Dim::stat(i64::from(d_nh) * d_hd)],
         );
         let co = nn.linear(
-            &format!("{p}.encoder_attn.o_proj"),
+            &format!("{p}.{ca_p}.{ca_o}"),
             ca,
             i64::from(d_nh) * d_hd,
             dh,
@@ -331,17 +373,36 @@ pub fn build(cfg: &CanaryConfig) -> Graph {
 
         // ReLU FFN
         let residual = dec;
-        let n_mlp = nn.layernorm(&format!("{p}.final_layernorm"), dec, dh, d_eps);
-        let fc1 = nn.linear(&format!("{p}.mlp.fc1"), n_mlp, dh, d_inter, true);
+        let ln3 = if indic {
+            format!("{p}.layer_norm_3")
+        } else {
+            format!("{p}.final_layernorm")
+        };
+        let (fc1_name, fc2_name) = if indic {
+            (
+                format!("{p}.third_sub_layer.dense_in"),
+                format!("{p}.third_sub_layer.dense_out"),
+            )
+        } else {
+            (format!("{p}.mlp.fc1"), format!("{p}.mlp.fc2"))
+        };
+        let n_mlp = nn.layernorm(&ln3, dec, dh, d_eps);
+        let fc1 = nn.linear(&fc1_name, n_mlp, dh, d_inter, true);
         let fc1 = nn.act(ActKind::Relu, fc1);
-        let fc2 = nn.linear(&format!("{p}.mlp.fc2"), fc1, d_inter, dh, true);
+        let fc2 = nn.linear(&fc2_name, fc1, d_inter, dh, true);
         dec = nn.add(residual, fc2);
 
         nn.end_block();
     }
 
-    dec = nn.layernorm("model.decoder.norm", dec, dh, d_eps);
-    let logits = nn.linear("proj_out", dec, dh, d.vocab_size, true);
+    let final_ln_name = if indic {
+        "model.decoder.final_layer_norm"
+    } else {
+        "model.decoder.norm"
+    };
+    let head_name = if indic { "lm_head" } else { "proj_out" };
+    dec = nn.layernorm(final_ln_name, dec, dh, d_eps);
+    let logits = nn.linear(head_name, dec, dh, d.vocab_size, true);
     nn.mark_output(logits);
     nn.finish()
 }

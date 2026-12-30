@@ -72,6 +72,8 @@ pub struct PacketEncDecTranscriber {
     prompt_ids: Vec<u32>,
     lang_src_idx: Option<usize>,
     lang_tgt_idx: Option<usize>,
+    lang_itn_idx: Option<usize>,
+    lang_rom_idx: Option<usize>,
 
     // Slot pool
     slots: Vec<Option<SlotState>>,
@@ -224,6 +226,12 @@ impl PacketEncDecTranscriber {
         let lang_tgt_idx = bound
             .optional_parameter("encdec.lang_prompt_tgt_idx")
             .map(|v| v as usize);
+        let lang_itn_idx = bound
+            .optional_parameter("encdec.lang_prompt_itn_idx")
+            .map(|v| v as usize);
+        let lang_rom_idx = bound
+            .optional_parameter("encdec.lang_prompt_rom_idx")
+            .map(|v| v as usize);
 
         let mut slots = Vec::with_capacity(max_slots);
         slots.resize_with(max_slots, || None);
@@ -261,6 +269,8 @@ impl PacketEncDecTranscriber {
             prompt_ids,
             lang_src_idx,
             lang_tgt_idx,
+            lang_itn_idx,
+            lang_rom_idx,
             slots,
             stream_to_slot: BTreeMap::new(),
             next_stream_id: 1,
@@ -618,7 +628,28 @@ impl Transcriber for PacketEncDecTranscriber {
                 #[cfg(feature = "hf-tokenizer")]
                 if self.lang_src_idx.is_some() && self.lang_tgt_idx.is_some() {
                     let norm = other.trim().to_ascii_lowercase();
-                    if self.tokenizer.token_to_id(&format!("<|{norm}|>")).is_some() {
+                    let (base_lang, mode) = match norm.split_once('-') {
+                        Some((l, m)) => (l, Some(m)),
+                        None => (norm.as_str(), None),
+                    };
+                    let mode_ok = match mode {
+                        None | Some("native") => true,
+                        Some("mixed" | "itn") => {
+                            self.lang_itn_idx.is_some()
+                                && self.tokenizer.token_to_id("<|itn|>").is_some()
+                        }
+                        Some("romanized" | "romanised") => {
+                            self.lang_rom_idx.is_some()
+                                && self.tokenizer.token_to_id("<|romanized|>").is_some()
+                        }
+                        Some(_) => false,
+                    };
+                    if mode_ok
+                        && self
+                            .tokenizer
+                            .token_to_id(&format!("<|{base_lang}|>"))
+                            .is_some()
+                    {
                         return Ok(Some(norm));
                     }
                 }
@@ -675,10 +706,14 @@ impl Transcriber for PacketEncDecTranscriber {
             return Ok(None);
         };
         #[cfg(feature = "hf-tokenizer")]
-        if let (Some(ref lang_code), Some(src_i), Some(tgt_i)) =
+        if let (Some(ref lang_spec), Some(src_i), Some(tgt_i)) =
             (&lang, self.lang_src_idx, self.lang_tgt_idx)
         {
-            if let Some(tok_id) = self.tokenizer.token_to_id(&format!("<|{lang_code}|>")) {
+            let (base_lang, mode) = match lang_spec.split_once('-') {
+                Some((l, m)) => (l, Some(m)),
+                None => (lang_spec.as_str(), None),
+            };
+            if let Some(tok_id) = self.tokenizer.token_to_id(&format!("<|{base_lang}|>")) {
                 if let Some(&slot_idx) = self.stream_to_slot.get(&id) {
                     if let Some(slot) = self.slots[slot_idx].as_mut() {
                         let mut p = self.prompt_ids.clone();
@@ -687,6 +722,28 @@ impl Transcriber for PacketEncDecTranscriber {
                         }
                         if tgt_i < p.len() {
                             p[tgt_i] = tok_id;
+                        }
+                        match mode {
+                            Some("mixed" | "itn") => {
+                                if let (Some(idx), Some(itn_id)) =
+                                    (self.lang_itn_idx, self.tokenizer.token_to_id("<|itn|>"))
+                                {
+                                    if idx < p.len() {
+                                        p[idx] = itn_id;
+                                    }
+                                }
+                            }
+                            Some("romanized" | "romanised") => {
+                                if let (Some(idx), Some(rom_id)) = (
+                                    self.lang_rom_idx,
+                                    self.tokenizer.token_to_id("<|romanized|>"),
+                                ) {
+                                    if idx < p.len() {
+                                        p[idx] = rom_id;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         slot.prompt_override = Some(p);
                     }

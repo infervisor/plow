@@ -2281,6 +2281,10 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             }
             if let Some(tok) = tok {
                 copy_force(&tok, &out_dir.join("tokenizer.json"))?;
+            } else if let Some(json_bytes) =
+                devgen::asr::canary::export_indic_tokenizer_json(&ckpt_dir)?
+            {
+                std::fs::write(out_dir.join("tokenizer.json"), json_bytes)?;
             }
         } else {
             // The GPU program lives in the device blob, so the bucket list is empty
