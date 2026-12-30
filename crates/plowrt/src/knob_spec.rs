@@ -70,6 +70,11 @@ const SESSION_TTL_CANDIDATE: Status = Status::Candidate {
         "no effect without `X-Session-Id`; `=0` gives sessions no special retention",
     ],
 };
+const ASR_LISTEN_DEFAULT: Status = Status::Candidate {
+    evidence: &[
+        "config::listen_audio_tests::listen_audio_flags_default_off_and_parse checks the turn thresholds and gain defaults. Endpointing and input gain remain opt-in.",
+    ],
+};
 /// Default 50 ms above `rt.asr_encode_hold_inflight`; no checkpoint P certificate yet.
 const ASR_ENCODE_HOLD_CANDIDATE: Status = Status::Candidate {
     evidence: &[
@@ -968,13 +973,13 @@ pub const RUNTIME: &[KnobSpec] = &[
     KnobSpec::new("rt.asr_context_max_tokens", Some("PLOW_ASR_CONTEXT_MAX_TOKENS"), Layer::Runtime, USIZE, Default::Static(Val::Nat(0)), OPT_IN),
     KnobSpec::new("rt.api_keys", Some("PLOW_API_KEYS"), Layer::Runtime, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("rt.asr_listen_endpointing_ms", Some("PLOW_ASR_LISTEN_ENDPOINTING_MS"), Layer::Runtime, USIZE, Default::Static(Val::Nat(0)), OPT_IN),
-    KnobSpec::new("rt.asr_listen_endpointing_silent_pct", Some("PLOW_ASR_LISTEN_ENDPOINTING_SILENT_PCT"), Layer::Runtime, USIZE, Default::Static(Val::Nat(100)), OPT_IN),
-    KnobSpec::new("rt.asr_listen_min_speech_ms", Some("PLOW_ASR_LISTEN_MIN_SPEECH_MS"), Layer::Runtime, USIZE, Default::Static(Val::Nat(120)), OPT_IN),
+    KnobSpec::new("rt.asr_listen_endpointing_silent_pct", Some("PLOW_ASR_LISTEN_ENDPOINTING_SILENT_PCT"), Layer::Runtime, USIZE, Default::Static(Val::Nat(100)), ASR_LISTEN_DEFAULT),
+    KnobSpec::new("rt.asr_listen_min_speech_ms", Some("PLOW_ASR_LISTEN_MIN_SPEECH_MS"), Layer::Runtime, USIZE, Default::Static(Val::Nat(120)), ASR_LISTEN_DEFAULT),
     KnobSpec::new("rt.asr_listen_vad_threshold", Some("PLOW_ASR_LISTEN_VAD_THRESHOLD"), Layer::Runtime, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("rt.asr_listen_input_gain", Some("PLOW_ASR_LISTEN_INPUT_GAIN"), Layer::Runtime, Domain::Bool, OFF, OPT_IN),
-    KnobSpec::new("rt.asr_listen_gain_target_dbfs", Some("PLOW_ASR_LISTEN_GAIN_TARGET_DBFS"), Layer::Runtime, Domain::Str, Default::Static(Val::Str("-26")), OPT_IN),
-    KnobSpec::new("rt.asr_listen_gain_max_db", Some("PLOW_ASR_LISTEN_GAIN_MAX_DB"), Layer::Runtime, Domain::Str, Default::Static(Val::Str("20")), OPT_IN),
-    KnobSpec::new("rt.asr_listen_gain_min_db", Some("PLOW_ASR_LISTEN_GAIN_MIN_DB"), Layer::Runtime, Domain::Str, Default::Static(Val::Str("-10")), OPT_IN),
+    KnobSpec::new("rt.asr_listen_gain_target_dbfs", Some("PLOW_ASR_LISTEN_GAIN_TARGET_DBFS"), Layer::Runtime, Domain::Str, Default::Static(Val::Str("-26")), ASR_LISTEN_DEFAULT),
+    KnobSpec::new("rt.asr_listen_gain_max_db", Some("PLOW_ASR_LISTEN_GAIN_MAX_DB"), Layer::Runtime, Domain::Str, Default::Static(Val::Str("20")), ASR_LISTEN_DEFAULT),
+    KnobSpec::new("rt.asr_listen_gain_min_db", Some("PLOW_ASR_LISTEN_GAIN_MIN_DB"), Layer::Runtime, Domain::Str, Default::Static(Val::Str("-10")), ASR_LISTEN_DEFAULT),
     KnobSpec::new("rt.asr_listen_gain_noise_ceiling_dbfs", Some("PLOW_ASR_LISTEN_GAIN_NOISE_CEILING_DBFS"), Layer::Runtime, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("rt.asr_listen_highpass_hz", Some("PLOW_ASR_LISTEN_HIGHPASS_HZ"), Layer::Runtime, Domain::Str, Default::Static(Val::Str("0")), OPT_IN),
     KnobSpec::new("rt.asr_listen_audio_stats", Some("PLOW_ASR_LISTEN_AUDIO_STATS"), Layer::Runtime, Domain::Bool, OFF, OPT_IN),
