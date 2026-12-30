@@ -5,13 +5,13 @@
 # Hopper (sm_90a) native unquantized BF16 lowering via `plowc --emit devblob+cubin`
 # (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS`, `-DPLOW_SPEECH_ADA_FP8=0`):
 # - Zero-quantization BF16 Tensor Core weights + FP32 accumulation, LayerNorm, residuals, softmax, DWConv1d.
-# - Top-level Hopper WGMMA (`HGMMA.64x128x16`, `BM=128, BN=128, BK=64, NS=3`, zero `ptxas C7510`,
-#   overlapped `wg_wait<1>` K-loop, register-computed descriptors, branchless 4-wide SFU SiLU epilogue,
-#   deterministic Split-K `splits=2|4`, up to 397 TFLOP/s BF16) + top-level Hopper WGMMA `BQ=64, BKV=64`
-#   relative-positional FlashAttention + zero-spill register-shift `GLU+DWConv` + 4-token tiled `ex2.approx`
-#   intra-CTA warp-split-KV & layer-outer KV `DecSelfAttn`/`DecCrossAttn` + egglog-governed
-#   `FusedLayerNormLinearBias[Act]` lowering (`SPEECH_GEMM_PATH_FUSED_LN`, eliminating 23 LayerNorm
-#   ops/barriers in `dec.1..dec.16`: `92 -> 69` ops, `dec.1`: 2.45x faster vs baseline).
+# - Top-level Hopper WGMMA (`HGMMA.64x128x16` `BM=128,BN=128` + `HGMMA.64x32x16` `BM=64,BN=64,NS=4`
+#   for `enc.64/128/256`, zero `ptxas C7510`, overlapped `wg_wait<1>` K-loop, register-computed descriptors,
+#   branchless 4-wide SFU SiLU epilogue, deterministic Split-K `splits=2|4`, up to 397 TFLOP/s BF16) +
+#   top-level Hopper WGMMA `BQ=64, BKV=64` relative-positional FlashAttention + zero-spill register-shift
+#   `GLU+DWConv` + 4-token tiled `ex2.approx` intra-CTA warp-split-KV & layer-outer KV `DecSelfAttn`/`DecCrossAttn`
+#   + egglog-governed `FusedLayerNormLinearBias[Act]` lowering (`SPEECH_GEMM_PATH_FUSED_LN`, eliminating 23
+#   LayerNorm ops/barriers in `dec.1..dec.16`: `92 -> 69` ops, plus M=1/M=2 Warp-GEMV: `dec.1`: 0.57 ms, `dec.2`: 0.64 ms).
 # - Zero-spill L1-cached BF16-output LayerNorm (3,461 GB/s) + coalesced `FrameChannelsWidth` subsampler
 #   (`sub_c6` binds `subsampling.linear.weight` directly with zero transpose) + 128-split BF16 LM head argmax.
 # - Precomputed relative-position keys (`init` program at load) + per-request multilingual prompt routing
@@ -20,19 +20,20 @@
 #   nix develop --command python3 scripts/campaign/campaign.py build \
 #     recipes/infervisor/canary-1b-v2/sm90a-h100-tp1.toml --hf-dir <canary-1b-v2 dir> --out <fresh dir>
 #
-# Gate (73-clip LibriSpeech set, 256 reqs/level x 2 repeats, 0 errors, vs PyTorch/HF BF16 on H100):
-# - c=1:   202.5 RTFx /  30.2 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 11.25x throughput,  9.25x lower p50)
-# - c=16: 1407.9 RTFx /  65.6 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 25.4x throughput,  9.02x lower p50)
-# - c=64: 2562.8 RTFx / 121.2 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 33.4x throughput, 25.9x lower p50)
-# - c=256: 2812.9 RTFx / 191.2 ms p50 (3558.4 RTFx steady @ 1024 reqs, 254.9 ms p50 -> 46.4x HF peak)
+# Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs PyTorch/HF BF16 on H100):
+# - c=1:   220.8 RTFx /  26.7 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 12.27x throughput, 10.46x lower p50)
+# - c=2:   345.3 RTFx /  33.9 ms p50; c=4: 531.5 RTFx / 43.9 ms p50; c=6: 732.2 RTFx / 49.8 ms p50
+# - c=16: 1500.1 RTFx /  61.9 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 27.1x throughput,  9.56x lower p50)
+# - c=64: 2690.5 RTFx / 115.6 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 35.1x throughput, 27.1x lower p50)
+# - c=256: 2978.7 RTFx / 155.0 ms p50 (3558.4 RTFx steady @ 1024 reqs, 254.9 ms p50 -> 46.4x HF peak)
 # - WER: 3.57% (41/1150, exact match on 73-clip LibriSpeech; 3.56%-3.59% served) vs HF BF16 3.57%
-# - Rungs (realistic enc_clip=128, dec_pos=32): enc.4096 = 24.98 ms, dec.1 = 0.57 ms, dec.16 = 0.73 ms, dec.256 = 1.90 ms.
+# - Rungs (realistic enc_clip=128, dec_pos=32): enc.128 = 5.01 ms, enc.4096 = 25.13 ms, dec.1 = 0.57 ms, dec.2 = 0.64 ms, dec.16 = 0.75 ms, dec.256 = 1.62 ms.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "canary-1b-v2"
 label = "sm90a-h100-tp1"
-plow_git = "9246d29a6606dcc449931b4ee4bb2ce132ad6aac"
+plow_git = "2d53b9c78e693f1272f40b9c60a7fb0f7f48b7a5"
 network = "fastconformer-seq2seq"
 doc = "docs/runtime/asr.md"
 

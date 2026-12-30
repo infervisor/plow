@@ -5,14 +5,14 @@
 # Hopper (sm_90a) native unquantized BF16 lowering via `plowc --emit devblob+cubin`
 # (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS`, `-DPLOW_SPEECH_ADA_FP8=0`):
 # - Zero-quantization BF16 Tensor Core weights + FP32 accumulation, LayerNorm, residuals, softmax, DWConv1d.
-# - Top-level Hopper WGMMA (`HGMMA.64x128x16`, `BM=128, BN=128, BK=64, NS=3`, zero `ptxas C7510`,
-#   overlapped `wg_wait<1>` K-loop, register-computed descriptors, hoisted 4-wide SFU SiLU epilogue,
-#   deterministic Split-K `splits=2|4`, up to 397 TFLOP/s BF16) + top-level Hopper WGMMA `BQ=64, BKV=64`
-#   relative-positional FlashAttention (`EncRelAttn`: 2.17x faster) + zero-spill register-shift `GLU+DWConv`
-#   (2.09x faster) + 4-token tiled `ex2.approx` intra-CTA warp-split-KV & layer-outer KV `DecSelfAttn`/`DecCrossAttn`
-#   (up to 2,078 GB/s, 67% H100 HBM floor) + egglog-governed `FusedLayerNormLinearBias[Act]` lowering
-#   (`SPEECH_GEMM_PATH_FUSED_LN`, eliminating 71 LayerNorm ops/barriers in `dec.1..dec.16`: `268 -> 197` ops,
-#   `dec.1`: 2.66x faster vs baseline, `dec.256`: 1.58x faster).
+# - Top-level Hopper WGMMA (`HGMMA.64x128x16` `BM=128,BN=128` + `HGMMA.64x32x16` `BM=64,BN=64,NS=4`
+#   for `enc.64/128/256`, zero `ptxas C7510`, overlapped `wg_wait<1>` K-loop, register-computed descriptors,
+#   hoisted 4-wide SFU SiLU epilogue, deterministic Split-K `splits=2|4`, up to 397 TFLOP/s BF16) + top-level
+#   Hopper WGMMA `BQ=64, BKV=64` relative-positional FlashAttention (`EncRelAttn`: 2.17x faster) + zero-spill
+#   register-shift `GLU+DWConv` (2.09x faster) + 4-token tiled `ex2.approx` intra-CTA warp-split-KV &
+#   layer-outer KV `DecSelfAttn`/`DecCrossAttn` (up to 2,078 GB/s, 67% H100 HBM floor) + egglog-governed
+#   `FusedLayerNormLinearBias[Act]` lowering (`SPEECH_GEMM_PATH_FUSED_LN`, eliminating 71 LayerNorm ops/barriers
+#   in `dec.1..dec.16`: `268 -> 197` ops, plus M=1/M=2 Warp-GEMV: `dec.1`: 1.52 ms, `dec.2`: 1.73 ms).
 # - Direct `position_embedding.pos_enc` BF16 binding + auto-synthesized HF `tokenizer.json` from
 #   aggregate SentencePiece (`tokenizer_spl_tokens.model` + `tokenizer_multilingual.model`).
 # - Per-request multilingual & script-mode routing via `/v1/audio/transcriptions` `language` field:
@@ -22,19 +22,20 @@
 #   nix develop --command python3 scripts/campaign/campaign.py build \
 #     recipes/infervisor/indic-transcribe-flex/sm90a-h100-tp1.toml --hf-dir <indic-transcribe-flex dir> --out <fresh dir>
 #
-# Gate (73-clip LibriSpeech set, 256 reqs/level x 2 repeats, 0 errors, vs PyTorch/HF BF16 on H100):
-# - c=1:   81.9 RTFx /  72.0 ms p50 (vs HF bs=1  8.8 RTFx / 594.0 ms ->  9.31x throughput,  8.25x lower p50)
-# - c=16: 656.7 RTFx / 134.5 ms p50 (vs HF bs=16 32.2 RTFx / 1612.9 ms -> 20.4x throughput, 12.0x lower p50)
-# - c=64: 1224.8 RTFx / 246.4 ms p50 (vs HF bs=64 49.6 RTFx / 4844.3 ms -> 24.7x throughput, 19.7x lower p50)
-# - c=256: 1600.3 RTFx / 453.6 ms p50 (2311.0 RTFx steady @ 1024 reqs, 518.8 ms p50 -> 46.6x HF peak)
+# Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs PyTorch/HF BF16 on H100):
+# - c=1:    85.2 RTFx /  68.4 ms p50 (vs HF bs=1  8.8 RTFx / 594.0 ms ->  9.68x throughput,  8.68x lower p50)
+# - c=2:   137.5 RTFx /  84.3 ms p50; c=4: 227.9 RTFx / 102.7 ms p50; c=6: 313.7 RTFx / 110.4 ms p50
+# - c=16:  678.5 RTFx / 131.1 ms p50 (vs HF bs=16 32.2 RTFx / 1612.9 ms -> 21.1x throughput, 12.3x lower p50)
+# - c=64: 1311.8 RTFx / 226.4 ms p50 (vs HF bs=64 49.6 RTFx / 4844.3 ms -> 26.4x throughput, 21.4x lower p50)
+# - c=256: 1735.8 RTFx / 392.0 ms p50 (2311.0 RTFx steady @ 1024 reqs, 518.8 ms p50 -> 46.6x HF peak)
 # - WER: 3.91% (45/1150, 73/73 character-exact match vs PyTorch/HF BF16 3.91%; 3.89%-3.91% served)
-# - Rungs (realistic enc_clip=128, dec_pos=32): enc.4096 = 25.96 ms (42.3% floor), dec.1 = 1.53 ms, dec.16 = 2.02 ms, dec.256 = 5.40 ms.
+# - Rungs (realistic enc_clip=128, dec_pos=32): enc.128 = 5.20 ms, enc.4096 = 26.14 ms, dec.1 = 1.52 ms, dec.2 = 1.73 ms, dec.16 = 2.05 ms, dec.256 = 4.59 ms.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "indic-transcribe-flex"
 label = "sm90a-h100-tp1"
-plow_git = "9246d29a6606dcc449931b4ee4bb2ce132ad6aac"
+plow_git = "2d53b9c78e693f1272f40b9c60a7fb0f7f48b7a5"
 network = "fastconformer-seq2seq"
 doc = "docs/runtime/asr.md"
 
