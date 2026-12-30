@@ -6,7 +6,8 @@
 # (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS`, `-DPLOW_SPEECH_ADA_FP8=0`):
 # - Zero-quantization BF16 Tensor Core weights + FP32 accumulation, LayerNorm, residuals, softmax, DWConv1d.
 # - Top-level Hopper WGMMA (`HGMMA.64x128x16`, `BM=128, BN=128, BK=64, NS=3`, zero `ptxas C7510`,
-#   deterministic single-wave Split-K `splits=2|4`) + 132-SM small/medium-M BF16 TC tiles (`16x8`, `32x16`).
+#   overlapped `wg_wait<1>` K-loop, branchless 4-wide SFU SiLU epilogue, deterministic Split-K `splits=2|4`,
+#   up to 377 TFLOP/s BF16) + 132-SM small/medium-M BF16 TC tiles (`16x8`, `32x16`).
 # - Zero-spill L1-cached BF16-output LayerNorm (3,461 GB/s) + coalesced `FrameChannelsWidth` subsampler
 #   (`sub_c6` binds `subsampling.linear.weight` directly with zero transpose) + 128-split BF16 LM head argmax.
 # - Precomputed relative-position keys (`init` program at load) + per-request multilingual prompt routing
@@ -16,14 +17,14 @@
 #     recipes/infervisor/canary-1b-v2/sm90a-h100-tp1.toml --hf-dir <canary-1b-v2 dir> --out <fresh dir>
 #
 # Gate (73-clip LibriSpeech set, 256 reqs/level x 2 repeats, 0 errors, vs PyTorch/HF BF16 on H100):
-# - c=1:   112.3 RTFx / 45.5 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 6.24x throughput, 6.14x lower p50)
-# - c=4:   211.1 RTFx / 102.7 ms p50 (vs HF bs=4  45.3 RTFx / 376.1 ms -> 4.66x throughput)
-# - c=16:  665.6 RTFx / 135.3 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 12.01x throughput)
-# - c=32:  957.9 RTFx / 183.9 ms p50 (vs HF bs=32 66.5 RTFx / 1123.0 ms -> 14.40x throughput)
-# - c=64:  1413.4 RTFx / 201.8 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 18.43x throughput, 15.5x lower p50)
-# - c=128: 1651.3 RTFx (2319.3 RTFx steady @ 1024 reqs) | c=256: 1905.1 RTFx (2562.2 RTFx steady @ 1024 reqs, 33.4x HF peak)
+# - c=1:   112.7 RTFx / 45.7 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 6.26x throughput, 6.11x lower p50)
+# - c=4:   214.2 RTFx / 100.7 ms p50 (vs HF bs=4  45.3 RTFx / 376.1 ms -> 4.73x throughput)
+# - c=16:  683.1 RTFx / 130.1 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 12.33x throughput)
+# - c=32:  944.0 RTFx / 181.6 ms p50 (vs HF bs=32 66.5 RTFx / 1123.0 ms -> 14.19x throughput)
+# - c=64:  1401.3 RTFx / 197.1 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 18.27x throughput, 15.9x lower p50)
+# - c=128: 1742.2 RTFx (2391.2 RTFx steady @ 1024 reqs) | c=256: 1927.5 RTFx (2822.0 RTFx steady @ 1024 reqs, 36.8x HF peak)
 # - WER: 3.57% exact match on 73-clip LibriSpeech (3.56%-3.59% served) vs HF BF16 3.57%
-# - flash_crowd_http (715 reqs, waves 64/128/192): 558.4 RTFx, 100.0% SLO <=1500 ms, p50 161.9 ms, p99 535.2 ms, WER 3.56%, 0 errors.
+# - flash_crowd_http (715 reqs, waves 64/128/192): 558.4 RTFx, 100.0% SLO <=1500 ms, p50 154.5 ms, p99 527.6 ms, WER 3.56%, 0 errors.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"

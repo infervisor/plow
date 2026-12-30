@@ -1740,25 +1740,28 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
         for (unsigned kt = 0u; kt < k_len; kt++) {
             const bool has_next = (kt + NS - 1u < k_len);
             const uint64_t da0 = da_stage[st_r], db0 = db_stage[st_r];
-            const uint64_t da1 = da0 + 2ull, db1 = db0 + 2ull;
-            const uint64_t da2 = da0 + 4ull, db2 = db0 + 4ull;
-            const uint64_t da3 = da0 + 6ull, db3 = db0 + 6ull;
+            /* da0/db0 are 1024B-aligned so low 6 bits are 0; |2/|4/|6 avoid 64-bit carry. */
             sm90_wg_fence();
             wgmma_m64n128k16(acc, da0, db0, (kt == 0u) ? 0 : 1);
-            wgmma_m64n128k16(acc, da1, db1, 1);
-            wgmma_m64n128k16(acc, da2, db2, 1);
-            wgmma_m64n128k16(acc, da3, db3, 1);
+            wgmma_m64n128k16(acc, da0 | 2ull, db0 | 2ull, 1);
+            wgmma_m64n128k16(acc, da0 | 4ull, db0 | 4ull, 1);
+            wgmma_m64n128k16(acc, da0 | 6ull, db0 | 6ull, 1);
             sm90_wg_commit();
-            if (has_next) issue(st_w, m0, n0, k_beg + kt + NS - 1u, full);
-            sm90_wg_wait<0>();
+            if (kt > 0u) sm90_wg_wait<1>(); /* group kt-1 done reading st_w; group kt stays in flight */
+            if (has_next) {
+                if (kt > 0u) __syncthreads();
+                issue(st_w, m0, n0, k_beg + kt + NS - 1u, full);
+            }
             if (kt + 1u < k_len) {
                 if (has_next) sp_ada_cp_wait<NS - 2>();
                 else sp_ada_cp_wait<0>();
+                __syncthreads();
             }
-            __syncthreads();
             st_r = (st_r + 1u == NS) ? 0u : (st_r + 1u);
             st_w = (st_w + 1u == NS) ? 0u : (st_w + 1u);
         }
+        sm90_wg_wait<0>();
+        __syncthreads();
 
         if (sp > 0u) {
             float4* pb4 = (float4*)(sp_bf16_sk_buf + (size_t)slice * (128u * 128u));
@@ -1797,30 +1800,56 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
             }
         }
 
-        auto fast_act = [&](float v) -> float {
-            if (act == 1u) return __fdividef(v, 1.0f + __expf(-v));
-            if (act == 4u) return fmaxf(v, 0.0f);
-            return v;
-        };
         const unsigned lr0 = wg * 64u + w_in_wg * 16u + g, lr1 = lr0 + 8u;
         if (out_bf16) {
             constexpr unsigned LD = 136u;
             uint16_t* bs_out = (uint16_t*)smem;
+            /* Hoist activation switch outside ni loop so ptxas schedules 4-wide SFU ILP (no per-elem BRA). */
+            if (act == 1u) {
 #pragma unroll
-            for (unsigned ni = 0u; ni < 16u; ni++) {
-                const unsigned lc0 = ni * 8u + 2u * t;
-                const unsigned gc0 = n0 + lc0;
-                const float2 bv = (bias && gc0 + 1u < N)
-                    ? __ldg((const float2*)(bias + gc0))
-                    : make_float2(0.f, 0.f);
-                float v0 = acc[4u * ni + 0u] + bv.x, v1 = acc[4u * ni + 1u] + bv.y;
-                float v2 = acc[4u * ni + 2u] + bv.x, v3 = acc[4u * ni + 3u] + bv.y;
-                if (act) {
-                    v0 = fast_act(v0); v1 = fast_act(v1);
-                    v2 = fast_act(v2); v3 = fast_act(v3);
+                for (unsigned ni = 0u; ni < 16u; ni++) {
+                    const unsigned lc0 = ni * 8u + 2u * t;
+                    const unsigned gc0 = n0 + lc0;
+                    const float2 bv = (bias && gc0 + 1u < N)
+                        ? __ldg((const float2*)(bias + gc0))
+                        : make_float2(0.f, 0.f);
+                    const float a0 = acc[4u * ni + 0u] + bv.x, a1 = acc[4u * ni + 1u] + bv.y;
+                    const float a2 = acc[4u * ni + 2u] + bv.x, a3 = acc[4u * ni + 3u] + bv.y;
+                    const float e0 = __expf(-a0), e1 = __expf(-a1);
+                    const float e2 = __expf(-a2), e3 = __expf(-a3);
+                    const float v0 = __fdividef(a0, 1.0f + e0), v1 = __fdividef(a1, 1.0f + e1);
+                    const float v2 = __fdividef(a2, 1.0f + e2), v3 = __fdividef(a3, 1.0f + e3);
+                    *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) = sp_ada_pack2_bf16(v0, v1);
+                    *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) = sp_ada_pack2_bf16(v2, v3);
                 }
-                *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) = sp_ada_pack2_bf16(v0, v1);
-                *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) = sp_ada_pack2_bf16(v2, v3);
+            } else if (act == 4u) {
+#pragma unroll
+                for (unsigned ni = 0u; ni < 16u; ni++) {
+                    const unsigned lc0 = ni * 8u + 2u * t;
+                    const unsigned gc0 = n0 + lc0;
+                    const float2 bv = (bias && gc0 + 1u < N)
+                        ? __ldg((const float2*)(bias + gc0))
+                        : make_float2(0.f, 0.f);
+                    const float v0 = fmaxf(acc[4u * ni + 0u] + bv.x, 0.0f);
+                    const float v1 = fmaxf(acc[4u * ni + 1u] + bv.y, 0.0f);
+                    const float v2 = fmaxf(acc[4u * ni + 2u] + bv.x, 0.0f);
+                    const float v3 = fmaxf(acc[4u * ni + 3u] + bv.y, 0.0f);
+                    *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) = sp_ada_pack2_bf16(v0, v1);
+                    *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) = sp_ada_pack2_bf16(v2, v3);
+                }
+            } else {
+#pragma unroll
+                for (unsigned ni = 0u; ni < 16u; ni++) {
+                    const unsigned lc0 = ni * 8u + 2u * t;
+                    const unsigned gc0 = n0 + lc0;
+                    const float2 bv = (bias && gc0 + 1u < N)
+                        ? __ldg((const float2*)(bias + gc0))
+                        : make_float2(0.f, 0.f);
+                    *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) =
+                        sp_ada_pack2_bf16(acc[4u * ni + 0u] + bv.x, acc[4u * ni + 1u] + bv.y);
+                    *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) =
+                        sp_ada_pack2_bf16(acc[4u * ni + 2u] + bv.x, acc[4u * ni + 3u] + bv.y);
+                }
             }
             __syncthreads();
             uint4* out16 = (uint4*)out_ptr;
@@ -1843,21 +1872,39 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
         } else {
             constexpr unsigned LD = 132u;
             float* fs = (float*)smem;
+            if (act == 0u) {
 #pragma unroll
-            for (unsigned ni = 0u; ni < 16u; ni++) {
-                const unsigned lc0 = ni * 8u + 2u * t;
-                const unsigned gc0 = n0 + lc0;
-                const float2 bv = (bias && gc0 + 1u < N)
-                    ? __ldg((const float2*)(bias + gc0))
-                    : make_float2(0.f, 0.f);
-                float v0 = acc[4u * ni + 0u] + bv.x, v1 = acc[4u * ni + 1u] + bv.y;
-                float v2 = acc[4u * ni + 2u] + bv.x, v3 = acc[4u * ni + 3u] + bv.y;
-                if (act) {
-                    v0 = fast_act(v0); v1 = fast_act(v1);
-                    v2 = fast_act(v2); v3 = fast_act(v3);
+                for (unsigned ni = 0u; ni < 16u; ni++) {
+                    const unsigned lc0 = ni * 8u + 2u * t;
+                    const unsigned gc0 = n0 + lc0;
+                    const float2 bv = (bias && gc0 + 1u < N)
+                        ? __ldg((const float2*)(bias + gc0))
+                        : make_float2(0.f, 0.f);
+                    *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(acc[4u * ni + 0u] + bv.x, acc[4u * ni + 1u] + bv.y);
+                    *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(acc[4u * ni + 2u] + bv.x, acc[4u * ni + 3u] + bv.y);
                 }
-                *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(v0, v1);
-                *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(v2, v3);
+            } else {
+#pragma unroll
+                for (unsigned ni = 0u; ni < 16u; ni++) {
+                    const unsigned lc0 = ni * 8u + 2u * t;
+                    const unsigned gc0 = n0 + lc0;
+                    const float2 bv = (bias && gc0 + 1u < N)
+                        ? __ldg((const float2*)(bias + gc0))
+                        : make_float2(0.f, 0.f);
+                    float v0 = acc[4u * ni + 0u] + bv.x, v1 = acc[4u * ni + 1u] + bv.y;
+                    float v2 = acc[4u * ni + 2u] + bv.x, v3 = acc[4u * ni + 3u] + bv.y;
+                    if (act == 1u) {
+                        v0 = __fdividef(v0, 1.0f + __expf(-v0));
+                        v1 = __fdividef(v1, 1.0f + __expf(-v1));
+                        v2 = __fdividef(v2, 1.0f + __expf(-v2));
+                        v3 = __fdividef(v3, 1.0f + __expf(-v3));
+                    } else if (act == 4u) {
+                        v0 = fmaxf(v0, 0.0f); v1 = fmaxf(v1, 0.0f);
+                        v2 = fmaxf(v2, 0.0f); v3 = fmaxf(v3, 0.0f);
+                    }
+                    *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(v0, v1);
+                    *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(v2, v3);
+                }
             }
             __syncthreads();
             const unsigned r_in = tid >> 5, c4 = tid & 31u;
