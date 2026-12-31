@@ -1463,6 +1463,7 @@ pub fn compile_encdec_model(
             lang_tgt_idx: None,
             lang_itn_idx: None,
             lang_rom_idx: None,
+            kv_stripes: 1,
         },
         wb.into_bindings(),
     )?;

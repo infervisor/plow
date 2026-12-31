@@ -475,13 +475,13 @@ impl VmmSlotTensor {
     }
 
     fn map_range(&mut self, lo: u64, hi: u64, stream: &CudaStream) -> Result<usize> {
+        self.map_ranges(&[(lo, hi)], stream)
+    }
+
+    /// Map multiple byte ranges in one batched `set_access_batch` call (avoids O(stripes)
+    /// driver calls when growing layer-outer KV slot caches).
+    fn map_ranges(&mut self, ranges: &[(u64, u64)], stream: &CudaStream) -> Result<usize> {
         use crate::memory::vmm::VmmOps as _;
-        let hi = hi.min(self.logical_bytes);
-        if lo >= hi {
-            return Ok(0);
-        }
-        let c0 = (lo / self.granularity) as usize;
-        let c1 = hi.div_ceil(self.granularity) as usize;
         let mut newly: Vec<(usize, u64, u64)> = Vec::new();
         let rollback =
             |be: &CudaBackend, handles: &mut [Option<u64>], newly: &[(usize, u64, u64)]| {
@@ -492,28 +492,37 @@ impl VmmSlotTensor {
                     }
                 }
             };
-        for c in c0..c1.min(self.handles.len()) {
-            if self.handles[c].is_none() {
-                let h = match self.be.create(self.granularity) {
-                    Ok(h) => h,
-                    Err(e) => {
+        for &(raw_lo, raw_hi) in ranges {
+            let hi = raw_hi.min(self.logical_bytes);
+            if raw_lo >= hi {
+                continue;
+            }
+            let c0 = (raw_lo / self.granularity) as usize;
+            let c1 = hi.div_ceil(self.granularity) as usize;
+            for c in c0..c1.min(self.handles.len()) {
+                if self.handles[c].is_none() {
+                    let h = match self.be.create(self.granularity) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            rollback(&self.be, &mut self.handles, &newly);
+                            return Err(e);
+                        }
+                    };
+                    let chunk_va = self.va + c as u64 * self.granularity;
+                    if let Err(e) = self.be.map(chunk_va, self.granularity, h) {
+                        self.be.release(h);
                         rollback(&self.be, &mut self.handles, &newly);
                         return Err(e);
                     }
-                };
-                let chunk_va = self.va + c as u64 * self.granularity;
-                if let Err(e) = self.be.map(chunk_va, self.granularity, h) {
-                    self.be.release(h);
-                    rollback(&self.be, &mut self.handles, &newly);
-                    return Err(e);
+                    self.handles[c] = Some(h);
+                    newly.push((c, chunk_va, self.granularity));
                 }
-                self.handles[c] = Some(h);
-                newly.push((c, chunk_va, self.granularity));
             }
         }
         if !newly.is_empty() {
+            newly.sort_unstable_by_key(|&(c, _, _)| c);
             // Permissions and zeroing span adjacent mappings. Rollback still owns each handle.
-            let pairs: smallvec::SmallVec<[_; 2]> = mapped_runs(&newly).collect();
+            let pairs: smallvec::SmallVec<[_; 8]> = mapped_runs(&newly).collect();
             if let Err(e) = self.be.set_access_batch(&pairs) {
                 rollback(&self.be, &mut self.handles, &newly);
                 return Err(e);
@@ -597,6 +606,7 @@ pub struct CudaPacketRuntime {
     /// Demand-backed VMM owners for `DeviceMem::view` entries in `tensors`; dropped after `tensors`.
     vmm_slot_tensors: Vec<VmmSlotTensor>,
     vmm_slot_managed: bool,
+    vmm_slot_stripes: u32,
     vmm_scratch_slot: Option<u32>,
     vmm_mapped_up_to: Option<u32>,
     vmm_shrink_since: Option<std::time::Instant>,
@@ -1220,7 +1230,9 @@ impl CudaPacketRuntime {
                     && (t.name.starts_with("state.chunk.")
                         || t.name.starts_with("kv.base.")
                         || t.name.starts_with("kv.res.")
-                        || t.name.starts_with("st.vae."))
+                        || t.name.starts_with("st.vae.")
+                        || t.name == "state.self_kv"
+                        || t.name == "state.cross_kv")
                     && vmm_granularity.is_some_and(|g| t.bytes >= g * 2) =>
                 {
                     let vmm = VmmSlotTensor::new(be.clone(), t.bytes)?;
@@ -1396,6 +1408,7 @@ impl CudaPacketRuntime {
             tensors,
             vmm_slot_tensors,
             vmm_slot_managed: false,
+            vmm_slot_stripes: 1,
             vmm_scratch_slot: None,
             vmm_mapped_up_to: None,
             vmm_shrink_since: None,
@@ -2133,17 +2146,35 @@ impl PacketRuntime for CudaPacketRuntime {
     }
 
     fn configure_slot_caches(&mut self, total_slots: u32, scratch_slot: u32) -> Result<()> {
+        self.configure_striped_slot_caches(total_slots, Some(scratch_slot), 1)
+    }
+
+    fn configure_striped_slot_caches(
+        &mut self,
+        total_slots: u32,
+        scratch_slot: Option<u32>,
+        stripes: u32,
+    ) -> Result<()> {
         if self.vmm_slot_tensors.is_empty() || total_slots == 0 {
             return Ok(());
         }
+        let stripes = stripes.max(1);
         self.vmm_slot_managed = true;
-        self.vmm_scratch_slot = Some(scratch_slot);
+        self.vmm_slot_stripes = stripes;
+        self.vmm_scratch_slot = scratch_slot;
         let slots = u64::from(total_slots);
-        let s = u64::from(scratch_slot);
-        for vmm in &mut self.vmm_slot_tensors {
-            let stride = vmm.logical_bytes / slots;
-            if stride > 0 {
-                vmm.map_range(s * stride, (s + 1) * stride, &self.stream)?;
+        if let Some(scratch) = scratch_slot {
+            let s = u64::from(scratch);
+            for vmm in &mut self.vmm_slot_tensors {
+                let stripe_bytes = vmm.logical_bytes / u64::from(stripes);
+                let stride = stripe_bytes / slots;
+                if stride > 0 {
+                    for st in 0..u64::from(stripes) {
+                        let base = st * stripe_bytes;
+                        let hi = (base + (s + 1) * stride).min(base + stripe_bytes);
+                        vmm.map_range(base + s * stride, hi, &self.stream)?;
+                    }
+                }
             }
         }
         let mapped_mib: u64 = self
@@ -2161,7 +2192,8 @@ impl PacketRuntime for CudaPacketRuntime {
         tracing::info!(
             tensors = self.vmm_slot_tensors.len(),
             total_slots,
-            scratch_slot,
+            stripes,
+            scratch_slot = ?scratch_slot,
             mapped_mib,
             reserved_mib,
             "VMM demand-backed stream slot caches initialized"
@@ -2182,27 +2214,52 @@ impl PacketRuntime for CudaPacketRuntime {
             return Ok(());
         }
         let slots = u64::from(total_slots);
-        let s = u64::from(slot);
+        let stripes = u64::from(self.vmm_slot_stripes.max(1));
         let is_scratch = self.vmm_scratch_slot == Some(slot);
-        // Map the contiguous prefix `0..=slot` for user slots so `vmm_mapped_up_to` always
+        let max_user_slot = self
+            .vmm_scratch_slot
+            .unwrap_or(total_slots)
+            .saturating_sub(1);
+        // Grow bursts in 32-slot slabs (8-slot slabs below 32) so c=1..256 ramps do ~9 batched
+        // VMM updates instead of 256 per-slot updates, keeping idle/c=1 footprints small.
+        let target_slot = if is_scratch {
+            slot
+        } else {
+            let slab = if slot < 16 { 8u32 } else { 32u32 };
+            (((slot / slab) + 1) * slab - 1).min(max_user_slot)
+        };
+        let s = u64::from(target_slot);
+        // Map the contiguous prefix `0..=target_slot` for user slots so `vmm_mapped_up_to` always
         // guarantees every slot `<= hi` is physically backed even if opened non-contiguously.
         let prev_keep = self.vmm_mapped_up_to.map_or(0, |hi| u64::from(hi) + 1);
         let lo_slot = if is_scratch { s } else { prev_keep };
+        let mut ranges = Vec::with_capacity(stripes as usize);
         for idx in 0..self.vmm_slot_tensors.len() {
-            let stride = self.vmm_slot_tensors[idx].logical_bytes.div_ceil(slots);
+            let stripe_bytes = self.vmm_slot_tensors[idx].logical_bytes / stripes;
+            let stride = stripe_bytes.div_ceil(slots);
             if stride > 0 {
-                if let Err(e) = self.vmm_slot_tensors[idx].map_range(
-                    lo_slot * stride,
-                    (s + 1) * stride,
-                    &self.stream,
-                ) {
+                ranges.clear();
+                for st in 0..stripes {
+                    let base = st * stripe_bytes;
+                    let lo = base + lo_slot * stride;
+                    let hi = (base + (s + 1) * stride).min(base + stripe_bytes);
+                    ranges.push((lo, hi));
+                }
+                if let Err(e) = self.vmm_slot_tensors[idx].map_ranges(&ranges, &self.stream) {
                     if !is_scratch {
                         let _ = self.be.stream_synchronize(&self.stream);
                         let tail = self.vmm_scratch_slot.map_or(slots, u64::from);
                         for prev in &mut self.vmm_slot_tensors[..idx] {
-                            let ps = prev.logical_bytes.div_ceil(slots);
+                            let psb = prev.logical_bytes / stripes;
+                            let ps = psb.div_ceil(slots);
                             if ps > 0 {
-                                prev.unmap_between(prev_keep * ps, tail * ps);
+                                for pst in 0..stripes {
+                                    let pb = pst * psb;
+                                    prev.unmap_between(
+                                        pb + prev_keep * ps,
+                                        (pb + tail * ps).min(pb + psb),
+                                    );
+                                }
                             }
                         }
                     }
@@ -2211,7 +2268,10 @@ impl PacketRuntime for CudaPacketRuntime {
             }
         }
         if !is_scratch {
-            self.vmm_mapped_up_to = Some(self.vmm_mapped_up_to.map_or(slot, |hi| hi.max(slot)));
+            self.vmm_mapped_up_to = Some(
+                self.vmm_mapped_up_to
+                    .map_or(target_slot, |hi| hi.max(target_slot)),
+            );
             self.vmm_shrink_since = None;
         }
         Ok(())
@@ -2221,19 +2281,26 @@ impl PacketRuntime for CudaPacketRuntime {
         if self.vmm_slot_tensors.is_empty() || !self.vmm_slot_managed || total_slots == 0 {
             return;
         }
-        let Some(scratch) = self.vmm_scratch_slot else {
-            return;
-        };
+        let limit = self.vmm_scratch_slot.unwrap_or(total_slots);
         let keep_slots = match max_live_slot {
             // Keep a modest 16-slot cushion while active; reclaim all user slot chunks when idle.
-            Some(hi) => u64::from(hi.saturating_add(17)).min(u64::from(scratch)),
+            Some(hi) => u64::from(hi.saturating_add(17)).min(u64::from(limit)),
             None => 0,
         };
         let slots = u64::from(total_slots);
-        let scratch_u64 = u64::from(scratch);
+        let stripes = u64::from(self.vmm_slot_stripes.max(1));
+        let limit_u64 = u64::from(limit);
         let any_reclaimable = self.vmm_slot_tensors.iter().any(|vmm| {
-            let stride = vmm.logical_bytes.div_ceil(slots);
-            stride > 0 && vmm.has_mapped_between(keep_slots * stride, scratch_u64 * stride)
+            let stripe_bytes = vmm.logical_bytes / stripes;
+            let stride = stripe_bytes.div_ceil(slots);
+            stride > 0
+                && (0..stripes).any(|st| {
+                    let base = st * stripe_bytes;
+                    vmm.has_mapped_between(
+                        base + keep_slots * stride,
+                        (base + limit_u64 * stride).min(base + stripe_bytes),
+                    )
+                })
         });
         if !any_reclaimable {
             self.vmm_shrink_since = None;
@@ -2252,9 +2319,16 @@ impl PacketRuntime for CudaPacketRuntime {
         }
         let mut freed_chunks = 0usize;
         for vmm in &mut self.vmm_slot_tensors {
-            let stride = vmm.logical_bytes.div_ceil(slots);
+            let stripe_bytes = vmm.logical_bytes / stripes;
+            let stride = stripe_bytes.div_ceil(slots);
             if stride > 0 {
-                freed_chunks += vmm.unmap_between(keep_slots * stride, scratch_u64 * stride);
+                for st in 0..stripes {
+                    let base = st * stripe_bytes;
+                    freed_chunks += vmm.unmap_between(
+                        base + keep_slots * stride,
+                        (base + limit_u64 * stride).min(base + stripe_bytes),
+                    );
+                }
             }
         }
         self.vmm_shrink_since = None;

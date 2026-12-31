@@ -18,7 +18,10 @@ use crate::speech_common::ada_fp8_row_bytes;
 pub const BN_EPS: f64 = 1e-5;
 pub const MAX_SLOTS: u32 = 256;
 pub const MAX_ENC_PER_SLOT: u32 = 384;
-pub const MAX_DEC_PER_SLOT: u32 = 256;
+/// Decoder KV capacity per slot (prompt + generated). 576 guarantees >= 512 output tokens
+/// excluding prompt (up to 567-571 tokens) while keeping 8-slot/32-slot KV stripes exact
+/// multiples of 2 MiB CUDA VMM granularity and tight TLB span at c=256.
+pub const MAX_DEC_PER_SLOT: u32 = 576;
 pub const MAX_ENC_ROWS: u32 = 4096;
 pub const MAX_SUB_BATCH: u32 = 16;
 
@@ -330,6 +333,8 @@ pub(crate) struct EncDecMetadataSpec<'a> {
     pub lang_tgt_idx: Option<usize>,
     pub lang_itn_idx: Option<usize>,
     pub lang_rom_idx: Option<usize>,
+    /// Outer stripe count for `state.self_kv`/`state.cross_kv` (`1` = slot-outer, `dec_layers` = layer-outer).
+    pub kv_stripes: u32,
 }
 
 /// Build the canonical `encdec.greedy.v1` `PacketPipelines` + `PacketWeights` sections.
@@ -473,6 +478,10 @@ pub(crate) fn build_encdec_metadata_sections(
         u64::from(MAX_DEC_PER_SLOT),
     );
     params.insert("encdec.max_enc_rows".into(), u64::from(MAX_ENC_ROWS));
+    params.insert(
+        "encdec.kv_stripes".into(),
+        u64::from(spec.kv_stripes.max(1)),
+    );
     params.insert("encdec.eos_id".into(), u64::from(spec.eos_id));
     params.insert("encdec.pad_id".into(), u64::from(spec.pad_id));
     params.insert("encdec.prompt_len".into(), spec.prompt_ids.len() as u64);

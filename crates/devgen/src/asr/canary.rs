@@ -2025,6 +2025,7 @@ pub fn compile_canary_model(
             lang_tgt_idx: Some(lang_tgt_idx),
             lang_itn_idx,
             lang_rom_idx,
+            kv_stripes: dec_layers_n as u32,
         },
         wb.into_bindings(),
     )?;
