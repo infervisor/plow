@@ -1560,7 +1560,7 @@ mod tests {
                 mutate_idx(
                     1,
                     "self_kv_bytes",
-                    json!(256 * 24 * 2 * 8 * 256 * 128 * 2 - 2),
+                    json!(256u64 * 24 * 2 * 8 * 256 * 128 * 2 - 2),
                 ),
                 false,
             ),
