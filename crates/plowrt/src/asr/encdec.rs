@@ -243,12 +243,23 @@ impl PacketEncDecTranscriber {
         ]);
         // Configure VMM striped slot caches BEFORE running `init` so `init` (which only touches
         // encoder positional keys) does not trigger fallback full-tensor mapping of KV caches.
+        // Only packets that explicitly declare KV tensor handles + `encdec.kv_stripes` opt in;
+        // legacy packets fall back cleanly to full upfront mapping and are never partially trimmed.
         if let Some(stripes) = bound
             .optional_parameter("encdec.kv_stripes")
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&s| s >= 1)
         {
-            runtime.configure_striped_slot_caches(max_slots as u32, None, stripes)?;
+            let mut kv_specs = Vec::with_capacity(2);
+            if let Some(t) = bound.optional_tensor("dec.self_kv") {
+                kv_specs.push((t, stripes));
+            }
+            if let Some(t) = bound.optional_tensor("dec.cross_kv") {
+                kv_specs.push((t, stripes));
+            }
+            if !kv_specs.is_empty() {
+                runtime.configure_striped_slot_caches(max_slots as u32, None, &kv_specs, 32)?;
+            }
         }
         if let Some((_, init_prog)) = bound.programs().find(|&(name, _)| name == "init") {
             runtime.step_programs(&[], &[init_prog], None)?;
@@ -320,17 +331,26 @@ impl PacketEncDecTranscriber {
         self.backend
     }
 
-    fn alloc_slot(&mut self, mel: Option<LogMelFeatures>) -> Result<Option<u64>> {
+    fn alloc_slot(&mut self, mel: &mut Option<LogMelFeatures>) -> Result<Option<u64>> {
         let Some(slot_idx) = self.slots.iter().position(Option::is_none) else {
             return Ok(None);
         };
-        self.runtime
-            .ensure_slot_mapped(slot_idx as u32, self.max_slots as u32)?;
+        if let Err(e) = self
+            .runtime
+            .ensure_slot_mapped(slot_idx as u32, self.max_slots as u32)
+        {
+            tracing::warn!(
+                slot = slot_idx,
+                error = %e,
+                "encdec VMM slot allocation failed; applying admission backpressure"
+            );
+            return Ok(None);
+        }
         let id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
         self.slots[slot_idx] = Some(SlotState {
             stream_id: id,
-            mel,
+            mel: mel.take(),
             encoded: false,
             enc_len: 0,
             pos: 0,
@@ -346,9 +366,7 @@ impl PacketEncDecTranscriber {
     fn free_slot(&mut self, id: u64) {
         if let Some(idx) = self.stream_to_slot.remove(&id) {
             self.slots[idx] = None;
-            if self.stream_to_slot.is_empty()
-                || (self.slots.len() - self.stream_to_slot.len()) & 31 == 0
-            {
+            if self.stream_to_slot.is_empty() {
                 self.trim_idle();
             }
         }
@@ -771,18 +789,12 @@ impl Transcriber for PacketEncDecTranscriber {
     }
 
     fn upload_open(&mut self) -> Result<Option<u64>> {
-        self.alloc_slot(None)
+        let mut none = None;
+        self.alloc_slot(&mut none)
     }
 
     fn upload_open_with_mel(&mut self, mel: &mut Option<LogMelFeatures>) -> Result<Option<u64>> {
-        if !self.slots.iter().any(Option::is_none) {
-            return Ok(None);
-        }
-        let mel_owned = mel.take();
-        match self.alloc_slot(mel_owned) {
-            Ok(id) => Ok(id),
-            Err(e) => Err(e),
-        }
+        self.alloc_slot(mel)
     }
 
     fn upload_open_with_mel_and_language(
@@ -1055,7 +1067,9 @@ mod tests {
 
     #[test]
     fn decode_budget_supports_full_512_plus_output_tokens_without_prompt() {
-        for (prompt_len, max_dec) in [(6usize, 1024usize), (9, 1024), (10, 1024), (10, 522)] {
+        // Real MAX_DEC_PER_SLOT (576) across 6/9/10-token prompts, plus tight lower bound
+        // (prompt=10, max_dec=521 -> exact 512 output tokens).
+        for (prompt_len, max_dec) in [(6usize, 576usize), (9, 576), (10, 576), (10, 521)] {
             let mut slot = SlotState {
                 stream_id: 1,
                 mel: None,

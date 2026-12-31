@@ -19,8 +19,8 @@ pub const BN_EPS: f64 = 1e-5;
 pub const MAX_SLOTS: u32 = 256;
 pub const MAX_ENC_PER_SLOT: u32 = 384;
 /// Decoder KV capacity per slot (prompt + generated). 576 guarantees >= 512 output tokens
-/// excluding prompt (up to 567-571 tokens) while keeping 8-slot/32-slot KV stripes exact
-/// multiples of 2 MiB CUDA VMM granularity and tight TLB span at c=256.
+/// excluding prompt (up to 567-571 tokens) while keeping 8-slot/32-slot KV slabs exact
+/// multiples of 2 MiB CUDA VMM granularity (Canary/Indic 2.25 MiB/slot/layer, Cohere 9 MiB/slot).
 pub const MAX_DEC_PER_SLOT: u32 = 576;
 pub const MAX_ENC_ROWS: u32 = 4096;
 pub const MAX_SUB_BATCH: u32 = 16;
@@ -319,6 +319,8 @@ pub(crate) struct EncDecTensorHandles {
     pub dec_tok_in: u32,
     pub dec_meta: u32,
     pub dec_tok_out: u32,
+    pub kv_self: u32,
+    pub kv_cross: u32,
 }
 
 pub(crate) struct EncDecMetadataSpec<'a> {
@@ -443,6 +445,20 @@ pub(crate) fn build_encdec_metadata_sections(
         handles.dec_tok_out,
         PipelineDType::U32,
         vec![u64::from(MAX_SLOTS)],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "dec.self_kv",
+        handles.kv_self,
+        PipelineDType::Bf16,
+        vec![model.tensors[handles.kv_self as usize].bytes / 2],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "dec.cross_kv",
+        handles.kv_cross,
+        PipelineDType::Bf16,
+        vec![model.tensors[handles.kv_cross as usize].bytes / 2],
     );
 
     let mut params = BTreeMap::new();
