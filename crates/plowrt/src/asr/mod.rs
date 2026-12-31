@@ -192,6 +192,17 @@ pub trait Transcriber: Send {
         self.upload_open()
     }
 
+    /// Like [`Self::upload_open_with_mel`], carrying the request's optional language code for
+    /// multilingual engines that select per-request prompt tokens.
+    fn upload_open_with_mel_and_language(
+        &mut self,
+        mel: &mut Option<frontend::LogMelFeatures>,
+        language: Option<&str>,
+    ) -> crate::Result<Option<u64>> {
+        self.language(language)?;
+        self.upload_open_with_mel(mel)
+    }
+
     /// Like [`Self::transcribe`], reusing precomputed log-mel features when provided.
     fn transcribe_with_mel(
         &mut self,
@@ -208,6 +219,13 @@ pub trait Transcriber: Send {
     /// Upload streams one round steps at most; 0 without upload streams.
     fn upload_batch(&self) -> usize {
         0
+    }
+
+    /// Whether even a single queued non-streaming upload should step via `open_uploads`/
+    /// `step_uploads` rather than blocking in `transcribe_with_mel`, preventing `c=2` and
+    /// low-rate Poisson arrivals from phase-locking into serial execution.
+    fn continuous_batch_uploads(&self) -> bool {
+        false
     }
 
     /// Appends each push's audio to its stream (one push per id) and steps the next window of
@@ -387,6 +405,14 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
         (**self).upload_open_with_mel(mel)
     }
 
+    fn upload_open_with_mel_and_language(
+        &mut self,
+        mel: &mut Option<frontend::LogMelFeatures>,
+        language: Option<&str>,
+    ) -> crate::Result<Option<u64>> {
+        (**self).upload_open_with_mel_and_language(mel, language)
+    }
+
     fn transcribe_with_mel(
         &mut self,
         samples: &[f32],
@@ -400,6 +426,10 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
 
     fn upload_batch(&self) -> usize {
         (**self).upload_batch()
+    }
+
+    fn continuous_batch_uploads(&self) -> bool {
+        (**self).continuous_batch_uploads()
     }
 
     fn stream_push_round(
@@ -465,36 +495,7 @@ pub fn detect_packet_dir(dir: &Path) -> crate::Result<Option<DetectedPacketAsr>>
             packet.display()
         )));
     }
-    let bundle_name = std::fs::read(dir.join("bundle.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("name")?.as_str().map(str::trim).map(str::to_string))
-        .filter(|s| !s.is_empty());
-    let pipe_string_name = ["served_name", "model_name"]
-        .into_iter()
-        .find_map(|k| pipeline.strings.get(k))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let pipe_name = (!pipeline.name.trim().is_empty() && pipeline.name != "transcribe")
-        .then(|| pipeline.name.trim().to_string());
-    let stem_name = packet
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let dir_name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let name = bundle_name
-        .or(pipe_string_name)
-        .or(pipe_name)
-        .or(stem_name)
-        .or(dir_name)
-        .unwrap_or_else(|| "asr".into());
+    let name = crate::asset::serve::resolve_packet_served_name(dir, &packet, pipeline, "asr");
     let tk_file = dir.join("tokenizer.json");
     let (checkpoint, source) = crate::asset::serve::checkpoint_source(dir);
     let tokenizer =

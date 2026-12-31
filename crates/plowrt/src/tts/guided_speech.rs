@@ -963,6 +963,7 @@ impl GuidedSpeech {
         let mut languages: Vec<String> = tables.languages().map(str::to_owned).collect();
         languages.sort_unstable();
         let mut spec = SpeechSpec {
+            presets: Default::default(),
             tags: c.tags.clone(),
             voices,
             languages,
@@ -985,7 +986,13 @@ impl GuidedSpeech {
             clone_audio_only: false,
             text_normalization: false,
         };
-        spec.narrow_voices(&crate::config::RuntimeConfig::get().tts_voices);
+        spec.bind_voices(
+            assets,
+            voice_cond
+                .as_ref()
+                .map(|enc| (enc.sample_rate, enc.max_samples())),
+        )
+        .map_err(RuntimeError::Msg)?;
         Ok(GuidedSpeech {
             c,
             tables,

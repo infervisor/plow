@@ -44,7 +44,6 @@ pub struct VoxCpmRequest {
 /// Handle to a running VoxCPM2 continuous-batching engine on one CUDA device.
 pub struct VoxCpmEngine {
     pub spec: SpeechSpec,
-    pub name: String,
     dir: PathBuf,
     tx: mpsc::Sender<Job>,
     dead: Arc<AtomicBool>,
@@ -635,22 +634,6 @@ pub fn resolve_vae_packet(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Returns true if `dir` holds a `tts.voxcpm.v1` packet (`voxcpm2.pkt`) and sibling `audiovae.pkt`.
-pub fn detect(dir: &Path) -> Result<Option<PacketPipeline>> {
-    let pkt = dir.join(PACKET);
-    if !pkt.exists() || resolve_vae_packet(dir).is_none() {
-        return Ok(None);
-    }
-    let Some(asset) = PacketAsset::load_if_present(&pkt)? else {
-        return Ok(None);
-    };
-    Ok(asset
-        .pipelines()
-        .iter()
-        .find(|p| p.driver == DRIVER)
-        .cloned())
-}
-
 fn require_tensor(
     rt: &dyn PacketRuntime,
     pipe: &PacketPipeline,
@@ -751,21 +734,56 @@ fn patch_limit(text_len: usize, min_len: usize, max_len: usize, available: usize
     (text_len * 6 + 10).max(min_len).min(max_len).min(available)
 }
 
+impl super::serving::PacketSpeech for VoxCpmEngine {
+    fn spec(&self) -> &SpeechSpec {
+        &self.spec
+    }
+
+    fn is_dead(&self) -> bool {
+        self.is_dead()
+    }
+
+    fn clone_input(&self) -> Option<(u32, usize)> {
+        self.clone_input()
+    }
+
+    fn segment_chars(&self) -> usize {
+        400
+    }
+
+    fn synthesize(
+        &self,
+        text: String,
+        checked: &super::api::Checked,
+        reference: Option<&[f32]>,
+        seed: u64,
+    ) -> std::result::Result<super::serving::SpeechChunks, String> {
+        let sampling = checked.sampling;
+        self.submit(VoxCpmRequest {
+            text,
+            instructions: checked.instructions.clone(),
+            ref_pcm: reference.map(<[f32]>::to_vec),
+            ref_text: checked.ref_text.clone(),
+            cfg_value: sampling.cfg_weight.unwrap_or(self.default_cfg),
+            inference_timesteps: sampling.inference_timesteps.unwrap_or(self.default_steps),
+            seed,
+            min_len: sampling.min_tokens.unwrap_or_default(),
+            max_len: sampling.max_tokens.unwrap_or(self.spec.max_tokens),
+        })
+    }
+}
+
 impl VoxCpmEngine {
-    /// Load `voxcpm2.pkt`, `codec/audiovae.pkt` (or `audiovae.pkt`), and `tokenizer.json` from `dir` on CUDA `device`.
-    pub fn start(dir: &Path, name: String, device: u8) -> Result<Self> {
+    pub(super) fn start(packet: &Path, lm_pipe: PacketPipeline, device: u8) -> Result<Self> {
+        let dir = packet
+            .parent()
+            .ok_or_else(|| RuntimeError::Rejected("missing speech asset directory".into()))?;
         let vae_path = resolve_vae_packet(dir).ok_or_else(|| {
             RuntimeError::Msg(format!(
                 "{}: missing codec/{VAE_PACKET} or {VAE_PACKET}",
                 dir.display()
             ))
         })?;
-        let Some(lm_pipe) = detect(dir)? else {
-            return Err(RuntimeError::Msg(format!(
-                "{}: not a {DRIVER} packet directory",
-                dir.display()
-            )));
-        };
         let vae_asset = PacketAsset::load_if_present(&vae_path)?
             .ok_or_else(|| RuntimeError::Msg(format!("{}: missing {VAE_PACKET}", dir.display())))?;
         let vae_pipe = vae_asset
@@ -831,8 +849,8 @@ impl VoxCpmEngine {
             .get("enc.frame_samples")
             .copied()
             .unwrap_or(640) as usize;
-        let has_voice_cloning =
-            !prefill_full.is_empty() && enc_prog.is_some() && enc_sample_rate.is_some();
+        let clone_rate = enc_sample_rate
+            .filter(|&rate| rate > 0 && !prefill_full.is_empty() && enc_prog.is_some());
         let time_mlp = TimeMlp::load(dir);
         let has_dyn_steps = !lm_heads.is_empty()
             && !lm_dit_steps.is_empty()
@@ -890,14 +908,14 @@ impl VoxCpmEngine {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let dead = Arc::new(AtomicBool::new(false));
         let dead_w = Arc::clone(&dead);
-        let dir_w = dir.to_path_buf();
+        let packet = packet.to_path_buf();
         let vae_path_w = vae_path.clone();
 
         std::thread::Builder::new()
             .name(format!("voxcpm-gpu{device}"))
             .spawn(move || {
                 let init = (|| -> Result<(Box<dyn PacketRuntime>, LmHandles, Box<dyn PacketRuntime>, VaeHandles)> {
-                    let mut lm_rt = load_packet_runtime_on(&dir_w.join(PACKET), "cuda", device)?.runtime;
+                    let mut lm_rt = load_packet_runtime_on(&packet, "cuda", device)?.runtime;
                     if let Some(scratch) = scratch_slot {
                         lm_rt.configure_slot_caches(max_slots as u32, scratch)?;
                     }
@@ -1045,6 +1063,7 @@ impl VoxCpmEngine {
             .map_err(|_| RuntimeError::Msg("voxcpm worker exited during init".into()))??;
 
         let spec = SpeechSpec {
+            presets: Default::default(),
             tags: None,
             voices: vec!["default".into()],
             languages: Vec::new(),
@@ -1066,15 +1085,14 @@ impl VoxCpmEngine {
             )),
             exaggeration: None,
             instructions: true,
-            voice_cloning: has_voice_cloning,
+            voice_cloning: clone_rate.is_some(),
             clone_transcript: true,
             clone_audio_only: true,
             text_normalization: false,
         };
 
-        Ok(Self {
+        let mut engine = Self {
             spec,
-            name,
             dir: dir.to_path_buf(),
             tx,
             dead,
@@ -1086,10 +1104,15 @@ impl VoxCpmEngine {
             max_ctx,
             default_cfg,
             default_steps,
-            clone_rate: has_voice_cloning.then_some(enc_sample_rate.unwrap_or(16000)),
+            clone_rate,
             enc_frame_samples,
             patch_size,
-        })
+        };
+        engine
+            .spec
+            .bind_voices(dir, engine.clone_input())
+            .map_err(RuntimeError::Msg)?;
+        Ok(engine)
     }
 
     /// Reference clip sample rate and maximum sample count (30 s @ 16 kHz) when voice cloning is available.

@@ -18,6 +18,10 @@ pub mod guided_speech;
 #[cfg(feature = "cuda")]
 pub(crate) mod handoff;
 #[cfg(feature = "cuda")]
+pub(crate) mod leher;
+#[cfg(feature = "cuda")]
+mod presets;
+#[cfg(feature = "cuda")]
 pub mod realtime;
 #[cfg(feature = "cuda")]
 pub mod ref_encoder;
@@ -40,12 +44,6 @@ pub mod serving {
     }
     pub fn speech_spec(_slug: &str, _dir: &Path) -> Option<serde_json::Value> {
         None
-    }
-    pub fn voxcpm_model_names() -> Vec<String> {
-        Vec::new()
-    }
-    pub fn voxcpm_dead() -> Vec<String> {
-        Vec::new()
     }
 }
 #[cfg(feature = "cuda")]
@@ -152,6 +150,66 @@ use plow_asset::packet_pipeline::PacketPipeline;
 use crate::{Result, RuntimeError};
 
 pub const DRIVER: &str = "tts.codec_lm.v1";
+
+#[cfg(feature = "cuda")]
+pub struct DetectedPacketSpeech {
+    pub name: String,
+    pub packet: std::path::PathBuf,
+    pub pipeline: PacketPipeline,
+}
+
+#[cfg(feature = "cuda")]
+pub fn detect_packet_dir(dir: &Path) -> Result<Option<DetectedPacketSpeech>> {
+    // Older flat bundles have a separate codec packet beside the main packet.
+    let legacy = dir.join(voxcpm::PACKET);
+    let packet = if legacy.is_file() && dir.join(voxcpm::VAE_PACKET).is_file() {
+        legacy
+    } else if dir.join("weights.json").is_file() {
+        return Ok(None);
+    } else if let Some(packet) = crate::asset::devblob::DevBlob::find_in_dir(dir)? {
+        packet
+    } else {
+        return Ok(None);
+    };
+    let Some(asset) = crate::exec::packet_runtime::PacketAsset::load_if_present(&packet)? else {
+        return Ok(None);
+    };
+    let mut supported = asset
+        .pipelines()
+        .iter()
+        .filter(|p| p.driver == voxcpm::DRIVER);
+    let Some(pipeline) = supported.next() else {
+        return Ok(None);
+    };
+    if supported.next().is_some() {
+        return Err(RuntimeError::Rejected(format!(
+            "{}: multiple standalone speech pipelines",
+            packet.display()
+        )));
+    }
+    let name = crate::asset::serve::resolve_packet_served_name(dir, &packet, pipeline, "speech");
+    Ok(Some(DetectedPacketSpeech {
+        name,
+        packet,
+        pipeline: pipeline.clone(),
+    }))
+}
+
+#[cfg(feature = "cuda")]
+impl DetectedPacketSpeech {
+    pub fn start(&self, device: u8) -> Result<std::sync::Arc<dyn serving::PacketSpeech>> {
+        match self.pipeline.driver.as_str() {
+            voxcpm::DRIVER => Ok(std::sync::Arc::new(voxcpm::VoxCpmEngine::start(
+                &self.packet,
+                self.pipeline.clone(),
+                device,
+            )?)),
+            driver => Err(RuntimeError::Rejected(format!(
+                "unsupported standalone speech driver {driver}"
+            ))),
+        }
+    }
+}
 
 /// The numeric contract of one `tts.codec_lm.v1` pipeline, read from packet metadata.
 #[derive(Clone, Debug, PartialEq)]
@@ -562,6 +620,13 @@ impl SpeechContract {
     /// voices are the tokenizer's special tokens that fill `voice_token`.
     #[cfg(feature = "cuda")]
     pub fn spec(&self, tok: &dyn crate::text::tokenizer::Tokenize) -> api::SpeechSpec {
+        let mut spec = self.packet_spec(tok);
+        spec.narrow_voices(&crate::config::RuntimeConfig::get().tts_voices);
+        spec
+    }
+
+    #[cfg(feature = "cuda")]
+    fn packet_spec(&self, tok: &dyn crate::text::tokenizer::Tokenize) -> api::SpeechSpec {
         let mut voices = if self.conditioning.is_some() {
             Vec::new()
         } else if self.voices.is_empty() {
@@ -580,7 +645,8 @@ impl SpeechContract {
         };
         voices.sort_unstable();
         voices.dedup();
-        let mut spec = api::SpeechSpec {
+        api::SpeechSpec {
+            presets: Default::default(),
             tags: self.tags.clone(),
             voices,
             languages: self.languages.clone(),
@@ -620,9 +686,7 @@ impl SpeechContract {
             clone_transcript: true,
             clone_audio_only: self.maya2.is_some() || self.conditioning.is_some(),
             text_normalization: self.maya2.is_some(),
-        };
-        spec.narrow_voices(&crate::config::RuntimeConfig::get().tts_voices);
-        spec
+        }
     }
 
     /// Classifier-free guidance in the depth stage, contrasting with the prompt without its
@@ -1029,6 +1093,16 @@ pub(crate) fn pcm16(samples: &[f32], out: &mut Vec<u8>) {
     }
 }
 
+fn write_pcm16(samples: &[f32], gain: f32, out: &mut Vec<u8>) {
+    if gain == 1.0 {
+        return pcm16(samples, out);
+    }
+    out.reserve(samples.len() * 2);
+    for &s in samples {
+        out.extend_from_slice(&s16(s * gain).to_le_bytes());
+    }
+}
+
 fn s16(s: f32) -> i16 {
     (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
@@ -1055,6 +1129,7 @@ pub(crate) fn wav_header(sample_rate: u32, data_bytes: u32) -> Vec<u8> {
 /// reply's. Fed in pieces, so one instance serves a whole stream — the resampler is the ASR
 /// frontend's, whose polyphase output does not depend on where the piece boundaries fall.
 pub(crate) struct OutPcm {
+    gain: f32,
     wav: bool,
     rate: u32,
     speed: f32,
@@ -1160,6 +1235,7 @@ impl OutPcm {
             .then(|| crate::asr::frontend::Resampler::to(from, to))
             .transpose()?;
         Ok(Self {
+            gain: 1.0,
             wav,
             rate: to,
             speed,
@@ -1167,6 +1243,13 @@ impl OutPcm {
             resampler,
             trim: None,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn for_request(from: u32, checked: &api::Checked) -> std::result::Result<Self, String> {
+        let mut out = Self::new(from, checked.sample_rate, checked.speed, checked.wav)?;
+        out.gain = checked.preset.as_ref().map_or(1.0, |p| p.gain);
+        Ok(out)
     }
 
     pub fn keep_onset(&mut self) {
@@ -1218,13 +1301,14 @@ impl OutPcm {
         let stretched = self.stretch.as_mut().map(|s| s.push(pcm));
         let pcm = stretched.as_deref().unwrap_or(pcm);
         match &mut self.resampler {
-            Some(r) => pcm16(&r.push(pcm), out),
-            None => pcm16(pcm, out),
+            Some(r) => write_pcm16(&r.push(pcm), self.gain, out),
+            None => write_pcm16(pcm, self.gain, out),
         }
     }
 
     pub(crate) fn push_i16(&mut self, pcm: &[i16], out: &mut Vec<u8>) {
-        if self.stretch.is_none()
+        if self.gain == 1.0
+            && self.stretch.is_none()
             && self.resampler.is_none()
             && self.trim.as_ref().is_none_or(|trim| trim.max == 0)
         {
@@ -1258,9 +1342,9 @@ impl OutPcm {
             Some(r) => {
                 let mut v = r.push(&tail);
                 v.extend(r.finish());
-                pcm16(&v, out);
+                write_pcm16(&v, self.gain, out);
             }
-            None => pcm16(&tail, out),
+            None => write_pcm16(&tail, self.gain, out),
         }
     }
 }
@@ -1345,7 +1429,7 @@ mod tests {
         assert_eq!(bytes.len(), 200);
     }
 
-    fn pipeline() -> PacketPipeline {
+    pub(super) fn pipeline() -> PacketPipeline {
         let mut p: BTreeMap<String, u64> = BTreeMap::new();
         for (k, v) in [
             ("prompt.prefix.count", 1),
@@ -1511,12 +1595,9 @@ mod tests {
         assert!(SpeechContract::from_pipeline(&p).is_err());
     }
 
-    #[test]
-    fn loading_does_not_ignore_unsupported_speech_packets() {
+    pub(super) fn write_packet(path: &Path, mut p: PacketPipeline) {
         use packet::devbuild::{Builder, Model, SectionData, SECT_METADATA};
         use plow_asset::packet_pipeline::{PacketPipelines, SECTION, VERSION};
-        let dir = std::env::temp_dir().join(format!("plow-speech-version-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let model = Model {
             n_cu: 1,
             target: 0,
@@ -1526,6 +1607,43 @@ mod tests {
             prog_t: vec![1],
             gen: Vec::new(),
         };
+        p.programs.insert("decode.1".into(), 0);
+        let metadata = PacketPipelines {
+            version: VERSION,
+            pipelines: vec![p],
+        };
+        let section = SectionData {
+            kind: SECT_METADATA,
+            name: SECTION.into(),
+            data: serde_json::to_vec(&metadata).unwrap(),
+        };
+        std::fs::write(path, model.to_blob_v6(&[section])).unwrap();
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn standalone_speech_detection_follows_packet_driver_not_filename() {
+        let dir =
+            std::env::temp_dir().join(format!("plow-speech-detection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unrelated-name.pkt");
+        let mut p = pipeline();
+        p.name = "custom".into();
+        p.driver = voxcpm::DRIVER.into();
+        write_packet(&path, p);
+        let detected = detect_packet_dir(&dir).unwrap().unwrap();
+        assert_eq!(detected.pipeline.name, "custom");
+        assert_eq!(detected.packet, path);
+        std::fs::remove_file(path).unwrap();
+        write_packet(&dir.join(voxcpm::PACKET), pipeline());
+        assert!(detect_packet_dir(&dir).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loading_does_not_ignore_unsupported_speech_packets() {
+        let dir = std::env::temp_dir().join(format!("plow-speech-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         for driver in [
             DRIVER,
             plow_asset::dual_stream::CONDITIONED_DRIVER,
@@ -1534,17 +1652,7 @@ mod tests {
         ] {
             let mut p = pipeline();
             p.driver = driver.into();
-            p.programs.insert("decode.1".into(), 0);
-            let metadata = PacketPipelines {
-                version: VERSION,
-                pipelines: vec![p],
-            };
-            let section = SectionData {
-                kind: SECT_METADATA,
-                name: SECTION.into(),
-                data: serde_json::to_vec(&metadata).unwrap(),
-            };
-            std::fs::write(dir.join("model.pkt"), model.to_blob_v6(&[section])).unwrap();
+            write_packet(&dir.join("model.pkt"), p);
             let loaded = SpeechContract::load(&dir);
             match driver {
                 DRIVER => assert!(loaded.unwrap().is_some()),

@@ -3267,11 +3267,13 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
         SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
         SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
         SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
-        SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GEMM_PATH_BF16,
-        SPEECH_GEMM_PATH_F32, SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GLU_SWIGLU_FP8,
-        SPEECH_GLU_SWIGLU_GEMM_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_LM_HEAD_ARGMAX_PART,
-        SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8, SPEECH_RMSNORM_OUT_FP8_ROW,
-        SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
+        SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_REL_BIDIR_ATTN_TC,
+        SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GEMM_PATH_BF16, SPEECH_GEMM_PATH_F32,
+        SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
+        SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_LM_HEAD_ARGMAX_PART,
+        SPEECH_LM_HEAD_ARGMAX_PART_BF16, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8,
+        SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART,
+        SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
     };
 
     let mut mask = 0u32;
@@ -3291,7 +3293,7 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
                 mask |= SPEECH_ADA_Q8;
             }
         } else if op == DevOp::LayerNormF32 as u16 {
-            if (inst.i[2] & 0x800) != 0 {
+            if (inst.i[2] & 0xF00) != 0 {
                 ada_core_helper = true;
             }
         } else if op == DevOp::GluF32 as u16 {
@@ -3299,7 +3301,7 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
                 inst.i[2],
                 SPEECH_GLU_SWIGLU_FP8 | SPEECH_GLU_SWIGLU_GEMM_FP8 | SPEECH_GLU_SWIGLU_GEMM_FP8_ROW
             ) {
-                mask |= SPEECH_ADA_ENCDEC;
+                mask |= SPEECH_ADA_ENCDEC | SPEECH_ADA_FP8;
             }
         } else if op == DevOp::CausalDepthwiseConv1dF32 as u16 {
             if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_MOD {
@@ -3334,6 +3336,8 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
             ) {
                 mask |= SPEECH_ADA_RNNT;
             } else if inst.i[4] == SPEECH_LM_HEAD_ARGMAX_PART {
+                mask |= SPEECH_ADA_ENCDEC | SPEECH_ADA_FP8;
+            } else if inst.i[4] == SPEECH_LM_HEAD_ARGMAX_PART_BF16 {
                 mask |= SPEECH_ADA_ENCDEC;
             }
         } else if op == DevOp::Conv2dF32 as u16 {
@@ -3347,6 +3351,7 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
                     | SPEECH_ENCDEC_OP_BIDIR_ATTN
                     | SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16
                     | SPEECH_ENCDEC_OP_BIDIR_ATTN_TC
+                    | SPEECH_ENCDEC_OP_REL_BIDIR_ATTN_TC
                     | SPEECH_ENCDEC_OP_CROSS_KV_PACK
                     | SPEECH_ENCDEC_OP_DEC_SELF_ATTN
                     | SPEECH_ENCDEC_OP_DEC_CROSS_ATTN
@@ -3370,10 +3375,6 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
                 mask |= SPEECH_ADA_VOXCPM;
             }
         }
-    }
-    // EncDec headers depend on FP8 helpers (`op_speech_ada_fp8.cuh`).
-    if (mask & SPEECH_ADA_ENCDEC) != 0 {
-        mask |= SPEECH_ADA_FP8;
     }
     // Core Ada helpers (`op_speech_ada_q8.cuh`) are included when `PLOW_SPEECH_ADA_CORE != 0`.
     if ada_core_helper
@@ -3402,7 +3403,7 @@ pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: 
     if is_pure_speech_model(model) {
         defs.push("-DPLOW_SPEECH_PURE=1".into());
     }
-    if arch == "sm_89" {
+    if arch == "sm_89" || arch == "sm_90a" {
         let families = speech_ada_families(model);
         for (bit, name) in SPEECH_ADA_DEFS {
             if (families & bit) == 0 {

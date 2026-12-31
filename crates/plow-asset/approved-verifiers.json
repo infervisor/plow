@@ -154,6 +154,20 @@
       "toolchain": "leanprover/lean4:v4.15.0",
       "commit": "perf/qwen3-tts-h100-pipeshift",
       "note": "Non-vacuous mayReclaim (WAR+RAW+WAW), proven O(V+E) checkAcyclic_sound, stream_fifo memory effects, wire wellFormedB_sound, MlaLayout checkParams_sound, bounded parseFormula, queries ProofAudit, FishDepth MediaGeometry, and pdl_route.v1 (Talker/Depth PDL geometry & fuse_pos01 safety); user-approved 2026-12-23"
+    },
+    {
+      "sha256": "03c0efcc14a03220555d0bde781a150fbdf9c22f1d0526ae4b96abcb07e5f7f0",
+      "lean_sources_sha256": "ccad6b68bf3f26158a9532e43d99cecee35e5bddf568d792af7769125310a276",
+      "toolchain": "leanprover/lean4:v4.15.0",
+      "commit": "feat/canary-1b-v2-indic-transcribe-flex",
+      "note": "speech_fusion.v1 Bf16FusedLnSite (inline BF16 LayerNorm GEMM eq + bounds) and DecSelfAttnSite (ragged multi-token causal partition + self_kv bounds); media_geometry.v1 EncDec (encdec.greedy.v1) and VoxCpm (tts.voxcpm.v1) contracts"
+    },
+    {
+      "sha256": "a37d279001d7a1650771b72cec6ad1562e8247bddbd079d4e9dfa44ce37e335f",
+      "lean_sources_sha256": "dcc59cee26ba2bde758318c35f4ccdd1f63e7f15fd443edf48b22cda2c3ae348",
+      "toolchain": "leanprover/lean4:v4.15.0",
+      "commit": "combined/canary-voxcpm2-leher",
+      "note": "speech_fusion.v1 DecSelfAttnSite FP8 outMinBytes per-head scales (4*B*QH) and explicit hstats hypothesis on bf16_fused_ln_gemm_eq / bf16_fused_ln_site_eq"
     }
   ]
 }

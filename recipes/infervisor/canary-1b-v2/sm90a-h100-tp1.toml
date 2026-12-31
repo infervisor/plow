@@ -1,0 +1,85 @@
+# NVIDIA Canary-1B-v2 (978M) on H100 SXM5 (sm_90a, 132 SMs): unified single-packet
+# 32L FastConformer encoder (relative-positional self-attention) + 8L Transformer decoder
+# (`encdec.greedy.v1`, 100% Lean qualified across all 38 programs) in 8.25 GiB VRAM.
+#
+# Hopper (sm_90a) native unquantized BF16 lowering via `plowc --emit devblob+cubin`
+# (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS`, `-DPLOW_SPEECH_ADA_FP8=0`):
+# - Zero-quantization BF16 Tensor Core weights + FP32 accumulation, LayerNorm, residuals, softmax, DWConv1d.
+# - Top-level Hopper WGMMA (`HGMMA.64x128x16` `BM=128,BN=128` + `HGMMA.64x32x16` `BM=64,BN=64,NS=4`
+#   for `enc.64/128/256`, zero `ptxas C7510`, overlapped `wg_wait<1>` K-loop, register-computed descriptors,
+#   branchless 4-wide SFU SiLU epilogue, deterministic Split-K `splits=2|4`, up to 397 TFLOP/s BF16) +
+#   top-level Hopper WGMMA `BQ=64, BKV=64` relative-positional FlashAttention + zero-spill register-shift
+#   `GLU+DWConv` + 4-token tiled `ex2.approx` intra-CTA warp-split-KV & layer-outer KV `DecSelfAttn`/`DecCrossAttn`
+#   + egglog-governed `FusedLayerNormLinearBias[Act]` lowering (`SPEECH_GEMM_PATH_FUSED_LN`, eliminating 23
+#   LayerNorm ops/barriers in `dec.1..dec.16`: `92 -> 69` ops, plus M=1/M=2 Warp-GEMV: `dec.1`: 0.57 ms, `dec.2`: 0.64 ms).
+# - Zero-spill L1-cached BF16-output LayerNorm (3,461 GB/s) + coalesced `FrameChannelsWidth` subsampler
+#   (`sub_c6` binds `subsampling.linear.weight` directly with zero transpose) + 128-split BF16 LM head argmax.
+# - Precomputed relative-position keys (`init` program at load) + per-request multilingual prompt routing
+#   (`en`, `de`, `fr`, `es`, and all 25 Canary languages via `/v1/audio/transcriptions` `language` field).
+#
+#   nix develop --command python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/canary-1b-v2/sm90a-h100-tp1.toml --hf-dir <canary-1b-v2 dir> --out <fresh dir>
+#
+# Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs PyTorch/HF BF16 on H100):
+# - c=1:   259.4 RTFx /  22.1 ms p50 (vs HF bs=1  18.0 RTFx / 279.3 ms -> 14.4x throughput, 12.6x lower p50)
+# - c=2:   396.6 RTFx /  29.0 ms p50; c=4: 596.0 RTFx / 39.1 ms p50; c=6: 817.2 RTFx / 42.9 ms p50
+# - c=16: 1596.9 RTFx /  55.4 ms p50 (vs HF bs=16 55.4 RTFx / 591.6 ms -> 28.8x throughput, 10.7x lower p50)
+# - c=64: 2769.0 RTFx / 104.5 ms p50 (vs HF bs=64 76.7 RTFx / 3136.3 ms -> 36.1x throughput, 30.0x lower p50)
+# - c=256: 3021.2 RTFx / 131.8 ms p50 (3558.4 RTFx steady @ 1024 reqs -> 46.4x HF peak)
+# - WER: 3.57% (41/1150, exact match on 73-clip LibriSpeech; 3.56%-3.59% served) vs HF BF16 3.57%
+# - Unified LLM-style ragged token batching packs active 1-token decode rows + multi-token prompt prefill runs in one `dec.B` launch.
+# - Rungs (realistic enc_clip=128, dec_pos=32): enc.128 = 5.01 ms, enc.4096 = 25.13 ms, dec.1 = 0.57 ms, dec.2 = 0.64 ms, dec.16 = 0.75 ms, dec.256 = 1.62 ms.
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "canary-1b-v2"
+label = "sm90a-h100-tp1"
+plow_git = "f6c672e495ce31e85fb3479ffc91d61fcc6b3331"
+network = "fastconformer-seq2seq"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_90a"
+sku = "H100 SXM5"
+toolchain = "cuda-12.9-nix"
+units = 132
+num_gpus = 1
+parallel = "tp"
+max_ctx = 3000
+
+[checkpoint]
+source = "hf:nvidia/canary-1b-v2"
+revision = "d455706339a6b32e1aa40f82c713a482a0c938e2"
+
+[cell]
+name = "canary-1b-v2-h100"
+hf_dir = "{hf:nvidia/canary-1b-v2@d455706339a6b32e1aa40f82c713a482a0c938e2}"
+gpu = "h100"
+arch = "sm_90a"
+n_cu = 132
+n_gpu = 1
+max_ctx = 3000
+
+[emit]
+emit = "devblob+cubin"
+output = "canary.pkt"
+args = ["--served-name", "canary-1b-v2"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+
+[bench]
+kind = "asr"
+client = "crates/plowrt/examples/asr/packet_dataset.rs"
+manifest = "scripts/asr/nvidia/get_audio.py"
+
+[serve]
+# plowrt asr --packet <dir>/canary.pkt --tokenizer <dir>/tokenizer.json --port <port> --served-model-name canary-1b-v2
+served_name = "canary-1b-v2"
+backend = "cuda"
+
+[gates.asr_wer]
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,4,16,32,64,128,256"
+wer_max = 0.038

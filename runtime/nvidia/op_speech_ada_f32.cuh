@@ -13,7 +13,7 @@
  *   once on global->SMEM load into hi = rn_bf16(x) and lo = rn_bf16(x - hi), then runs pass-major
  *   al*bh + ah*bl + ah*bh into FP32 accumulators (same split-BF16 precision as sp_mma_bf16x,
  *   full 8-bit FP32 exponent range with zero overflow/underflow, ~20-22 TF/s sustained at 72W). */
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900)
 #include <stdint.h>
 
 static __device__ __forceinline__ float4 sp_f32_ldg256(const float4* p) {
@@ -896,4 +896,4 @@ static __device__ __forceinline__ void sp_f32_ada_conv_l1_dispatch(
     unsigned of, unsigned ow, unsigned slice, unsigned nblk, float* arena) {
     sp_f32_bf16x3_gemm_ada<64, 128, 32, 2, 4, true>(x, w, ep, M, N, K, slice, nblk, arena, of, ow);
 }
-#endif /* PLOW_NV_SPEECH && __CUDA_ARCH__ == 890 */
+#endif /* PLOW_NV_SPEECH && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900) */

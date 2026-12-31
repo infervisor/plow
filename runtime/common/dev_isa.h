@@ -2414,6 +2414,7 @@ enum {
     PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG    = 1u,
     PLOW_SPEECH_DWCONV_PW1_F16            = 2u,
     PLOW_SPEECH_DWCONV_WEIGHT_F32         = 4u,
+    PLOW_SPEECH_DWCONV_IO_BF16            = 8u,
     /* RelativeAttentionF32 i[7] mode: packed varlen chunked FP16 TC attention. */
     PLOW_SPEECH_REL_ATTN_MODE_PACKED_TC   = 0xC001u,
     /* GroupedAttentionF32 i[4] modes & i[5] flags: generic encoder-decoder ASR speech ops. */
@@ -2421,18 +2422,21 @@ enum {
     PLOW_SPEECH_ENCDEC_OP_BIDIR_ATTN      = 0x202u,
     PLOW_SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16 = 0x203u,
     PLOW_SPEECH_ENCDEC_OP_BIDIR_ATTN_TC   = 0x204u,
+    PLOW_SPEECH_ENCDEC_OP_REL_BIDIR_ATTN_TC = 0x205u,
     PLOW_SPEECH_ENCDEC_OP_CROSS_KV_PACK   = 0x400u,
     PLOW_SPEECH_ENCDEC_OP_DEC_SELF_ATTN   = 0x401u,
     PLOW_SPEECH_ENCDEC_OP_DEC_CROSS_ATTN  = 0x402u,
     PLOW_SPEECH_ENCDEC_OP_SUB_PACK_FP8    = 0x403u,
     PLOW_SPEECH_ENCDEC_FLAG_IN_F16        = 1u,
     PLOW_SPEECH_ENCDEC_FLAG_FUSED_QKV     = 2u,
+    PLOW_SPEECH_ENCDEC_FLAG_BF16          = 4u,
     PLOW_SPEECH_GA_FUSED_QKV_F16          = 16u,
     /* ArgmaxF32 i[4] modes: 58-SM TC fused RNNT joint+argmax, split-V reduce, decode advance, fused FP8 lm_head+argmax. */
     PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART    = 0x524Fu,
     PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE  = 0x5250u,
     PLOW_SPEECH_RNNT_DECODE_ADVANCE       = 0x5251u,
     PLOW_SPEECH_LM_HEAD_ARGMAX_PART       = 0x5252u,
+    PLOW_SPEECH_LM_HEAD_ARGMAX_PART_BF16  = 0x5253u,
     /* Q8GemmF32 i[7] path flags: Planar Q8_0, Row-FP8, BF16, pre-quantized activation I/O, dyn M, F16 out. */
     PLOW_SPEECH_GEMM_PATH_Q8_PLANAR       = 0x10u,
     PLOW_SPEECH_GEMM_PATH_ACT_IN          = 0x20u,
@@ -2444,6 +2448,7 @@ enum {
     PLOW_SPEECH_GEMM_PATH_DYN_M           = 0x800u,
     PLOW_SPEECH_GEMM_PATH_OUT_F16         = 0x1000u,
     PLOW_SPEECH_GEMM_PATH_F32             = 0x2000u,
+    PLOW_SPEECH_GEMM_PATH_FUSED_LN        = 0x4000u,
     /* LayerNormF32 i[2] output format flags (bits 8..10) + fused double-LN flag (bit 11). */
     PLOW_SPEECH_LN_OUT_Q8                 = 0x100u,
     PLOW_SPEECH_LN_OUT_FP8_BLK128         = 0x200u,

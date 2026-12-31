@@ -2281,6 +2281,10 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             }
             if let Some(tok) = tok {
                 copy_force(&tok, &out_dir.join("tokenizer.json"))?;
+            } else if let Some(json_bytes) =
+                devgen::asr::canary::export_indic_tokenizer_json(&ckpt_dir)?
+            {
+                std::fs::write(out_dir.join("tokenizer.json"), json_bytes)?;
             }
         } else {
             // The GPU program lives in the device blob, so the bucket list is empty
@@ -2714,6 +2718,8 @@ fn speech_packet_filename(dir: &std::path::Path) -> &'static str {
     {
         match v.get("model_type").and_then(|m| m.as_str()) {
             Some("voxcpm2") => return "voxcpm2.pkt",
+            Some("canary") => return "canary.pkt",
+            Some("indic_canary") => return "indic_canary.pkt",
             Some("cohere_asr" | "cohere_asr_v2" | "cohere_transcribe") => return "cohere.pkt",
             Some("silero_vad_v5") => return "silero_vad.pkt",
             Some(

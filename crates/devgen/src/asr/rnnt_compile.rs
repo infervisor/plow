@@ -1001,6 +1001,7 @@ pub fn compile_nemotron_model(
         .collect();
     // The `auto` prompt leaves the language to the model, so the packet declares none.
     let declared_prompt = (cfg.prompt != "auto").then_some(prompt_index as usize);
+    packets.set_served_name("nemotron-3.5-asr");
     packets.set_output(token_output(&gguf, declared_prompt)?)?;
     let section = packets.pipeline_section_with_frame_transform(
         13087,
@@ -1338,6 +1339,7 @@ pub fn compile_parakeet_model(
         .iter()
         .map(|s| [s.kernel, s.stride, s.pad_before, s.pad_after])
         .collect();
+    packets.set_served_name("parakeet-tdt");
     packets.set_output(token_output(&gguf, None)?)?;
     let section = packets.pipeline_section_with_frame_transform(
         blank_id,

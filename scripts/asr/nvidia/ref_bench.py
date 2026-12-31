@@ -21,10 +21,31 @@ def norm(s):
     return " ".join(s.split())
 
 
-def wer(refs, hyps):
-    import jiwer
+def _word_edit_distance(a, b):
+    prev = list(range(len(b) + 1))
+    for i, wa in enumerate(a, 1):
+        curr = [i] + [0] * len(b)
+        for j, wb in enumerate(b, 1):
+            curr[j] = prev[j - 1] if wa == wb else 1 + min(prev[j], curr[j - 1], prev[j - 1])
+        prev = curr
+    return prev[-1]
 
-    return jiwer.wer([norm(r) for r in refs], [norm(h) for h in hyps])
+
+def wer(refs, hyps):
+    nr = [norm(r) for r in refs]
+    nh = [norm(h) for h in hyps]
+    try:
+        import jiwer
+
+        return jiwer.wer(nr, nh)
+    except ImportError:
+        edits = 0
+        words = 0
+        for r, h in zip(nr, nh):
+            rw, hw = r.split(), h.split()
+            edits += _word_edit_distance(rw, hw)
+            words += len(rw)
+        return edits / max(1, words)
 
 
 def load(manifest, limit):

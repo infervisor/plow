@@ -28,6 +28,7 @@ struct SlotState {
     enc_len: usize,
     pos: usize,
     last_token: u32,
+    prompt_override: Option<Vec<u32>>,
     generated: Vec<u32>,
     done: bool,
 }
@@ -69,6 +70,10 @@ pub struct PacketEncDecTranscriber {
     max_enc_rows: usize,
     eos_id: u32,
     prompt_ids: Vec<u32>,
+    lang_src_idx: Option<usize>,
+    lang_tgt_idx: Option<usize>,
+    lang_itn_idx: Option<usize>,
+    lang_rom_idx: Option<usize>,
 
     // Slot pool
     slots: Vec<Option<SlotState>>,
@@ -212,6 +217,21 @@ impl PacketEncDecTranscriber {
             t_dec_tokens_in,
             t_dec_meta,
         ]);
+        if let Some((_, init_prog)) = bound.programs().find(|&(name, _)| name == "init") {
+            runtime.step_programs(&[], &[init_prog], None)?;
+        }
+        let lang_src_idx = bound
+            .optional_parameter("encdec.lang_prompt_src_idx")
+            .map(|v| v as usize);
+        let lang_tgt_idx = bound
+            .optional_parameter("encdec.lang_prompt_tgt_idx")
+            .map(|v| v as usize);
+        let lang_itn_idx = bound
+            .optional_parameter("encdec.lang_prompt_itn_idx")
+            .map(|v| v as usize);
+        let lang_rom_idx = bound
+            .optional_parameter("encdec.lang_prompt_rom_idx")
+            .map(|v| v as usize);
 
         let mut slots = Vec::with_capacity(max_slots);
         slots.resize_with(max_slots, || None);
@@ -247,6 +267,10 @@ impl PacketEncDecTranscriber {
             max_enc_rows,
             eos_id,
             prompt_ids,
+            lang_src_idx,
+            lang_tgt_idx,
+            lang_itn_idx,
+            lang_rom_idx,
             slots,
             stream_to_slot: BTreeMap::new(),
             next_stream_id: 1,
@@ -274,6 +298,7 @@ impl PacketEncDecTranscriber {
             enc_len: 0,
             pos: 0,
             last_token: 0,
+            prompt_override: None,
             generated: Vec::with_capacity(64),
             done: false,
         });
@@ -497,25 +522,69 @@ impl PacketEncDecTranscriber {
         Ok(())
     }
 
+    /// Unified LLM-style ragged token batching across requests: packs active 1-token decode rows
+    /// together with contiguous multi-token prompt prefill runs `[slot.pos .. prompt_len)` into a
+    /// single `dec.B` launch up to `max_dec_batch` tokens.
     fn decode_step(&mut self, active_slots: &[usize]) -> Result<bool> {
-        let count = active_slots.len();
+        if active_slots.is_empty() {
+            return Ok(false);
+        }
+        let max_dec_batch = self
+            .dec_rungs
+            .last()
+            .map(|&(b, _)| b)
+            .unwrap_or(1)
+            .min(self.max_slots);
+
+        // (slot_idx, tok_id, pos, is_last_for_slot)
+        let mut entries: Vec<(usize, u32, usize, bool)> = Vec::with_capacity(max_dec_batch);
+
+        // 1. Always schedule already-decoding slots first (1 token/slot) so active streams never stall.
+        for &slot_idx in active_slots {
+            if entries.len() >= max_dec_batch {
+                break;
+            }
+            let slot = self.slots[slot_idx].as_ref().unwrap();
+            let prompt_len = slot
+                .prompt_override
+                .as_ref()
+                .map_or(self.prompt_ids.len(), Vec::len);
+            if slot.pos >= prompt_len {
+                entries.push((slot_idx, slot.last_token, slot.pos, true));
+            }
+        }
+
+        // 2. Pack contiguous prompt-prefill token runs from newly encoded slots into remaining capacity.
+        for &slot_idx in active_slots {
+            let budget = max_dec_batch.saturating_sub(entries.len());
+            if budget == 0 {
+                break;
+            }
+            let slot = self.slots[slot_idx].as_ref().unwrap();
+            let prompt = slot.prompt_override.as_deref().unwrap_or(&self.prompt_ids);
+            if slot.pos >= prompt.len() {
+                continue;
+            }
+            let rem = prompt.len() - slot.pos;
+            let take = rem.min(budget);
+            for k in 0..take {
+                let p = slot.pos + k;
+                entries.push((slot_idx, prompt[p], p, k + 1 == take));
+            }
+        }
+
+        let count = entries.len();
         if count == 0 {
             return Ok(false);
         }
         let (b_cap, dec_prog) = Self::pick_rung(&self.dec_rungs, count)?;
 
-        let prompt_len = self.prompt_ids.len();
-        for (i, &slot_idx) in active_slots.iter().enumerate() {
+        for (i, &(slot_idx, tok, pos, _)) in entries.iter().enumerate() {
             let slot = self.slots[slot_idx].as_ref().unwrap();
-            let tok = if slot.pos < prompt_len {
-                self.prompt_ids[slot.pos]
-            } else {
-                slot.last_token
-            };
             self.dec_tok_in_buf[i] = tok;
             self.dec_meta_buf[i] = SpeechEncDecDecMeta {
                 slot: slot_idx as u32,
-                pos: slot.pos as u32,
+                pos: pos as u32,
                 enc_len: slot.enc_len as u32,
                 active: 1,
             };
@@ -554,9 +623,16 @@ impl PacketEncDecTranscriber {
             std::slice::from_raw_parts(self.dec_tok_out_buf.as_ptr() as *const u32, count)
         };
         let mut any_finished = false;
-        for (i, &slot_idx) in active_slots.iter().enumerate() {
+        for (i, &(slot_idx, _, pos, is_last)) in entries.iter().enumerate() {
+            if !is_last {
+                continue;
+            }
             let slot = self.slots[slot_idx].as_mut().unwrap();
-            slot.pos += 1;
+            let prompt_len = slot
+                .prompt_override
+                .as_ref()
+                .map_or(self.prompt_ids.len(), Vec::len);
+            slot.pos = pos + 1;
             if slot.pos >= prompt_len {
                 let tok = out_u32[i];
                 if tok == self.eos_id || slot.pos >= self.max_dec_per_slot {
@@ -593,18 +669,44 @@ impl Transcriber for PacketEncDecTranscriber {
     fn language(&self, requested: Option<&str>) -> Result<Option<String>> {
         match requested {
             None | Some("en") | Some("EN") => Ok(Some("en".into())),
-            Some(other) => Err(RuntimeError::Rejected(format!(
-                "encdec.greedy.v1 packet currently pinned to en (requested {other})"
-            ))),
+            Some(other) => {
+                #[cfg(feature = "hf-tokenizer")]
+                if self.lang_src_idx.is_some() && self.lang_tgt_idx.is_some() {
+                    let norm = other.trim().to_ascii_lowercase();
+                    let (base_lang, mode) = match norm.split_once('-') {
+                        Some((l, m)) => (l, Some(m)),
+                        None => (norm.as_str(), None),
+                    };
+                    let mode_ok = match mode {
+                        None | Some("native") => true,
+                        Some("mixed" | "itn") => {
+                            self.lang_itn_idx.is_some()
+                                && self.tokenizer.token_to_id("<|itn|>").is_some()
+                        }
+                        Some("romanized" | "romanised") => {
+                            self.lang_rom_idx.is_some()
+                                && self.tokenizer.token_to_id("<|romanized|>").is_some()
+                        }
+                        Some(_) => false,
+                    };
+                    if mode_ok
+                        && self
+                            .tokenizer
+                            .token_to_id(&format!("<|{base_lang}|>"))
+                            .is_some()
+                    {
+                        return Ok(Some(norm));
+                    }
+                }
+                Err(RuntimeError::Rejected(format!(
+                    "encdec.greedy.v1 packet does not support language {other}"
+                )))
+            }
         }
     }
 
     fn accepts_context(&self) -> bool {
         false
-    }
-
-    fn batch_capacity(&self) -> usize {
-        self.max_slots
     }
 
     fn stream_finals(&self) -> bool {
@@ -619,6 +721,10 @@ impl Transcriber for PacketEncDecTranscriber {
         self.max_slots
     }
 
+    fn continuous_batch_uploads(&self) -> bool {
+        true
+    }
+
     fn mel_frontend(&self) -> Option<Arc<PacketLogMelFrontend>> {
         Some(Arc::clone(&self.frontend))
     }
@@ -628,11 +734,67 @@ impl Transcriber for PacketEncDecTranscriber {
     }
 
     fn upload_open_with_mel(&mut self, mel: &mut Option<LogMelFeatures>) -> Result<Option<u64>> {
-        let taken = mel.take();
-        match self.alloc_slot(taken) {
-            Some(id) => Ok(Some(id)),
-            None => Ok(None),
+        if !self.slots.iter().any(Option::is_none) {
+            return Ok(None);
         }
+        Ok(self.alloc_slot(mel.take()))
+    }
+
+    fn upload_open_with_mel_and_language(
+        &mut self,
+        mel: &mut Option<LogMelFeatures>,
+        language: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let lang = self.language(language)?;
+        let Some(id) = self.upload_open_with_mel(mel)? else {
+            return Ok(None);
+        };
+        #[cfg(feature = "hf-tokenizer")]
+        if let (Some(ref lang_spec), Some(src_i), Some(tgt_i)) =
+            (&lang, self.lang_src_idx, self.lang_tgt_idx)
+        {
+            let (base_lang, mode) = match lang_spec.split_once('-') {
+                Some((l, m)) => (l, Some(m)),
+                None => (lang_spec.as_str(), None),
+            };
+            if let Some(tok_id) = self.tokenizer.token_to_id(&format!("<|{base_lang}|>")) {
+                if let Some(&slot_idx) = self.stream_to_slot.get(&id) {
+                    if let Some(slot) = self.slots[slot_idx].as_mut() {
+                        let mut p = self.prompt_ids.clone();
+                        if src_i < p.len() {
+                            p[src_i] = tok_id;
+                        }
+                        if tgt_i < p.len() {
+                            p[tgt_i] = tok_id;
+                        }
+                        match mode {
+                            Some("mixed" | "itn") => {
+                                if let (Some(idx), Some(itn_id)) =
+                                    (self.lang_itn_idx, self.tokenizer.token_to_id("<|itn|>"))
+                                {
+                                    if idx < p.len() {
+                                        p[idx] = itn_id;
+                                    }
+                                }
+                            }
+                            Some("romanized" | "romanised") => {
+                                if let (Some(idx), Some(rom_id)) = (
+                                    self.lang_rom_idx,
+                                    self.tokenizer.token_to_id("<|romanized|>"),
+                                ) {
+                                    if idx < p.len() {
+                                        p[idx] = rom_id;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        slot.prompt_override = Some(p);
+                    }
+                }
+            }
+        }
+        Ok(Some(id))
     }
 
     fn stream_close(&mut self, id: u64) {
@@ -664,7 +826,7 @@ impl Transcriber for PacketEncDecTranscriber {
         }
         let lang = self.language(language)?;
         let id = self
-            .upload_open_with_mel(&mut mel)?
+            .upload_open_with_mel_and_language(&mut mel, language)?
             .ok_or_else(|| RuntimeError::Rejected("no free encdec slots".into()))?;
         let push = StreamPush {
             id,
@@ -720,12 +882,15 @@ impl Transcriber for PacketEncDecTranscriber {
         }
 
         // 2. Encode at most ONE packed <= max_enc_rows wave per round.
-        //    Avoid starving newly arrived clips at high concurrency (previously stalled when
-        //    active_slots >= 16) while still coalescing small arrivals into packed waves.
+        //    At low concurrency (`active_slots < 4`), admit newly arrived clips immediately so
+        //    `c=2..4` and low-rate Poisson arrivals join the decode batch instead of waiting for
+        //    active decodes to finish; at mid concurrency (`< 8`), admit pairs so `c=5..7` do
+        //    not stall waiting for 4 completions; at higher concurrency, coalesce into packed waves.
         let mut enc_err: Option<RuntimeError> = None;
         let encode_now = !to_encode.is_empty()
-            && (active_slots.is_empty()
+            && (active_slots.len() < 4
                 || to_encode.len() >= 16
+                || (active_slots.len() < 8 && to_encode.len() >= 2)
                 || (active_slots.len() < 16 && to_encode.len() >= 4));
         let mut remaining_to_encode = to_encode.len();
         if encode_now {
@@ -766,7 +931,13 @@ impl Transcriber for PacketEncDecTranscriber {
         //    saturated.
         let mut dec_err = enc_err;
         if dec_err.is_none() && !active_slots.is_empty() {
-            let steps_per_round = 16;
+            let steps_per_round = if active_slots.len() <= 4 {
+                4
+            } else if active_slots.len() <= 8 {
+                8
+            } else {
+                16
+            };
             for _ in 0..steps_per_round {
                 if active_slots.is_empty() {
                     break;

@@ -1160,6 +1160,52 @@ fn fuse_voxcpm2_and_nemotron_asr() {
         );
     }
 
+    let canary_cfg = r#"{"model_type":"canary","architectures":["CanaryForConditionalGeneration"],"encoder_config":{"hidden_size":1024,"intermediate_size":4096,"num_hidden_layers":2,"num_attention_heads":8,"conv_kernel_size":9},"decoder_config":{"hidden_size":1024,"intermediate_size":4096,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":8,"head_dim":128,"vocab_size":16384}}"#;
+    let indic_flex_cfg = r#"{"model_type":"indic_canary","architectures":["IndicCanaryForConditionalGeneration"],"d_model":1024,"encoder_layers":2,"encoder_attention_heads":8,"encoder_ffn_dim":4096,"decoder_layers":3,"decoder_attention_heads":8,"decoder_ffn_dim":4096,"conv_kernel_size":9,"num_mel_bins":128,"subsampling_conv_channels":256,"subsampling_factor":8,"vocab_size":7152}"#;
+    for (label, cfg_json, dec_self_q, dec_cross_q, dec_fc1, dec_fc2) in [
+        (
+            "canary-1b-v2",
+            canary_cfg,
+            "model.decoder.layers.1.self_attn.q_proj.weight",
+            "model.decoder.layers.0.encoder_attn.q_proj.weight",
+            "model.decoder.layers.0.mlp.fc1.weight",
+            "model.decoder.layers.0.mlp.fc2.weight",
+        ),
+        (
+            "indic-transcribe-flex",
+            indic_flex_cfg,
+            "model.decoder.layers.1.first_sub_layer.query_net.weight",
+            "model.decoder.layers.0.second_sub_layer.query_net.weight",
+            "model.decoder.layers.0.third_sub_layer.dense_in.weight",
+            "model.decoder.layers.0.third_sub_layer.dense_out.weight",
+        ),
+    ] {
+        let canary_sites = rewrite::fused_sites_for_config(cfg_json).expect("rewrite canary");
+        for (kind, anchor) in [
+            (
+                "FusedLayerNormLinearBiasAct",
+                "model.encoder.layers.0.feed_forward1.linear1.weight",
+            ),
+            (
+                "FusedResidualLayerNorm",
+                "model.encoder.layers.0.norm_self_att.weight",
+            ),
+            (
+                "FusedConv1dAct",
+                "model.encoder.layers.0.conv.depthwise_conv.weight",
+            ),
+            ("FusedLayerNormLinearBias", dec_self_q),
+            ("FusedLayerNormLinearBias", dec_cross_q),
+            ("FusedLayerNormLinearBiasAct", dec_fc1),
+            ("FusedLinearBiasResidual", dec_fc2),
+        ] {
+            assert!(
+                canary_sites.get(kind).is_some_and(|s| s.contains(anchor)),
+                "{label} missing {kind} anchor {anchor}: {canary_sites:?}"
+            );
+        }
+    }
+
     let vad_cfg = r#"{"model_type":"silero_vad_v5","sample_rate":16000,"frame":512,"context":64}"#;
     let vad_sites = rewrite::fused_sites_for_config(vad_cfg).expect("rewrite silero vad");
     assert!(

@@ -6,6 +6,7 @@
 //! then deserialize into a typed per-architecture struct. Unknown fields are
 //! ignored and missing fields fall back to architecture defaults.
 
+mod canary;
 mod conformer_asr;
 mod deepseek;
 mod deepseek_v4;
@@ -33,6 +34,7 @@ mod snac;
 mod voxcpm2;
 mod voxcpm_audiovae;
 
+pub use canary::{CanaryConfig, CanaryDecoderConfig, CanaryEncoderConfig};
 pub use conformer_asr::{ConformerAsrConfig, ConformerEncoderConfig};
 pub use deepseek::DeepSeekConfig;
 pub use deepseek_v4::{
@@ -136,6 +138,8 @@ pub enum ModelConfig {
     VoxCpm2(VoxCpm2Config),
     /// FastConformer / Nemotron 3.5 streaming ASR encoder.
     ConformerAsr(ConformerAsrConfig),
+    /// Canary / Indic-Transcribe-Flex FastConformer encoder + Transformer decoder.
+    Canary(CanaryConfig),
     /// Silero VAD v5 16 kHz voice activity detector.
     SileroVad(SileroVadConfig),
 }
@@ -351,6 +355,7 @@ impl ModelConfig {
             }
             "voxcpm_audiovae_v2" => Ok(ModelConfig::VoxCpmAudioVae(serde_json::from_value(v)?)),
             "voxcpm2" => Ok(ModelConfig::VoxCpm2(serde_json::from_value(v)?)),
+            "canary" | "indic_canary" => Ok(ModelConfig::Canary(serde_json::from_value(v)?)),
             "nemotron3_5_asr"
             | "nemotron_asr_streaming"
             | "nemotron_asr_streaming_encoder"

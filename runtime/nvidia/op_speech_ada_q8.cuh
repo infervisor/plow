@@ -2646,7 +2646,7 @@ static __device__ __noinline__ void sp_causal_dwconv1d_cached_ada(
 
 /* ---- 4. LayerNormF32 (single-pass float4 reg-cached + optional fused SiLU + Q8_1 out!) ---- */
 template <unsigned U>
-static __device__ __forceinline__ void sp_layernorm_reg_ada(
+static __device__ __noinline__ void sp_layernorm_reg_ada(
     float* __restrict__ out, const float* __restrict__ x, const float* __restrict__ gamma,
     const float* __restrict__ beta, unsigned rows, unsigned feat, unsigned flags, float eps,
     unsigned slice, unsigned nblk, float* __restrict__ stats, const float* __restrict__ add) {
@@ -2666,6 +2666,50 @@ static __device__ __forceinline__ void sp_layernorm_reg_ada(
                        : nullptr;
     const unsigned oblocks = feat >> 5;
     const unsigned oblocks128 = feat >> 7;
+
+    /* Fast zero-spill BF16-output path (no act/stats/add): streams gamma/beta from L1 RO cache
+     * instead of holding 64 extra registers in gv[U]/bv[U] (eliminates 199 LDL spills on sm_90a). */
+    if (out_bf16 && act == 0u && !stats && !add) {
+        uint2* out_b4 = (uint2*)out;
+        const unsigned f4 = feat >> 2;
+        for (unsigned row = slice * PLOW_NV_WARPS + warp; row < rows; row += nblk * PLOW_NV_WARPS) {
+            const float* xr = x + (size_t)row * feat;
+            float4 xv[U];
+            float sum = 0.f;
+#pragma unroll
+            for (unsigned u = 0; u < U; u++) {
+                const float4 v = *(const float4*)(xr + (u * 32u + lane) * 4u);
+                xv[u] = v;
+                sum += (v.x + v.y) + (v.z + v.w);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float mean = sum * inv_f;
+            float sq = 0.f;
+#pragma unroll
+            for (unsigned u = 0; u < U; u++) {
+                const float d0 = xv[u].x - mean, d1 = xv[u].y - mean;
+                const float d2 = xv[u].z - mean, d3 = xv[u].w - mean;
+                sq = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3, sq))));
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            const float inv = rsqrtf(sq * inv_f + eps);
+            uint2* yr = out_b4 + (size_t)row * f4;
+#pragma unroll
+            for (unsigned u = 0; u < U; u++) {
+                const unsigned c = (u * 32u + lane) * 4u;
+                const float4 g = gamma ? __ldg((const float4*)(gamma + c)) : make_float4(1.f, 1.f, 1.f, 1.f);
+                const float4 b = beta ? __ldg((const float4*)(beta + c)) : make_float4(0.f, 0.f, 0.f, 0.f);
+                yr[u * 32u + lane] = sp_ada_pack4_bf16(make_float4(
+                    fmaf((xv[u].x - mean) * inv, g.x, b.x),
+                    fmaf((xv[u].y - mean) * inv, g.y, b.y),
+                    fmaf((xv[u].z - mean) * inv, g.z, b.z),
+                    fmaf((xv[u].w - mean) * inv, g.w, b.w)));
+            }
+        }
+        return;
+    }
 
     float4 gv[U], bv[U];
 #pragma unroll
@@ -3325,6 +3369,43 @@ static __device__ __noinline__ void sp_conv2d_1x1_f16io_tc_ada(
                     }
                 }
             }
+        } else if (!out_f16 && ep.layout == 1u && !ep.gelu && !act_silu && (ow == 16u) &&
+                   n0 + 128u <= N && sp_aligned(ep.out, 16)) {
+            /* Coalesced FrameChannelsWidth ([B, of, oc, ow=16]) store via SMEM transpose:
+             * BM=128 positions = 8 frames * 16 width; write contiguous float4 strips along ow=16. */
+            constexpr unsigned LD = 132u;
+            float* fs = (float*)smem;
+#pragma unroll
+            for (unsigned mi = 0; mi < MI; mi++) {
+                const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+#pragma unroll
+                for (unsigned ni = 0; ni < NI; ni++) {
+                    const unsigned lc0 = wn + ni * 8u + 2u * t;
+                    const float2 bv = ep.bias ? __ldg((const float2*)(ep.bias + n0 + lc0)) : make_float2(0.f, 0.f);
+                    *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(
+                        apply_out(acc[mi][ni][0] + bv.x, true), apply_out(acc[mi][ni][1] + bv.y, true));
+                    *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(
+                        apply_out(acc[mi][ni][2] + bv.x, true), apply_out(acc[mi][ni][3] + bv.y, true));
+                }
+            }
+            __syncthreads();
+            const unsigned n_frames = BM / 16u;
+            const unsigned total_vecs = n_frames * BN * 4u;
+            for (unsigned idx = tid; idx < total_vecs; idx += PLOW_NV_THREADS) {
+                const unsigned v4 = idx & 3u;
+                const unsigned ch = (idx >> 2) & 127u;
+                const unsigned fr = idx >> 9;
+                const unsigned pos0 = m0 + fr * 16u + v4 * 4u;
+                if (pos0 < M) {
+                    const unsigned gf = pos0 >> 4;
+                    const size_t oi = ((size_t)gf * N + (n0 + ch)) * 16u + v4 * 4u;
+                    const unsigned lr_base = fr * 16u + v4 * 4u;
+                    *(float4*)(ep.out + oi) = make_float4(
+                        fs[(lr_base + 0u) * LD + ch], fs[(lr_base + 1u) * LD + ch],
+                        fs[(lr_base + 2u) * LD + ch], fs[(lr_base + 3u) * LD + ch]);
+                }
+            }
+            __syncthreads();
         } else {
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {

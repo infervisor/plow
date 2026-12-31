@@ -627,6 +627,18 @@ fn canonical(dir: &std::path::Path) -> PathBuf {
     dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
 }
 
+fn is_registered_packet_asr(slug: &str) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        crate::asr::serving::packet_model_known(slug)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = slug;
+        false
+    }
+}
+
 /// `POST /v1/models/load` — make a model resident, registering its assets dir
 /// first when the slug is new.
 pub async fn load(State(state): State<Arc<AppState>>, Json(req): Json<LoadRequest>) -> Response {
@@ -670,7 +682,7 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
             Ok(dir) => (Some(dir), req.checkpoint.as_deref().map(PathBuf::from)),
             Err(refusal) => return refusal,
         }
-    } else if !state.registry.contains(&req.model) {
+    } else if !state.registry.contains(&req.model) && !is_registered_packet_asr(&req.model) {
         match resolve_or_fetch_assets(&state, &req.model, req.checkpoint.as_deref()).await {
             Ok((dir, ckpt)) => (Some(dir), Some(ckpt)),
             Err(refusal) => return refusal,
@@ -678,6 +690,60 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
     } else {
         (None, req.checkpoint.as_deref().map(PathBuf::from))
     };
+
+    #[cfg(feature = "cuda")]
+    {
+        let packet_spec = if let Some(ref dir) = assets {
+            match crate::asr::detect_packet_dir(dir) {
+                Ok(Some(det)) => Some(crate::config::AsrPacket {
+                    name: req.model.clone(),
+                    packet: det.packet,
+                    tokenizer: det.tokenizer,
+                    backend: "cuda".into(),
+                }),
+                Ok(None) => None,
+                Err(e) => return err(StatusCode::BAD_REQUEST, e),
+            }
+        } else {
+            crate::asr::serving::packet_spec(&req.model)
+        };
+        if let Some(spec) = packet_spec {
+            if crate::asr::serving::is_packet_hosted(&req.model) {
+                state.set_standby(&req.model, false);
+                return Json(LoadResponse {
+                    model: req.model,
+                    state: "resident",
+                    load_ms: 0.0,
+                })
+                .into_response();
+            }
+            let t0 = std::time::Instant::now();
+            let spec_bg = spec.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::asr::load_packet_transcriber(
+                    &spec_bg.packet,
+                    &spec_bg.tokenizer,
+                    &spec_bg.backend,
+                )
+            })
+            .await;
+            let loaded = match loaded {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+            crate::asr::serving::register_packet_spec(spec);
+            crate::asr::serving::host_packet_model(&state, req.model.clone(), loaded.engine);
+            state.set_standby(&req.model, false);
+            return Json(LoadResponse {
+                model: req.model,
+                state: "resident",
+                load_ms,
+            })
+            .into_response();
+        }
+    }
 
     // `--start-unloaded`: a model the server does not know is registered with one rank per
     // GPU, all unloaded, and the rank `device` or `rank` selects is loaded.
@@ -901,6 +967,49 @@ async fn unload_inner(state: Arc<AppState>, mut req: UnloadRequest) -> Response 
 }
 
 async fn unload_locked(state: &Arc<AppState>, req: UnloadRequest) -> Response {
+    #[cfg(feature = "cuda")]
+    if crate::asr::serving::packet_model_known(&req.model) {
+        let free_before = state
+            .managers()
+            .first()
+            .and_then(|m| m.device_mem_info().ok())
+            .map(|(f, _)| f);
+        let name = req.model.clone();
+        let dereg = req.deregister;
+        let drain_ms = unload_drain(req.drain_timeout_ms).map_or(0, |d| d.as_millis() as u64);
+        let (stop_ms, unload_ms) = match tokio::task::spawn_blocking(move || {
+            crate::asr::serving::unhost_packet_model(&name, dereg, drain_ms)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        if req.deregister {
+            state.set_standby(&req.model, false);
+        }
+        let freed = match (
+            free_before,
+            state
+                .managers()
+                .first()
+                .and_then(|m| m.device_mem_info().ok())
+                .map(|(f, _)| f),
+        ) {
+            (Some(before), Some(after)) => after.saturating_sub(before),
+            _ => 0,
+        };
+        return Json(UnloadResponse {
+            model: req.model,
+            state: "unloaded",
+            stop_ms,
+            unload_ms,
+            freed_mib: freed / MIB,
+            pool_trimmed_mib: 0,
+            deregistered: req.deregister,
+        })
+        .into_response();
+    }
     #[cfg(feature = "cpu")]
     if let Some(manager) = state.portable_manager() {
         return manager.unload(state, req).await;
@@ -1509,19 +1618,29 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
     }
 
     #[cfg(feature = "cuda")]
-    for name in crate::asr::serving::packet_model_names()
+    for name in crate::asr::serving::packet_registered_names()
         .into_iter()
-        .chain(crate::tts::serving::voxcpm_model_names())
+        .chain(crate::tts::serving::packet_model_names(&state))
     {
         if state.registry.contains(&name) {
             continue;
         }
-        let is_standby = state.is_standby(&name);
+        let resident = crate::asr::serving::is_packet_hosted(&name)
+            || crate::tts::serving::packet_model_names(&state)
+                .iter()
+                .any(|n| n == &name);
+        let is_standby = resident && state.is_standby(&name);
         models.push(ModelStatus {
             model: name,
-            resident: true,
-            serving: !is_standby,
-            residency: if is_standby { "standby" } else { "resident" },
+            resident,
+            serving: resident && !is_standby,
+            residency: if !resident {
+                "unloaded"
+            } else if is_standby {
+                "standby"
+            } else {
+                "resident"
+            },
             required_mib: None,
             weights_mib: None,
             kv_mib: None,
@@ -1964,5 +2083,120 @@ mod tests {
         assert_eq!(r_both.status(), StatusCode::OK);
         assert!(!state.is_standby(&m1));
         assert!(!state.is_standby(&m2));
+
+        // Clean up global static entries so other tests don't see them.
+        crate::asr::serving::unhost_packet_model(&m1, true, 0);
+        crate::asr::serving::unhost_packet_model(&m2, true, 0);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[tokio::test]
+    async fn unload_packet_asr_transitions_status_and_deregisters() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::path::PathBuf;
+        use tower::ServiceExt;
+
+        struct DropFlagAsr(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlagAsr {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        impl crate::asr::Transcriber for DropFlagAsr {
+            fn language(&self, language: Option<&str>) -> crate::Result<Option<String>> {
+                Ok(language.map(str::to_owned))
+            }
+            fn transcribe(
+                &mut self,
+                _: &[f32],
+                language: Option<&str>,
+                _: &str,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> crate::Result<crate::asr::Transcript> {
+                Ok(crate::asr::Transcript {
+                    text: "ok".into(),
+                    language: language.map(str::to_owned),
+                })
+            }
+        }
+
+        let backend: Arc<dyn crate::device::Backend> =
+            Arc::new(crate::device::cpu::CpuBackend::new(1));
+        let execset = Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
+        let state = Arc::new(AppState::new(crate::orch::Registry::new(), execset));
+        let name = "unload-test-packet-asr".to_string();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::asr::serving::register_packet_spec(crate::config::AsrPacket {
+            name: name.clone(),
+            packet: PathBuf::from("/nonexistent/test.pkt"),
+            tokenizer: PathBuf::from("/nonexistent/tokenizer.json"),
+            backend: "cuda".into(),
+        });
+        crate::asr::serving::host_packet_model(
+            &state,
+            name.clone(),
+            Box::new(DropFlagAsr(Arc::clone(&dropped))),
+        );
+        let admin_router = crate::serve::admin_app(Arc::clone(&state));
+
+        // Unload keeping registration -> worker dropped synchronously, status shows unloaded.
+        let r_un = admin_router
+            .clone()
+            .oneshot(
+                Request::post("/v1/models/unload")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model": name, "deregister": false}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_un.status(), StatusCode::OK);
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "unload must synchronously join worker and drop engine before returning"
+        );
+        assert!(!crate::asr::serving::is_packet_hosted(&name));
+        assert!(crate::asr::serving::packet_model_known(&name));
+
+        let r_st = admin_router
+            .clone()
+            .oneshot(
+                Request::get("/v1/models/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_st.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r_st.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["model"] == name)
+            .expect("unloaded packet ASR must remain visible in /v1/models/status");
+        assert_eq!(entry["serving"], false);
+        assert_eq!(entry["residency"], "unloaded");
+
+        // Unload with deregister=true removes the spec completely.
+        let r_de = admin_router
+            .oneshot(
+                Request::post("/v1/models/unload")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model": name, "deregister": true}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_de.status(), StatusCode::OK);
+        assert!(!crate::asr::serving::packet_model_known(&name));
     }
 }

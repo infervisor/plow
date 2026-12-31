@@ -346,6 +346,118 @@ fn fish_depth(info: &FishDepthInfo) -> Value {
     })
 }
 
+fn first_dim(p: &PacketPipeline, role: &str) -> Result<u64, String> {
+    let t = p
+        .tensors
+        .get(role)
+        .ok_or_else(|| format!("{}: tensor {role:?} is missing", p.name))?;
+    t.shape
+        .first()
+        .copied()
+        .ok_or_else(|| format!("{}: tensor {role:?} has empty shape", p.name))
+}
+
+fn encdec(p: &PacketPipeline) -> Result<Value, String> {
+    let prompt_len = param(p, "encdec.prompt_len")?;
+    let prompt_ids = (0..prompt_len)
+        .map(|i| param(p, &format!("encdec.prompt.{i}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut dec_rungs: Vec<u64> = p
+        .programs
+        .keys()
+        .filter_map(|role| role.strip_prefix("dec.")?.parse().ok())
+        .collect();
+    dec_rungs.sort_unstable();
+    let mut enc_rungs: Vec<u64> = p
+        .programs
+        .keys()
+        .filter_map(|role| role.strip_prefix("enc.")?.parse().ok())
+        .collect();
+    enc_rungs.sort_unstable();
+    Ok(json!({
+        "kind": "encdec",
+        "sample_rate": param(p, "audio.sample_rate")?,
+        "min_samples": param(p, "audio.min_samples")?,
+        "max_samples": param(p, "audio.max_samples")?,
+        "hop": param(p, "audio.frontend.hop")?,
+        "sub_halvings": param(p, "encdec.sub_halvings")?,
+        "encoder_width": param(p, "encdec.encoder_width")?,
+        "max_slots": param(p, "encdec.max_slots")?,
+        "max_enc_per_slot": param(p, "encdec.max_enc_per_slot")?,
+        "max_dec_per_slot": param(p, "encdec.max_dec_per_slot")?,
+        "max_enc_rows": param(p, "encdec.max_enc_rows")?,
+        "dec_rungs": dec_rungs,
+        "enc_rungs": enc_rungs,
+        "eos_id": param(p, "encdec.eos_id")?,
+        "pad_id": param(p, "encdec.pad_id")?,
+        "prompt_ids": prompt_ids,
+        "enc_x_elements": elements(p, "enc.x")?,
+        "enc_bounds_rows": first_dim(p, "enc.row_bounds")?,
+        "enc_meta_rows": first_dim(p, "enc.row_meta")?,
+        "dec_tokens_in": elements(p, "dec.tokens_in")?,
+        "dec_meta_rows": first_dim(p, "dec.meta")?,
+        "dec_tokens_out": elements(p, "dec.tokens_out")?,
+    }))
+}
+
+fn voxcpm(p: &PacketPipeline) -> Result<Value, String> {
+    let mut step_batches: Vec<u64> = p
+        .programs
+        .keys()
+        .filter_map(|role| role.strip_prefix("step.b")?.parse().ok())
+        .collect();
+    step_batches.sort_unstable();
+    let mut dit_batches: Vec<u64> = p
+        .programs
+        .keys()
+        .filter_map(|role| role.strip_prefix("dit_step.b")?.parse().ok())
+        .collect();
+    dit_batches.sort_unstable();
+    let mut prefill_caps: Vec<u64> = p
+        .programs
+        .keys()
+        .filter_map(|role| {
+            role.strip_prefix("prefill.t")
+                .or_else(|| role.strip_prefix("prefill_text.t"))
+                .or_else(|| role.strip_prefix("prefill_text.packed.t"))?
+                .parse()
+                .ok()
+        })
+        .collect();
+    prefill_caps.sort_unstable();
+    prefill_caps.dedup();
+    Ok(json!({
+        "kind": "voxcpm",
+        "max_slots": param(p, "voxcpm.max_slots")?,
+        "scratch_slot": param(p, "voxcpm.scratch_slot")?,
+        "max_step_batch": param(p, "voxcpm.max_step_batch")?,
+        "max_ctx": param(p, "voxcpm.max_ctx")?,
+        "hidden_size": param(p, "voxcpm.hidden_size")?,
+        "patch_size": param(p, "voxcpm.patch_size")?,
+        "feat_dim": param(p, "voxcpm.feat_dim")?,
+        "sample_rate": param(p, "audio.sample_rate")?,
+        "frame_samples": param(p, "audio.frame_samples")?,
+        "inference_timesteps": param(p, "voxcpm.inference_timesteps")?,
+        "zero_init_steps": param(p, "voxcpm.zero_init_steps")?,
+        "special_tokens": [
+            param(p, "voxcpm.audio_start_token")?,
+            param(p, "voxcpm.audio_end_token")?,
+            param(p, "voxcpm.ref_audio_start_token")?,
+            param(p, "voxcpm.ref_audio_end_token")?,
+        ],
+        "step_batches": step_batches,
+        "dit_batches": dit_batches,
+        "prefill_caps": prefill_caps,
+        "prefill_ids_cap": elements(p, "pf.ids")?,
+        "step_slots_cap": elements(p, "step.slots")?,
+        "step_pos_cap": elements(p, "step.pos")?,
+        "step_cfg_cap": elements(p, "step.cfg")?,
+        "step_lm_in_elems": elements(p, "step.lm_in")?,
+        "step_latent_elems": elements(p, "step.out_latent")?,
+        "step_stop_elems": elements(p, "step.out_stop")?,
+    }))
+}
+
 /// The bundle's media obligation, or `None` when `main` has no speech or multimodal pipeline.
 pub fn request(
     main: &MediaPacket<'_>,
@@ -363,7 +475,9 @@ pub fn request(
                 return Err(format!("unsupported speech media geometry driver {driver}"));
             }
             "tts.guided_lm.v1" => guided_lm(p, sidecars)?,
+            "tts.voxcpm.v1" => voxcpm(p)?,
             "rnnt.greedy.v1" => rnnt(p, main.vocabulary)?,
+            "encdec.greedy.v1" => encdec(p)?,
             "vad.frame.v1" => vad(p)?,
             _ => continue,
         };

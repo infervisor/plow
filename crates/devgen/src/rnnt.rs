@@ -85,6 +85,8 @@ pub struct RnntPackets {
     tdt_durations: Vec<u32>,
     /// Vocabulary, detokenizer and language (ASR contract 1); required by plowrt.
     output: Option<plow_asset::speech_contract::TokenOutput>,
+    /// Canonical served model name embedded as `pipeline.strings["served_name"]`.
+    served_name: Option<String>,
 }
 
 /// `index` selects a compiled prompt; an unprompted packet (`count == 0`) takes index 0.
@@ -1223,6 +1225,13 @@ impl RnntPackets {
         Ok(())
     }
 
+    pub fn set_served_name(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if !name.trim().is_empty() {
+            self.served_name = Some(name);
+        }
+    }
+
     /// Vocabulary, detokenizer and language (ASR contract 1); ids past the pieces are dropped.
     pub fn set_output(
         &mut self,
@@ -1891,6 +1900,9 @@ impl RnntPackets {
             return Err("RNNT frame transform stages are empty".into());
         }
         let mut strings = BTreeMap::new();
+        if let Some(served) = &self.served_name {
+            strings.insert("served_name".into(), served.clone());
+        }
         if let Some(output) = &self.output {
             output.apply(&mut parameters, &mut strings);
         }
@@ -2110,6 +2122,7 @@ fn lower_inner(
         packed_upload: None,
         tdt_durations: Vec::new(),
         output: None,
+        served_name: None,
     })
 }
 

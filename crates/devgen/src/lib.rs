@@ -58,6 +58,7 @@ mod gemma4_w8a8_gemm_glu_role;
 mod gen_kernels;
 mod library_attention;
 mod serve_section;
+pub(crate) mod speech_common;
 mod w8a16_prefill_role;
 use block::{parse_block, write_block_descriptor};
 mod config;
@@ -1428,6 +1429,56 @@ fn cublaslt_emit_supported(
         && !has_decode_objects
 }
 
+fn copy_sidecar_files(src_dir: &std::path::Path, out_dir: &std::path::Path, files: &[&str]) {
+    for fname in files {
+        let src = src_dir.join(fname);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, out_dir.join(fname));
+        }
+    }
+}
+
+fn finish_speech_only_emit(
+    out: &str,
+    arch: &str,
+    model: &packet::devbuild::Model,
+    sections: &[packet::devbuild::SectionData],
+    verify: Option<&VerifyHook>,
+    label: &str,
+    summary_suffix: &str,
+    extra_cubins: Vec<serde_json::Value>,
+    emit_default_cubin: bool,
+) {
+    let lean = match verify {
+        Some(hook) => {
+            hook(model).unwrap_or_else(|e| panic!("{label} lean verification failed: {e}"))
+        }
+        None => LeanReport::skipped("no verification hook"),
+    };
+    let outp = std::path::Path::new(out);
+    write_sidecar_packet(outp, model, sections);
+    eprintln!(
+        "{label}: {} tensors, {} programs{summary_suffix} -> {}",
+        model.tensors.len(),
+        model.progs.len(),
+        outp.display(),
+    );
+    if !arch.is_empty() {
+        let mut speech_cubins = Vec::new();
+        if emit_default_cubin {
+            speech_cubins.push(serde_json::json!({
+                "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
+                "defines": manifest::speech_cubin_defines(model, arch, &[]),
+            }));
+        }
+        speech_cubins.extend(extra_cubins);
+        let ext = sections
+            .iter()
+            .any(|s| s.name == plow_asset::packet_weights::SECTION);
+        write_speech_only_manifest(outp, model, arch, &lean, speech_cubins, ext);
+    }
+}
+
 fn write_speech_only_manifest(
     outp: &std::path::Path,
     model: &packet::devbuild::Model,
@@ -1619,23 +1670,8 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         let fp8 = emit_config::active().fp8;
         let (model, section) =
             voxcpm::lower_voxcpm2_with_fp8(&dir, n_cu, target, fp8).expect("lower voxcpm2");
-        let lean = match verify.as_ref() {
-            Some(hook) => hook(&model).expect("voxcpm2 lean verification failed"),
-            None => LeanReport::skipped("no verification hook"),
-        };
         let outp = std::path::Path::new(&out);
-        write_sidecar_packet(outp, &model, &[section]);
-        eprintln!(
-            "voxcpm2: {} tensors, {} programs, precision={} -> {}",
-            model.tensors.len(),
-            model.progs.len(),
-            if fp8 { "fp8" } else { "bf16" },
-            outp.display(),
-        );
-        let mut speech_cubins = vec![serde_json::json!({
-            "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
-            "defines": manifest::speech_cubin_defines(&model, &arch, &[]),
-        })];
+        let mut extra_cubins = Vec::new();
         if let Some(vae_dir) = emit_config::active().tts_codec.clone() {
             let (vae_model, vae_section) =
                 voxcpm_vae::lower_voxcpm_audiovae(&vae_dir, n_cu, target)
@@ -1656,7 +1692,7 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
                 vae_model.progs.len(),
                 codec_pkt.display(),
             );
-            speech_cubins.push(serde_json::json!({
+            extra_cubins.push(serde_json::json!({
                 "out": format!("codec/interp_{}_speech.cubin", arch.replace('_', "")),
                 "defines": manifest::speech_cubin_defines(
                     &vae_model,
@@ -1665,20 +1701,69 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
                 ),
             }));
         }
+        let prec = if fp8 {
+            ", precision=fp8"
+        } else {
+            ", precision=bf16"
+        };
+        finish_speech_only_emit(
+            &out,
+            &arch,
+            &model,
+            &[section],
+            verify.as_ref(),
+            "voxcpm2",
+            prec,
+            extra_cubins,
+            true,
+        );
         if let Some(out_dir) = outp.parent() {
-            for fname in [
-                "tokenizer_config.json",
-                "special_tokens_map.json",
-                "time_mlp.safetensors",
-            ] {
-                let src = dir.join(fname);
-                if src.is_file() {
-                    let _ = std::fs::copy(&src, out_dir.join(fname));
+            copy_sidecar_files(
+                &dir,
+                out_dir,
+                &[
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "special_tokens_map.json",
+                    "time_mlp.safetensors",
+                ],
+            );
+        }
+        return;
+    }
+    if matches!(model_type.as_str(), "canary" | "indic_canary") {
+        assert!(
+            embed_cubin.is_none() && embed_hsaco.is_none(),
+            "canary runs on speech interpreter objects; do not embed LLM cubins"
+        );
+        let (model, sections) =
+            asr::canary::compile_canary_model(&dir, n_cu).expect("lower canary");
+        finish_speech_only_emit(
+            &out,
+            &arch,
+            &model,
+            &sections,
+            verify.as_ref(),
+            &model_type,
+            "",
+            Vec::new(),
+            true,
+        );
+        if let Some(out_dir) = std::path::Path::new(&out).parent() {
+            copy_sidecar_files(
+                &dir,
+                out_dir,
+                &[
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "special_tokens_map.json",
+                ],
+            );
+            if !out_dir.join("tokenizer.json").is_file() {
+                if let Ok(Some(json_bytes)) = asr::canary::export_indic_tokenizer_json(&dir) {
+                    let _ = std::fs::write(out_dir.join("tokenizer.json"), json_bytes);
                 }
             }
-        }
-        if !arch.is_empty() {
-            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins, false);
         }
         return;
     }
@@ -1692,39 +1777,27 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         );
         let (model, sections) =
             asr::encdec::compile_encdec_model(&dir, n_cu).expect("lower cohere_asr");
-        let lean = match verify.as_ref() {
-            Some(hook) => hook(&model).expect("cohere_asr lean verification failed"),
-            None => LeanReport::skipped("no verification hook"),
-        };
-        let outp = std::path::Path::new(&out);
-        write_sidecar_packet(outp, &model, &sections);
-        eprintln!(
-            "cohere_asr: {} tensors, {} programs -> {}",
-            model.tensors.len(),
-            model.progs.len(),
-            outp.display(),
+        finish_speech_only_emit(
+            &out,
+            &arch,
+            &model,
+            &sections,
+            verify.as_ref(),
+            "cohere_asr",
+            "",
+            Vec::new(),
+            true,
         );
-        if let Some(out_dir) = outp.parent() {
-            for fname in [
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "special_tokens_map.json",
-            ] {
-                let src = dir.join(fname);
-                if src.is_file() {
-                    let _ = std::fs::copy(&src, out_dir.join(fname));
-                }
-            }
-        }
-        if !arch.is_empty() {
-            let speech_cubins = vec![serde_json::json!({
-                "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
-                "defines": manifest::speech_cubin_defines(&model, &arch, &[]),
-            })];
-            let ext = sections
-                .iter()
-                .any(|s| s.name == plow_asset::packet_weights::SECTION);
-            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins, ext);
+        if let Some(out_dir) = std::path::Path::new(&out).parent() {
+            copy_sidecar_files(
+                &dir,
+                out_dir,
+                &[
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "special_tokens_map.json",
+                ],
+            );
         }
         return;
     }
@@ -1734,21 +1807,17 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             "silero_vad_v5 runs on the host CPU; do not embed GPU cubins"
         );
         let (model, section) = vad::compile_silero_vad(&dir).expect("lower silero_vad_v5");
-        let lean = match verify.as_ref() {
-            Some(hook) => hook(&model).expect("silero_vad_v5 lean verification failed"),
-            None => LeanReport::skipped("no verification hook"),
-        };
-        let outp = std::path::Path::new(&out);
-        write_sidecar_packet(outp, &model, &[section]);
-        eprintln!(
-            "silero_vad_v5: {} tensors, {} programs -> {}",
-            model.tensors.len(),
-            model.progs.len(),
-            outp.display(),
+        finish_speech_only_emit(
+            &out,
+            &arch,
+            &model,
+            &[section],
+            verify.as_ref(),
+            "silero_vad_v5",
+            "",
+            Vec::new(),
+            false,
         );
-        if !arch.is_empty() {
-            write_speech_only_manifest(outp, &model, &arch, &lean, Vec::new(), false);
-        }
         return;
     }
     if matches!(
@@ -1781,23 +1850,17 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             asr::rnnt_compile::compile_nemotron_model(&gguf_path, &cfg)
                 .expect("lower nemotron_asr_streaming")
         };
-        let lean = match verify.as_ref() {
-            Some(hook) => hook(&model).expect("rnnt asr lean verification failed"),
-            None => LeanReport::skipped("no verification hook"),
-        };
-        let outp = std::path::Path::new(&out);
-        write_sidecar_packet(outp, &model, &sections);
-        eprintln!("{detected}: {summary} -> {}", outp.display());
-        if !arch.is_empty() {
-            let speech_cubins = vec![serde_json::json!({
-                "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
-                "defines": manifest::speech_cubin_defines(&model, &arch, &[]),
-            })];
-            let ext = sections
-                .iter()
-                .any(|s| s.name == plow_asset::packet_weights::SECTION);
-            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins, ext);
-        }
+        finish_speech_only_emit(
+            &out,
+            &arch,
+            &model,
+            &sections,
+            verify.as_ref(),
+            detected,
+            &format!(" ({summary})"),
+            Vec::new(),
+            true,
+        );
         return;
     }
     if emit_config::active().decode_cublaslt || emit_config::active().decode_native_tc {

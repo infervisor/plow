@@ -19,6 +19,48 @@ pub struct ServeInfo {
     pub from_packet: bool,
 }
 
+/// Canonical served model name for a standalone packet bundle (ASR or TTS):
+/// `bundle.json["name"]` -> `pipeline.strings["served_name" | "model_name"]` ->
+/// non-generic `pipeline.name` -> packet file stem -> bundle dir name -> `fallback`.
+pub fn resolve_packet_served_name(
+    dir: &Path,
+    packet: &Path,
+    pipeline: &plow_asset::packet_pipeline::PacketPipeline,
+    fallback: &str,
+) -> String {
+    let bundle_name = std::fs::read(dir.join("bundle.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("name")?.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty());
+    let pipe_string_name = ["served_name", "model_name"]
+        .into_iter()
+        .find_map(|k| pipeline.strings.get(k))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pipe_name = (!pipeline.name.trim().is_empty()
+        && !matches!(pipeline.name.trim(), "transcribe" | "speech"))
+    .then(|| pipeline.name.trim().to_string());
+    let stem_name = packet
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let dir_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    bundle_name
+        .or(pipe_string_name)
+        .or(pipe_name)
+        .or(stem_name)
+        .or(dir_name)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 /// The packet's `serve.json` bytes, read from the section directory without loading the packet.
 pub fn read_section(pkt: &Path) -> Result<Option<Vec<u8>>> {
     read_named_section(pkt, serve_manifest::SECTION)
@@ -1255,5 +1297,42 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(retired).unwrap();
         std::fs::remove_dir_all(bad).unwrap();
+    }
+
+    #[test]
+    fn resolve_packet_served_name_follows_precedence() {
+        let dir = std::env::temp_dir().join(format!("plow-served-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkt = dir.join("model_stem.pkt");
+        let mut p = plow_asset::packet_pipeline::PacketPipeline {
+            name: "transcribe".into(),
+            driver: "encdec.greedy.v1".into(),
+            programs: Default::default(),
+            tensors: Default::default(),
+            parameters: Default::default(),
+            strings: Default::default(),
+        };
+        assert_eq!(
+            resolve_packet_served_name(&dir, &pkt, &p, "asr"),
+            "model_stem"
+        );
+        p.name = "voxcpm2".into();
+        assert_eq!(
+            resolve_packet_served_name(&dir, &pkt, &p, "speech"),
+            "voxcpm2"
+        );
+        p.strings
+            .insert("served_name".into(), "cohere-transcribe-2".into());
+        assert_eq!(
+            resolve_packet_served_name(&dir, &pkt, &p, "asr"),
+            "cohere-transcribe-2"
+        );
+        std::fs::write(dir.join("bundle.json"), r#"{"name":"override-slug"}"#).unwrap();
+        assert_eq!(
+            resolve_packet_served_name(&dir, &pkt, &p, "asr"),
+            "override-slug"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

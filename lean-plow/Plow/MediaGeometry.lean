@@ -501,6 +501,151 @@ theorem FishDepth.addresses_in_bounds (d : FishDepth) (h : d.Contract)
   have hpr := slot_row_lt hp hc
   exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
 
+/-! ## Encoder-Decoder ASR (`encdec.greedy.v1`: Canary-1B-v2, Indic-Transcribe-Flex, Cohere-Transcribe-2) -/
+
+/-- Repeated stride-2 ceiling halving (`(t + 1) / 2` applied `k` times, matching `sub_out_len`). -/
+def halveN : Nat → Nat → Nat
+  | 0, n => n
+  | k + 1, n => halveN k ((n + 1) / 2)
+
+theorem halveN_mono : ∀ (k : Nat) {n m : Nat}, n ≤ m → halveN k n ≤ halveN k m
+  | 0, _, _, h => h
+  | k + 1, _, _, h => halveN_mono k (div_mono (by omega))
+
+structure EncDec where
+  sampleRate : Nat
+  minSamples : Nat
+  maxSamples : Nat
+  hop : Nat
+  subHalvings : Nat
+  encoderWidth : Nat
+  maxSlots : Nat
+  maxEncPerSlot : Nat
+  maxDecPerSlot : Nat
+  maxEncRows : Nat
+  decRungs : List Nat
+  encRungs : List Nat
+  eosId : Nat
+  padId : Nat
+  promptIds : List Nat
+  encXElements : Nat
+  encBoundsRows : Nat
+  encMetaRows : Nat
+  decTokensIn : Nat
+  decMetaRows : Nat
+  decTokensOut : Nat
+  deriving Repr
+
+def EncDec.maxMelFrames (e : EncDec) : Nat := e.maxSamples / e.hop + 1
+
+def EncDec.Contract (e : EncDec) : Prop :=
+  0 < e.sampleRate ∧ 0 < e.hop ∧ e.minSamples ≤ e.maxSamples ∧ 0 < e.encoderWidth ∧
+  0 < e.maxSlots ∧ 0 < e.maxEncPerSlot ∧ 0 < e.maxDecPerSlot ∧ 0 < e.maxEncRows ∧
+  halveN e.subHalvings e.maxMelFrames ≤ e.maxEncPerSlot ∧
+  e.maxEncPerSlot ≤ e.maxEncRows ∧
+  e.maxEncRows * e.encoderWidth ≤ e.encXElements ∧
+  e.maxEncRows ≤ e.encBoundsRows ∧ e.maxEncRows ≤ e.encMetaRows ∧
+  e.maxSlots ≤ e.decTokensIn ∧ e.maxSlots ≤ e.decMetaRows ∧ e.maxSlots ≤ e.decTokensOut ∧
+  e.decRungs ≠ [] ∧ (∀ b ∈ e.decRungs, 0 < b ∧ b ≤ e.maxSlots) ∧
+  e.encRungs ≠ [] ∧ (∀ r ∈ e.encRungs, 0 < r ∧ r ≤ e.maxEncRows) ∧
+  0 < e.promptIds.length ∧ e.promptIds.length < e.maxDecPerSlot ∧
+  e.eosId < 2 ^ 31 ∧ e.padId < 2 ^ 31 ∧ (∀ p ∈ e.promptIds, p < 2 ^ 31)
+
+instance (e : EncDec) : Decidable e.Contract := by unfold EncDec.Contract; exact inferInstance
+
+/-- Every clip up to `maxMelFrames` subsamples within `maxEncPerSlot` and `maxEncRows`. -/
+theorem EncDec.every_clip_fits (e : EncDec) (h : e.Contract) (frames : Nat)
+    (hf : frames ≤ e.maxMelFrames) :
+    halveN e.subHalvings frames ≤ e.maxEncPerSlot ∧
+    halveN e.subHalvings frames ≤ e.maxEncRows := by
+  obtain ⟨_, _, _, _, _, _, _, _, hsub, hrows, _⟩ := h
+  have hm := halveN_mono e.subHalvings hf
+  omega
+
+/-- Every decode rung row lands inside `dec.tokens_in`, `dec.meta`, and `dec.tokens_out`,
+    every encoder rung row lands inside `enc.x`, `enc.row_bounds`, and `enc.row_meta`,
+    and every prompt token position lands strictly inside `maxDecPerSlot`. -/
+theorem EncDec.ragged_batch_fits (e : EncDec) (h : e.Contract)
+    {b i r j c p : Nat}
+    (hb : b ∈ e.decRungs) (hi : i < b)
+    (hr : r ∈ e.encRungs) (hj : j < r) (hc : c < e.encoderWidth)
+    (hp : p < e.promptIds.length) :
+    i < e.maxSlots ∧ i < e.decTokensIn ∧ i < e.decMetaRows ∧ i < e.decTokensOut ∧
+    j * e.encoderWidth + c < e.encXElements ∧ j < e.encBoundsRows ∧ j < e.encMetaRows ∧
+    p < e.maxDecPerSlot := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, hencx, hencb, hencm, hdin, hdm, hdout, _, hdecR, _, hencR, _, hpl, _⟩ := h
+  obtain ⟨_, hbmax⟩ := hdecR b hb
+  obtain ⟨_, hrmax⟩ := hencR r hr
+  have hrow := slot_row_lt (by omega : j < e.maxEncRows) hc
+  exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+
+/-! ## VoxCPM2 continuous-latent TTS (`tts.voxcpm.v1`) -/
+
+structure VoxCpm where
+  maxSlots : Nat
+  scratchSlot : Nat
+  maxStepBatch : Nat
+  maxCtx : Nat
+  hiddenSize : Nat
+  patchSize : Nat
+  featDim : Nat
+  sampleRate : Nat
+  frameSamples : Nat
+  inferenceTimesteps : Nat
+  zeroInitSteps : Nat
+  specialTokens : List Nat
+  stepBatches : List Nat
+  ditBatches : List Nat
+  prefillCaps : List Nat
+  prefillIdsCap : Nat
+  stepSlotsCap : Nat
+  stepPosCap : Nat
+  stepCfgCap : Nat
+  stepLmInElems : Nat
+  stepLatentElems : Nat
+  stepStopElems : Nat
+  deriving Repr
+
+def VoxCpm.Contract (v : VoxCpm) : Prop :=
+  0 < v.maxSlots ∧ v.scratchSlot < v.maxSlots ∧
+  0 < v.maxStepBatch ∧ v.maxStepBatch ≤ v.maxSlots ∧
+  0 < v.maxCtx ∧ v.maxCtx < 2 ^ 32 ∧
+  0 < v.hiddenSize ∧ 0 < v.patchSize ∧ 0 < v.featDim ∧
+  0 < v.sampleRate ∧ 0 < v.frameSamples ∧ 0 < v.inferenceTimesteps ∧
+  (∀ t ∈ v.specialTokens, t < 2 ^ 31) ∧
+  v.stepBatches ≠ [] ∧ (∀ b ∈ v.stepBatches, 0 < b ∧ b ≤ v.maxStepBatch) ∧
+  (∀ b ∈ v.ditBatches, 0 < b ∧ b ≤ v.maxStepBatch) ∧
+  v.prefillCaps ≠ [] ∧ (∀ c ∈ v.prefillCaps, 0 < c ∧ c ≤ v.maxCtx ∧ c ≤ v.prefillIdsCap) ∧
+  v.maxStepBatch ≤ v.stepSlotsCap ∧ v.maxStepBatch ≤ v.stepPosCap ∧ v.maxStepBatch ≤ v.stepCfgCap ∧
+  v.maxStepBatch * v.hiddenSize ≤ v.stepLmInElems ∧
+  v.maxStepBatch * v.patchSize * v.featDim ≤ v.stepLatentElems ∧
+  v.maxStepBatch * 2 ≤ v.stepStopElems
+
+instance (v : VoxCpm) : Decidable v.Contract := by unfold VoxCpm.Contract; exact inferInstance
+
+/-- Every `step.b{B}` item's slot, pos, cfg, hidden vector, patch latent, and stop logits
+    stay strictly within their staged tensor capacities, and every prefill bucket stays within
+    both `maxCtx` and `pf.ids`. -/
+theorem VoxCpm.every_step_fits (v : VoxCpm) (h : v.Contract)
+    {b i d p f s c t : Nat}
+    (hb : b ∈ v.stepBatches) (hi : i < b)
+    (hd : d < v.hiddenSize) (hp : p < v.patchSize) (hf : f < v.featDim) (hs : s < 2)
+    (hc : c ∈ v.prefillCaps) (ht : t < c) :
+    i < v.maxSlots ∧ i < v.stepSlotsCap ∧ i < v.stepPosCap ∧ i < v.stepCfgCap ∧
+    i * v.hiddenSize + d < v.stepLmInElems ∧
+    (i * v.patchSize + p) * v.featDim + f < v.stepLatentElems ∧
+    i * 2 + s < v.stepStopElems ∧
+    t < v.maxCtx ∧ t < v.prefillIdsCap := by
+  obtain ⟨_, _, _, hbm, _, _, _, _, _, _, _, _, _, _, hsb, _, _, hpf, hsl, hpo, hcf, hlm, hlat, hst⟩ := h
+  obtain ⟨_, hbmax⟩ := hsb b hb
+  obtain ⟨_, hcctx, hcid⟩ := hpf c hc
+  have hiMax : i < v.maxStepBatch := by omega
+  have hlmIdx := slot_row_lt hiMax hd
+  have hpIdx := slot_row_lt hiMax hp
+  have hlatIdx := slot_row_lt hpIdx hf
+  have hstIdx := slot_row_lt hiMax hs
+  exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+
 /-! ## Checker -/
 
 inductive Family
@@ -511,6 +656,8 @@ inductive Family
   | vad (v : Vad)
   | multimodal (m : Multimodal)
   | fishDepth (d : FishDepth)
+  | encDec (e : EncDec)
+  | voxCpm (v : VoxCpm)
   deriving Repr
 
 def Family.Contract : Family → Prop
@@ -521,6 +668,8 @@ def Family.Contract : Family → Prop
   | .vad v => v.Contract
   | .multimodal m => m.Contract
   | .fishDepth d => d.Contract
+  | .encDec e => e.Contract
+  | .voxCpm v => v.Contract
 
 instance (f : Family) : Decidable f.Contract := by
   cases f <;> unfold Family.Contract <;> exact inferInstance
@@ -664,6 +813,44 @@ def parseFamily (j : Json) : Except String Family := do
       stepBytes := (← nat j "step_bytes"), historyBytes := (← nat j "history_bytes"),
       hiddenRowBytes := (← nat j "hidden_row_bytes"), frameCodesBytes := (← nat j "frame_codes_bytes"),
       promptCodesBytes := (← nat j "prompt_codes_bytes") }
+  | "encdec" =>
+    exactKeys j ["kind", "sample_rate", "min_samples", "max_samples", "hop", "sub_halvings",
+      "encoder_width", "max_slots", "max_enc_per_slot", "max_dec_per_slot", "max_enc_rows",
+      "dec_rungs", "enc_rungs", "eos_id", "pad_id", "prompt_ids", "enc_x_elements",
+      "enc_bounds_rows", "enc_meta_rows", "dec_tokens_in", "dec_meta_rows", "dec_tokens_out"]
+    return .encDec {
+      sampleRate := (← nat j "sample_rate"), minSamples := (← nat j "min_samples"),
+      maxSamples := (← nat j "max_samples"), hop := (← nat j "hop"),
+      subHalvings := (← nat j "sub_halvings"), encoderWidth := (← nat j "encoder_width"),
+      maxSlots := (← nat j "max_slots"), maxEncPerSlot := (← nat j "max_enc_per_slot"),
+      maxDecPerSlot := (← nat j "max_dec_per_slot"), maxEncRows := (← nat j "max_enc_rows"),
+      decRungs := (← nats j "dec_rungs"), encRungs := (← nats j "enc_rungs"),
+      eosId := (← nat j "eos_id"), padId := (← nat j "pad_id"),
+      promptIds := (← nats j "prompt_ids"), encXElements := (← nat j "enc_x_elements"),
+      encBoundsRows := (← nat j "enc_bounds_rows"), encMetaRows := (← nat j "enc_meta_rows"),
+      decTokensIn := (← nat j "dec_tokens_in"), decMetaRows := (← nat j "dec_meta_rows"),
+      decTokensOut := (← nat j "dec_tokens_out") }
+  | "voxcpm" =>
+    exactKeys j ["kind", "max_slots", "scratch_slot", "max_step_batch", "max_ctx", "hidden_size",
+      "patch_size", "feat_dim", "sample_rate", "frame_samples", "inference_timesteps",
+      "zero_init_steps", "special_tokens", "step_batches", "dit_batches", "prefill_caps",
+      "prefill_ids_cap", "step_slots_cap", "step_pos_cap", "step_cfg_cap", "step_lm_in_elems",
+      "step_latent_elems", "step_stop_elems"]
+    return .voxCpm {
+      maxSlots := (← nat j "max_slots"), scratchSlot := (← nat j "scratch_slot"),
+      maxStepBatch := (← nat j "max_step_batch"), maxCtx := (← nat j "max_ctx"),
+      hiddenSize := (← nat j "hidden_size"), patchSize := (← nat j "patch_size"),
+      featDim := (← nat j "feat_dim"), sampleRate := (← nat j "sample_rate"),
+      frameSamples := (← nat j "frame_samples"),
+      inferenceTimesteps := (← nat j "inference_timesteps"),
+      zeroInitSteps := (← nat j "zero_init_steps"),
+      specialTokens := (← nats j "special_tokens"),
+      stepBatches := (← nats j "step_batches"), ditBatches := (← nats j "dit_batches"),
+      prefillCaps := (← nats j "prefill_caps"), prefillIdsCap := (← nat j "prefill_ids_cap"),
+      stepSlotsCap := (← nat j "step_slots_cap"), stepPosCap := (← nat j "step_pos_cap"),
+      stepCfgCap := (← nat j "step_cfg_cap"), stepLmInElems := (← nat j "step_lm_in_elems"),
+      stepLatentElems := (← nat j "step_latent_elems"),
+      stepStopElems := (← nat j "step_stop_elems") }
   | other => throw s!"unknown media family {other}"
 
 def Family.name : Family → String
@@ -674,6 +861,8 @@ def Family.name : Family → String
   | .vad _ => "vad"
   | .multimodal _ => "multimodal"
   | .fishDepth _ => "fish_depth"
+  | .encDec _ => "encdec"
+  | .voxCpm _ => "voxcpm"
 
 def run (j : Json) : Except String String := do
   exactKeys j ["schema", "families"]

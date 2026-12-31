@@ -1,4 +1,17 @@
-//! ITU-T G.711 expansion: one telephone byte to a 16-bit sample.
+//! ITU-T G.711 telephone audio.
+
+/// G.711 μ-law using the 14-bit input convention of audioop.lin2ulaw.
+pub fn encode_ulaw(sample: i16) -> u8 {
+    let x = sample >> 2;
+    let mag = x.unsigned_abs().min(8159) + 33;
+    let segment = mag.ilog2() - 5;
+    let code = if segment >= 8 {
+        0x7f
+    } else {
+        ((segment as u8) << 4) | ((mag >> (segment + 1)) as u8 & 15)
+    };
+    code ^ if x < 0 { 0x7f } else { 0xff }
+}
 
 /// ITU-T G.711 μ-law expansion.
 pub fn ulaw(byte: u8) -> i16 {
@@ -26,6 +39,20 @@ pub fn alaw(byte: u8) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ulaw_roundtrip() {
+        assert_eq!(
+            [0, -1, i16::MAX, i16::MIN].map(encode_ulaw),
+            [255, 126, 128, 0]
+        );
+        for code in 0..=255 {
+            assert_eq!(
+                encode_ulaw(ulaw(code)),
+                if code == 127 { 255 } else { code }
+            );
+        }
+    }
 
     #[test]
     fn g711_expands_known_codes() {

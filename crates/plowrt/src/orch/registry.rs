@@ -214,6 +214,11 @@ impl Registry {
         self.models.read().len()
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn has_speech(&self) -> bool {
+        self.models.read().values().any(|b| b.is_speech())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.models.read().is_empty()
     }
