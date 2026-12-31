@@ -330,9 +330,33 @@ impl StepPacer {
     }
 }
 
+/// Whether an engine that has just admitted a wave takes another before its first step. A burst
+/// reaches an idle engine one request ahead of the rest; stepping for that one alone starts all the
+/// others a whole cycle later. While no stream plays, waiting is right when more requests gain a
+/// cycle than the admitted ones lose a prefill.
+pub(crate) fn gathers_burst(
+    active: usize,
+    playing: bool,
+    waiting: usize,
+    max_batch: usize,
+) -> bool {
+    !playing && active < max_batch && waiting > active
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_starts_together_and_never_holds_a_playing_stream() {
+        assert!(gathers_burst(1, false, 15, 64));
+        // As many already admitted as waiting: they start now.
+        assert!(!gathers_burst(1, false, 1, 64));
+        assert!(!gathers_burst(8, false, 7, 64));
+        assert!(!gathers_burst(1, true, 15, 64));
+        assert!(!gathers_burst(64, false, 100, 64));
+        assert!(!gathers_burst(1, false, 0, 64));
+    }
 
     #[test]
     fn a_ride_is_limited_by_the_batch_ceiling_not_by_a_prefill_budget() {

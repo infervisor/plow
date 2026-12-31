@@ -457,6 +457,7 @@ fn emit_tf_layer_post_attn(
     l: u32,
     tf: &TransformerCfg,
     h: &Handles,
+    attn: u32,
     x_buf: u32,
     m: u32,
     q_dim: u32,
@@ -497,7 +498,7 @@ fn emit_tf_layer_post_attn(
         }
     }
     if fp8 {
-        let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, h.act_attn, None, m, q_dim, 0.0, Some(dep));
+        let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, attn, None, m, q_dim, 0.0, Some(dep));
         let d2 = fp8_gemm(
             b,
             x_buf,
@@ -547,7 +548,7 @@ fn emit_tf_layer_post_attn(
         let d1 = bf16_gemm(
             b,
             x_buf,
-            h.act_attn,
+            attn,
             &format!("w.{prefix}.layers.{l}.self_attn.o_proj.weight"),
             None,
             Some((x_buf, 1.0)),
@@ -599,19 +600,26 @@ fn emit_tf_layer_post_attn(
     }
 }
 
+/// The rows of a LocDiT sequence that hold the latent patch (elementwise kind 107 copies them).
+const LOCDIT_LATENT_ROWS: u32 = 4;
+
+/// Bidirectional layers over `batch` sequences of `seq` rows in `x_buf`, in place. `latent_tail`
+/// (LocDiT) receives the normed latent rows instead, all the velocity projection reads.
 #[allow(clippy::too_many_arguments)]
 fn emit_bidir_transformer(
     b: &mut Builder,
     prefix: &str,
     tf: &TransformerCfg,
     h: &Handles,
-    x_buf: u32,
+    mut x_buf: u32,
     batch: u32,
     seq: u32,
+    latent_tail: Option<u32>,
     fp8: bool,
     mut dep: u32,
 ) -> u32 {
-    let m = batch * seq;
+    let mut m = batch * seq;
+    let mut attn = h.act_attn;
     let d = tf.hidden_size;
     let q_dim = tf.num_attention_heads * tf.head_dim;
     let qkv_dim = q_dim + 2 * tf.num_key_value_heads * tf.head_dim;
@@ -640,7 +648,16 @@ fn emit_bidir_transformer(
             }
             .apply(inst);
         });
-        dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, m, q_dim, fp8, dep);
+        if let Some(tail) = latent_tail.filter(|_| l + 1 == tf.num_hidden_layers) {
+            // Nothing reads the other positions of the last layer, so its projection and MLP take
+            // the latent's rows only. Q, K and V are spent: their buffer holds the attention's.
+            for (dst, src, width) in [(h.act_qkv, attn, q_dim), (tail, x_buf, d)] {
+                let t = [dst, src, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
+                dep = bf16_elem(b, 107, t, batch, width, 0, 0.0, 0.0, Some(dep));
+            }
+            (attn, x_buf, m) = (h.act_qkv, tail, batch * LOCDIT_LATENT_ROWS);
+        }
+        dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, attn, x_buf, m, q_dim, fp8, dep);
     }
 
     bf16_rmsnorm(
@@ -735,7 +752,9 @@ fn emit_causal_prefill(
             }
             .apply(inst);
         });
-        dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, t_cap, q_dim, fp8, dep);
+        dep = emit_tf_layer_post_attn(
+            b, prefix, l, tf, h, h.act_attn, x_buf, t_cap, q_dim, fp8, dep,
+        );
     }
 
     bf16_rmsnorm(
@@ -798,7 +817,9 @@ fn emit_causal_decode_step(
             }
             .apply(inst);
         });
-        dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, batch, q_dim, fp8, dep);
+        dep = emit_tf_layer_post_attn(
+            b, prefix, l, tf, h, h.act_attn, x_buf, batch, q_dim, fp8, dep,
+        );
     }
 
     bf16_rmsnorm(
@@ -868,6 +889,7 @@ fn emit_locenc(
         h.act_enc_h,
         n_patches,
         p + 1,
+        None,
         fp8,
         d2,
     );
@@ -1338,26 +1360,9 @@ fn emit_step_prog(
             h.act_dit_h,
             2 * batch,
             11,
+            Some(h.act_dit_tail),
             fp8,
             dep,
-        );
-        dep = bf16_elem(
-            &mut b,
-            107,
-            [
-                h.act_dit_tail,
-                h.act_dit_h,
-                TENSOR_NONE,
-                TENSOR_NONE,
-                TENSOR_NONE,
-                TENSOR_NONE,
-            ],
-            2 * batch,
-            dit_d,
-            0,
-            0.0,
-            0.0,
-            Some(dep),
         );
         dep = bf16_gemm(
             &mut b,
@@ -1899,26 +1904,9 @@ fn emit_dit_step_prog(
         h.act_dit_h,
         2 * batch,
         11,
+        Some(h.act_dit_tail),
         fp8,
         dep,
-    );
-    dep = bf16_elem(
-        &mut b,
-        107,
-        [
-            h.act_dit_tail,
-            h.act_dit_h,
-            TENSOR_NONE,
-            TENSOR_NONE,
-            TENSOR_NONE,
-            TENSOR_NONE,
-        ],
-        2 * batch,
-        dit_d,
-        0,
-        0.0,
-        0.0,
-        Some(dep),
     );
     dep = bf16_gemm(
         &mut b,

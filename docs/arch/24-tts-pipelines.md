@@ -66,6 +66,12 @@ language or normalization is a prep change, not a runtime one.
   step and prefill rungs and each stream's runway (audio sent beyond what has played).
 - `tts/voice_prefix.rs` (`VoicePrefixes`): device cache of the KV rows a reference clip leaves at
   the head of a cloning prompt; a cached voice's text joins the packed prefill at that offset.
+- A burst that reaches an idle VoxCPM2 engine starts together: while no stream plays and more
+  requests wait than were admitted, another prefill wave runs before the first step
+  (`sched::playback::gathers_burst`). New streams decode in the first AudioVAE group, and a finished
+  stream's response ends after its last decode, not after the language models.
+- LocDiT's last layer projects and gates the latent rows only (`LOCDIT_LATENT_ROWS`): nothing reads
+  its other positions.
 - A token-batched tail (`step_tail_ride.b{B}.r{R}`, VoxCPM2) runs joining requests' text as extra
   rows of the live streams' language-model pass; `examples/voxcpm_parity.rs` checks it and the
   voice cache against the plain paths.

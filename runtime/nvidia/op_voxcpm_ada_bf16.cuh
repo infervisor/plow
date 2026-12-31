@@ -1157,6 +1157,9 @@ extern "C" __global__ void __launch_bounds__(256) speech_rmsnorm_node(const Plow
 extern "C" __global__ void __launch_bounds__(256) speech_bidir_attention_node(const PlowDevInst* in, void* const* T) {
     sp_ada_bf16_gqa_bidir(in, T, blockIdx.x, gridDim.x, sp_smem);
 }
+extern "C" __global__ void __launch_bounds__(256) speech_decode_attention_node(const PlowDevInst* in, void* const* T) {
+    sp_ada_bf16_gqa_decode_kv(in, T, blockIdx.x, gridDim.x, sp_smem);
+}
 
 /* The gate of a gated MLP whose two halves one library GEMM produced (`gu` = [M, gate N | up N]
  * BF16): out[M, N] = bf16(silu(gate)) * up, the reference's order of rounding. plowrt launches it

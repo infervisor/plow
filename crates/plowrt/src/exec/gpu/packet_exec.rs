@@ -1782,10 +1782,16 @@ impl CudaPacketRuntime {
         use plow_asset::speech_flag_layout::{speech_node, SpeechNode};
         // Q, K and V of one attention group (`sp_ada_bf16_gqa_bidir`): ten 16 x 136 BF16 tiles.
         const ATTENTION_SMEM: u32 = 10 * 16 * 136 * 2;
+        // Each warp's partial sum and its norm (`sp_ada_bf16_gqa_decode_kv`).
+        const DECODE_SMEM: u32 = (BLOCK / 32) * (32 * 16 + 8);
         let entry = |name| self.be.get_function(&self.module, name).ok();
         let norm = entry("speech_rmsnorm_node");
         let attention = entry("speech_bidir_attention_node");
+        let decode = entry("speech_decode_attention_node");
         let depthwise = entry("speech_depthwise_node");
+        if let Some(f) = decode {
+            self.be.set_max_dynamic_smem(f, DECODE_SMEM)?;
+        }
         if let Some(f) = attention {
             self.be.set_max_dynamic_smem(f, ATTENTION_SMEM)?;
         }
@@ -1805,13 +1811,14 @@ impl CudaPacketRuntime {
                 // A warp takes a row; two blocks an SM hold the rows of 32 streams.
                 Some(SpeechNode::RmsNorm { rows }) => (norm, rows.div_ceil(BLOCK / 32), 0),
                 Some(SpeechNode::BidirAttention { groups }) => (attention, groups, ATTENTION_SMEM),
+                Some(SpeechNode::DecodeAttention { heads }) => (decode, heads, DECODE_SMEM),
                 Some(SpeechNode::Depthwise { tiles, smem }) => (depthwise, tiles, smem),
                 None => continue,
             };
             let Some(function) = function else {
                 continue;
             };
-            // Two blocks an SM cover each other's memory latency; a third only adds pressure
+            // Two blocks an SM cover each other's memory latency; more only add pressure
             // (depthwise convs of 16 streams on an L4: 1.55, 1.12 and 1.29 ms with 1, 2 and 3).
             let blocks = sms * 2.min(self.smem / smem.max(1)).max(1);
             let size = std::mem::size_of::<packet::dev::DevInst64>() as u64;

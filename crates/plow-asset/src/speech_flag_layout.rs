@@ -300,6 +300,8 @@ pub enum SpeechNode {
     RmsNorm { rows: u32 },
     /// BF16 bidirectional attention of `groups` (sequence, KV head) pairs.
     BidirAttention { groups: u32 },
+    /// BF16 KV-cached attention of one row a stream: `heads` (stream, query head) pairs.
+    DecodeAttention { heads: u32 },
     /// Tiled depthwise Conv1d: `tiles` of `smem` bytes of shared memory each.
     Depthwise { tiles: u32, smem: u32 },
 }
@@ -311,6 +313,10 @@ pub fn speech_node(d: &DevInst64) -> Option<SpeechNode> {
     } else if d.op == DevOp::AttentionF32 as u16 && d.i[7] == VOX && d.i[6] == 0x201 {
         Some(SpeechNode::BidirAttention {
             groups: d.i[0] * d.i[4],
+        })
+    } else if d.op == DevOp::AttentionF32 as u16 && d.i[7] == VOX && d.i[6] == 0x200 {
+        Some(SpeechNode::DecodeAttention {
+            heads: d.i[0] * d.i[3],
         })
     } else if d.op == DevOp::Conv1dF32 as u16 && d.i[7] > 1 && d.i[7] == d.i[2] && d.i[2] == d.i[3]
     {

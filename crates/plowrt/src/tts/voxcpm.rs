@@ -19,7 +19,7 @@ use super::voice_prefix::VoicePrefixes;
 use crate::exec::packet_runtime::{
     load_packet_runtime_on, PacketAsset, PacketData, PacketRuntime, PacketTensor, PacketWrite,
 };
-use crate::sched::playback::StepPacer;
+use crate::sched::playback::{gathers_burst, StepPacer};
 use crate::{Result, RuntimeError};
 
 pub const PACKET: &str = "voxcpm2.pkt";
@@ -1413,6 +1413,7 @@ fn worker_loop(
             }
         }
 
+        let settled = active.len();
         // Admit at most ONE prefill wave per decode step, paced by live playback runway so
         // incoming bursts never stall currently playing audio streams.
         if !pending.is_empty() && !free_slots.is_empty() {
@@ -1626,6 +1627,19 @@ fn worker_loop(
 
         if active.is_empty() {
             continue;
+        }
+        let admitted = active.len().saturating_sub(settled);
+        if admitted > 0 {
+            // New streams decode in the first group: they are the ones still waiting for audio.
+            active.rotate_right(admitted);
+            while let Ok(job) = rx.try_recv() {
+                pending.push_back(job);
+            }
+            let playing = active.iter().any(|s| s.first_chunk_at.is_some());
+            if !free_slots.is_empty() && gathers_burst(active.len(), playing, pending.len(), max_b)
+            {
+                continue;
+            }
         }
 
         // Group active slots by `inference_timesteps`: default (10) takes the 1-launch fused
@@ -1876,6 +1890,11 @@ fn worker_loop(
                 continue;
             }
             let now_emit = Instant::now();
+            // A finished stream ends here, not after the language models: its caller's next request
+            // can then join the pass after them.
+            for (s, _) in grp.iter_mut().zip(&done).filter(|(_, finished)| **finished) {
+                s.out = tokio::sync::mpsc::unbounded_channel().0;
+            }
 
             // Requests that arrived while the audio was made join this step's tail: their text
             // prefill reads the same weights, so it rides instead of taking a pass of its own.
