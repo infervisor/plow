@@ -9048,6 +9048,153 @@ extern "C" __global__ void __launch_bounds__(256) speech_depthwise_node(const Pl
 }
 #endif
 
+#if PLOW_NV_SPEECH && PLOW_SPEECH_CONV_TF32_1X && defined(PLOW_NV_ADA)
+/* ---- Direct entry of the convs that are plain GEMMs: pointwise Conv1d and phase-major
+ * ConvTranspose1d. Same products, accumulation order and bits as `sp_tf32_1x_conv_ada`, without
+ * what a tile paid there around its GEMM: a division a row, arguments reread from the stack, scalar
+ * loads of every fragment, and 128-row tiles half empty under a few streams. ---- */
+__device__ __forceinline__ void sp_tf32_ldsm4(unsigned (&r)[4], const float* s) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned)__cvta_generic_to_shared(s)));
+}
+
+template <unsigned BM, unsigned BN, unsigned NS>
+static __device__ __forceinline__ void sp_tf32_gemm_node(const SpConvArgs& a, bool transpose) {
+    constexpr unsigned BK = 32u, LD = BK + 4u, SA = BM * LD, ST = SA + BN * LD, LDO = BN + 4u;
+    constexpr unsigned RM = BM / 4u, RN = BN / 2u, MI = RM / 16u, NI = RN / 8u, AP = BM / 32u;
+    const float* __restrict__ const x = a.x;
+    const float* __restrict__ const w = (const float*)a.w;
+    const float* __restrict__ const bias = a.bias;
+    const float* __restrict__ const res = a.residual;
+    float* __restrict__ const out = a.out;
+    float* const sm = sp_smem;
+    const unsigned batch = a.batch, in_rows = a.in_rows, out_rows = a.out_rows, cin = a.cin, cout = a.cout;
+    const unsigned S = transpose ? a.stride : 1u, before = transpose ? a.before : 0u, kernel = a.kernel;
+    const unsigned w_stride = (transpose ? a.ptaps : 1u) * cin, tn = cout / BN;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g = lane >> 2, t = lane & 3u;
+    const unsigned wm = (warp >> 1) * RM, wn = (warp & 1u) * RN, r0 = tid >> 3, c4 = (tid & 7u) * 4u;
+    /* ldmatrix: a lane names one 16-byte row of one of four 8 x 4 tiles. */
+    const unsigned la = (lane & 15u) * LD + (lane >> 4) * 4u;
+    const unsigned lb = ((lane & 7u) + (lane >> 4) * 8u) * LD + ((lane >> 3) & 1u) * 4u;
+    /* Phase p's rows: the inputs q in [lo, lo + n) whose output q * S + p - before exists. */
+    auto phase = [&](unsigned p, unsigned& lo, unsigned& n) {
+        lo = before > p ? (before - p + S - 1u) / S : 0u;
+        const unsigned hi = (out_rows + before - p + S - 1u) / S;
+        n = hi > lo ? hi - lo : 0u;
+        return (batch * n + BM - 1u) / BM * tn;
+    };
+    unsigned total = 0u, lo, n;
+    for (unsigned p = 0u; p < S; p++) total += phase(p, lo, n);
+    for (unsigned tile = blockIdx.x; tile < total; tile += gridDim.x) {
+        unsigned p = 0u, rem = tile;
+        for (unsigned c; rem >= (c = phase(p, lo, n)); p++) rem -= c;
+        const unsigned M = batch * n, m0 = rem / tn * BM, n0 = rem % tn * BN;
+        const unsigned taps = (kernel - p + S - 1u) / S, nk = taps * cin / BK;
+        /* m / n for m < 2^32 / n. */
+        const unsigned inv = 0xffffffffu / n + 1u;
+        auto item = [&](unsigned m) { return n == 1u ? m : __umulhi(m, inv); };
+        const float* const wb = w + ((size_t)p * cout + n0) * w_stride + c4;
+        const float* xa[AP];
+        int q[AP];
+#pragma unroll
+        for (unsigned i = 0u; i < AP; i++) {
+            const unsigned m = m0 + r0 + i * 32u, b = item(m);
+            q[i] = m < M ? (int)(lo + m - b * n) : INT_MIN / 2;
+            xa[i] = x + (size_t)(b * in_rows) * cin + c4;
+        }
+        auto issue = [&](unsigned kt) {
+            float* const as = sm + (kt % NS) * ST;
+            const unsigned k = kt * BK, tap = k >= cin ? k / cin : 0u, ci = k - tap * cin;
+#pragma unroll
+            for (unsigned i = 0u; i < AP; i++) {
+                const unsigned u = (unsigned)(q[i] - (int)tap);
+                float* const d = as + (r0 + i * 32u) * LD + c4;
+                if (u < in_rows) sp_cp16(d, xa[i] + (size_t)u * cin + ci, true);
+                else *(float4*)d = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+#pragma unroll
+            for (unsigned r = r0; r < BN; r += 32u) sp_cp16(as + SA + r * LD + c4, wb + (size_t)r * w_stride + k, true);
+            asm volatile("cp.async.commit_group;\n" ::);
+        };
+        float acc[MI][NI][4];
+#pragma unroll
+        for (unsigned i = 0u; i < MI; i++)
+#pragma unroll
+            for (unsigned j = 0u; j < NI; j++) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+        for (unsigned s = 0u; s + 1u < NS && s < nk; s++) issue(s);
+        for (unsigned kt = 0u; kt < nk; kt++) {
+            if (nk - kt >= NS) asm volatile("cp.async.wait_group %0;\n" ::"n"(NS - 2u));
+            else asm volatile("cp.async.wait_group 0;\n" ::);
+            __syncthreads();
+            if (kt + NS - 1u < nk) issue(kt + NS - 1u);
+            const float* const as = sm + (kt % NS) * ST + wm * LD + la;
+            const float* const bs = sm + (kt % NS) * ST + SA + wn * LD + lb;
+#pragma unroll
+            for (unsigned ks = 0u; ks < BK; ks += 8u) {
+                unsigned ah[MI][4];
+#pragma unroll
+                for (unsigned i = 0u; i < MI; i++) sp_tf32_ldsm4(ah[i], as + i * 16u * LD + ks);
+#pragma unroll
+                for (unsigned j = 0u; j < NI; j += 2u) {
+                    unsigned bh[4];
+                    sp_tf32_ldsm4(bh, bs + j * 8u * LD + ks);
+#pragma unroll
+                    for (unsigned i = 0u; i < MI; i++) {
+                        sp_mma_tf32(acc[i][j], ah[i], bh[0], bh[1]);
+                        sp_mma_tf32(acc[i][j + 1u], ah[i], bh[2], bh[3]);
+                    }
+                }
+            }
+            /* The next round's copies overwrite this stage, or the epilogue does. */
+            if (NS == 2u || kt + 1u == nk) __syncthreads();
+        }
+#pragma unroll
+        for (unsigned j = 0u; j < NI; j++)
+#pragma unroll
+            for (unsigned i = 0u; i < 2u * MI; i++)
+                *(float2*)(sm + (wm + i * 8u + g) * LDO + wn + j * 8u + 2u * t) =
+                    make_float2(acc[i >> 1][j][(i & 1u) * 2u], acc[i >> 1][j][(i & 1u) * 2u + 1u]);
+        __syncthreads();
+        constexpr unsigned TR = BN / 4u;
+        const unsigned ec = (tid % TR) * 4u;
+        const float4 bv = bias ? *(const float4*)(bias + n0 + ec) : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (unsigned r = tid / TR; r < BM; r += PLOW_NV_THREADS / TR) {
+            const unsigned m = m0 + r, b = item(m);
+            if (m >= M) continue;
+            const size_t e = ((size_t)b * out_rows + (lo + m - b * n) * S + p - before) * cout + n0 + ec;
+            float4 v = *(const float4*)(sm + r * LDO + ec);
+            v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
+            if (res) {
+                const float4 rv = *(const float4*)(res + e);
+                v.x += rv.x; v.y += rv.y; v.z += rv.z; v.w += rv.w;
+            }
+            *(float4*)(out + e) = v;
+        }
+        __syncthreads();
+    }
+}
+
+/* Direct entry of the convs `d_conv1d_f32` computes in FP32 without shared memory: 32-channel
+ * pointwise, and phase-major ConvTranspose1d of at most eight rows a phase. Its body, so its bits. */
+extern "C" __global__ void __launch_bounds__(256) speech_fp32_conv_node(const PlowDevInst* in, void* const* T) {
+    d_conv1d_f32(in, T, in->op == PLOW_DOP_CONV_TRANSPOSE1D_F32, blockIdx.x, gridDim.x, nullptr);
+}
+
+/* Tile shapes as `speech_flag_layout::gemm_conv_tile` sizes their shared memory. */
+extern "C" __global__ void __launch_bounds__(256) speech_gemm_conv_node(const PlowDevInst* in, void* const* T) {
+    const bool transpose = in->op == PLOW_DOP_CONV_TRANSPOSE1D_F32;
+    SpConvArgs a;
+    if (!sp_conv_args(in, T, transpose, a)) { __trap(); return; }
+    if (a.cout == 32u) sp_tf32_gemm_node<128u, 32u, 2u>(a, transpose);
+    else if (transpose && a.cout > 512u) sp_tf32_gemm_node<64u, 32u, 3u>(a, transpose);
+    else if (a.cout % 128u == 0u && a.batch > 8u) sp_tf32_gemm_node<128u, 128u, 2u>(a, transpose);
+    else if (transpose && a.cout % 128u == 0u) sp_tf32_gemm_node<64u, 128u, 2u>(a, transpose);
+    else sp_tf32_gemm_node<128u, 64u, 3u>(a, transpose);
+}
+#endif
+
 /* ---- AttentionF32 (203): fp32 flash attention. Optional key prefix (t6, t7, i7): item b's keys
  * are rows [0, i7) of prefix block t7[b] (t6 is [blocks][i7][K | V], 2 * heads * hw wide) followed
  * by its kv_rows own rows; key lengths count both. No bias or causal mask with a prefix.

@@ -8,7 +8,7 @@
 #   36.9 GiB LM KV + 318 MiB AudioVAE virtual address space reserved with 0 B physical upfront
 #   (5.25 GiB total idle VRAM vs 7.36 GiB static 32-slot), growing 72 MiB/slot on demand and
 #   reclaiming idle 2 MiB chunks back to ~5.5 GiB after 5 s cooldown with 0 MiB leaked.
-# - 13 fused 1-launch step rungs (`step.b{1,2,3,4,6,8,12,16,24,32,40,48,64}` for default 10-step
+# - 18 step rungs (`step.b{1,2,3,4,5,6,8,10,12,14,16,20,24,28,32,40,48,64}` for default 10-step
 #   CFM), dynamic split rungs (`step_head`/`dit_step`/`step_tail` + `time_mlp.safetensors`) for
 #   arbitrary `inference_timesteps` (1..50), 16 kHz streaming AudioVAE V2 encoder (`enc.f4`) for
 #   controllable & ultimate voice cloning (`ref_audio` + optional `ref_text`), Voice Design
@@ -104,7 +104,7 @@ PLOW_EMIT_REWRITE = "1"
 # 19.47 -> 17.95, t256 32.79 -> 23.39.
 PLOW_EMIT_DECODE_CUBLASLT = "1"
 # AudioVAE depthwise convs launch two blocks an SM instead of one: 2.07 -> 1.12 ms of a 16-stream
-# decode's 7.4 ms.
+# decode's 7.4 ms. Its pointwise and upsampling convs run from their own entries: 6.92 -> 6.13 ms.
 PLOW_EMIT_CODEC_CONV_OBJECT = "0"
 PLOW_TTS_CODEC_DIR = "{out}/prep/audiovae"
 

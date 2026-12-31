@@ -27,7 +27,11 @@ use crate::speech_common::{ada_fp8_row_bytes, f32_to_e4m3fn};
 pub const PIPELINE: &str = "voxcpm2";
 pub const DRIVER: &str = "tts.voxcpm.v1";
 pub const MAX_SLOTS: u32 = 513;
-pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64];
+/// Streams a step serves. A step pays for its rung, so they are dense where a wider one costs more:
+/// 7 and 18 measured within 1 ms of 8 and 20 on an L4.
+pub const STEP_BATCHES: &[u32] = &[
+    1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 64,
+];
 pub const PREFILL_TEXT_CAPS: &[u32] = &[32, 64, 128, 256, 512];
 pub const PREFILL_PACKED_CAPS: &[u32] = &[64, 128, 192, 256, 384, 512, 1024];
 /// Rows of a token-batched step tail: the live streams, then the text of requests joining them.

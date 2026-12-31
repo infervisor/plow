@@ -1624,16 +1624,21 @@ impl StageProgram {
         self.prefix.model.target
     }
 
-    /// Each tiled depthwise conv in its own segment, where plowrt launches its direct entry with
-    /// the shared memory of its own tile ([`speech_node`]). Same bits on an object without one.
+    /// Each tiled depthwise conv and each conv that is one GEMM a phase in its own segment, where
+    /// plowrt launches its direct entry with the shared memory of its own tile ([`speech_node`]).
+    /// Same bits on an object without one.
     ///
     /// [`speech_node`]: plow_asset::speech_flag_layout::speech_node
-    pub fn isolate_depthwise(&mut self) {
+    pub fn isolate_convs(&mut self) {
         use plow_asset::speech_flag_layout::{speech_node, SpeechNode};
         self.builder.isolate_where(|inst| {
             matches!(
                 speech_node(&inst.pack()),
-                Some(SpeechNode::Depthwise { .. })
+                Some(
+                    SpeechNode::Depthwise { .. }
+                        | SpeechNode::GemmConv { .. }
+                        | SpeechNode::Fp32Conv { .. }
+                )
             )
         });
     }

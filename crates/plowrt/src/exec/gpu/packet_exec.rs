@@ -1789,13 +1789,15 @@ impl CudaPacketRuntime {
         let attention = entry("speech_bidir_attention_node");
         let decode = entry("speech_decode_attention_node");
         let depthwise = entry("speech_depthwise_node");
+        let gemm_conv = entry("speech_gemm_conv_node");
+        let fp32_conv = entry("speech_fp32_conv_node");
         if let Some(f) = decode {
             self.be.set_max_dynamic_smem(f, DECODE_SMEM)?;
         }
         if let Some(f) = attention {
             self.be.set_max_dynamic_smem(f, ATTENTION_SMEM)?;
         }
-        if let Some(f) = depthwise {
+        for f in [depthwise, gemm_conv].into_iter().flatten() {
             self.be.set_max_dynamic_smem(f, self.smem)?;
         }
         let sms = self.be.sm_count();
@@ -1813,6 +1815,8 @@ impl CudaPacketRuntime {
                 Some(SpeechNode::BidirAttention { groups }) => (attention, groups, ATTENTION_SMEM),
                 Some(SpeechNode::DecodeAttention { heads }) => (decode, heads, DECODE_SMEM),
                 Some(SpeechNode::Depthwise { tiles, smem }) => (depthwise, tiles, smem),
+                Some(SpeechNode::GemmConv { tiles, smem }) => (gemm_conv, tiles, smem),
+                Some(SpeechNode::Fp32Conv { blocks }) => (fp32_conv, blocks, 0),
                 None => continue,
             };
             let Some(function) = function else {

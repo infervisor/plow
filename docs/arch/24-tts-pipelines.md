@@ -72,6 +72,12 @@ language or normalization is a prep change, not a runtime one.
   stream's response ends after its last decode, not after the language models.
 - LocDiT's last layer projects and gates the latent rows only (`LOCDIT_LATENT_ROWS`): nothing reads
   its other positions.
+- The AudioVAE decoder's pointwise and upsampling convs run from their own kernel entries: one TF32
+  GEMM a phase (`speech_gemm_conv_node`, its tile per shape and stream count in
+  `speech_flag_layout::gemm_conv_tile`), or the interpreter's FP32 body (`speech_fp32_conv_node`)
+  where `d_conv1d_f32` computes in FP32: 32 channels, or at most eight rows a phase. The samples are
+  the interpreter's bit for bit. A decode on an L4: 1.93 -> 1.61 ms for one stream, 6.92 -> 6.13 ms
+  for 16.
 - A token-batched tail (`step_tail_ride.b{B}.r{R}`, VoxCPM2) runs joining requests' text as extra
   rows of the live streams' language-model pass; `examples/voxcpm_parity.rs` checks it and the
   voice cache against the plain paths.

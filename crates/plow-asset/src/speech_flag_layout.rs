@@ -304,6 +304,75 @@ pub enum SpeechNode {
     DecodeAttention { heads: u32 },
     /// Tiled depthwise Conv1d: `tiles` of `smem` bytes of shared memory each.
     Depthwise { tiles: u32, smem: u32 },
+    /// A pointwise Conv1d or phase-major ConvTranspose1d, one TF32 GEMM a phase: `tiles` of `smem`
+    /// bytes.
+    GemmConv { tiles: u32, smem: u32 },
+    /// One of those the interpreter computes in FP32, by the same code: `blocks` of eight warps.
+    Fp32Conv { blocks: u32 },
+}
+
+/// `(rows, columns, stages)` of a GEMM conv's tile, as `speech_gemm_conv_node` picks it: what each
+/// shape of VoxCPM2's AudioVAE measured fastest with on an L4 at 1 to 16 streams. Few streams leave
+/// a wide tile half empty; the widest upsampling is bound by its weights, so its tile fits an SM
+/// twice.
+fn gemm_conv_tile(transpose: bool, cout: u32, batch: u32) -> (u32, u32, u32) {
+    match (transpose, cout) {
+        (_, 32) => (128, 32, 2),
+        (true, 513..) => (64, 32, 3),
+        _ if cout % 128 == 0 && batch > 8 => (128, 128, 2),
+        (true, _) if cout % 128 == 0 => (64, 128, 2),
+        _ => (128, 64, 3),
+    }
+}
+
+/// The op as [`SpeechNode::GemmConv`] or [`SpeechNode::Fp32Conv`]: FP32 in and out, no activation,
+/// whole tiles, nothing ragged. Which of the two is `d_conv1d_f32`'s choice, so a layer keeps its
+/// precision.
+fn gemm_conv(d: &DevInst64) -> Option<SpeechNode> {
+    const PINNED: u32 = 1 << 21 | 1 << 13;
+    const PHASE_MAJOR: u32 = 1 << 15;
+    let transpose = d.op == DevOp::ConvTranspose1dF32 as u16;
+    let [batch, rows, cin, cout, kernel, stride, extra, groups] = d.i;
+    let [_, pads, flags] = d.fj;
+    let plain = if transpose {
+        flags == PINNED | PHASE_MAJOR && stride > 0 && kernel % stride == 0
+    } else {
+        d.op == DevOp::Conv1dF32 as u16
+            && flags == PINNED
+            && [kernel, stride, extra, pads] == [1, 1, 1, 0]
+    };
+    let whole = cin % 32 == 0 && (cout == 32 || cout % 64 == 0) && cout > 0 && rows > 0;
+    if !plain || !whole || groups != 1 || d.t[6] != TENSOR_NONE16 || d.t[7] != TENSOR_NONE16 {
+        return None;
+    }
+    let (phases, before) = if transpose {
+        (stride, pads & 0xffff)
+    } else {
+        (1, 0)
+    };
+    let out_rows = if transpose {
+        ((rows - 1) * stride + kernel + extra).checked_sub(before + (pads >> 16))?
+    } else {
+        rows
+    };
+    let phase_rows = (0..phases).map(|p| {
+        let lo = before.saturating_sub(p).div_ceil(phases);
+        let hi = (out_rows + before).saturating_sub(p).div_ceil(phases);
+        batch * hi.saturating_sub(lo)
+    });
+    if !transpose && [cin, cout] == [32, 32] {
+        let blocks = (batch * rows).div_ceil(8);
+        return Some(SpeechNode::Fp32Conv { blocks });
+    }
+    if transpose && phase_rows.clone().max()? <= 8 {
+        let blocks = (stride * cout).div_ceil(8);
+        return Some(SpeechNode::Fp32Conv { blocks });
+    }
+    let (bm, bn, stages) = gemm_conv_tile(transpose, cout, batch);
+    let tiles = phase_rows.map(|m| m.div_ceil(bm) * (cout / bn)).sum();
+    // Stages of both operands under padded 32-column rows; the epilogue's padded output tile.
+    let smem = (stages * (bm + bn) * 36).max(bm * (bn + 4)) * 4;
+    Some(SpeechNode::GemmConv { tiles, smem })
 }
 
 pub fn speech_node(d: &DevInst64) -> Option<SpeechNode> {
@@ -333,7 +402,7 @@ pub fn speech_node(d: &DevInst64) -> Option<SpeechNode> {
             smem: (window + kernel) * tc * 4,
         })
     } else {
-        None
+        gemm_conv(d)
     }
 }
 
@@ -820,6 +889,81 @@ mod tests {
             required_layout([inst(DevOp::LayerNormF32, 0, 2, 8)]),
             Some(2)
         );
+    }
+
+    fn conv(op: DevOp, i: [u32; 8], pads: u32, flags: u32) -> DevInst64 {
+        let mut d = DevInst64 {
+            op: op as u16,
+            i,
+            fj: [0, pads, flags],
+            ..Default::default()
+        };
+        d.t = [0, 1, 2, 3, TENSOR_NONE16, 4, TENSOR_NONE16, TENSOR_NONE16];
+        d
+    }
+
+    #[test]
+    fn gemm_convs_of_the_voxcpm2_decoder_take_their_direct_entry() {
+        let point = |b, rows, c| conv(DevOp::Conv1dF32, [b, rows, c, c, 1, 1, 1, 1], 0, 0x20_2000);
+        let up = |b, rows, cin, cout, k: u32, s: u32| {
+            let i = [b, rows, cin, cout, k, s, 0, 1];
+            conv(DevOp::ConvTranspose1dF32, i, s << 16 | s, 0x20_a000)
+        };
+        let node = |tiles, bm: u32, bn: u32, stages: u32| {
+            let smem = 4 * (stages * (bm + bn) * 36).max(bm * (bn + 4));
+            Some(SpeechNode::GemmConv { tiles, smem })
+        };
+        // 16 streams x 192 rows in 128 x 128 tiles; one stream takes narrower ones.
+        assert_eq!(speech_node(&point(16, 192, 512)), node(24 * 4, 128, 128, 2));
+        assert_eq!(speech_node(&point(1, 192, 512)), node(2 * 8, 128, 64, 3));
+        // Eight phases of 16 x 4 rows: five input rows, the first consumed by the causal trim.
+        assert_eq!(
+            speech_node(&up(16, 5, 2048, 1024, 16, 8)),
+            node(8 * 32, 64, 32, 3)
+        );
+        assert_eq!(
+            speech_node(&up(16, 193, 512, 256, 10, 5)),
+            node(5 * 24 * 2, 128, 128, 2)
+        );
+        assert_eq!(
+            speech_node(&up(4, 193, 512, 256, 10, 5)),
+            node(5 * 12 * 2, 64, 128, 2)
+        );
+        assert_eq!(
+            speech_node(&up(16, 3841, 64, 32, 4, 2)),
+            node(960, 128, 32, 2)
+        );
+        // FP32 on the interpreter, FP32 here: 32 channels; at most eight rows a phase.
+        let fp32 = |blocks| Some(SpeechNode::Fp32Conv { blocks });
+        assert_eq!(speech_node(&point(16, 7680, 32)), fp32(15360));
+        assert_eq!(speech_node(&up(2, 5, 2048, 1024, 16, 8)), fp32(1024));
+        assert_eq!(
+            speech_node(&up(3, 5, 2048, 1024, 16, 8)),
+            node(256, 64, 32, 3)
+        );
+    }
+
+    #[test]
+    fn convs_that_are_no_plain_gemm_stay_on_the_interpreter() {
+        let i = [16, 192, 512, 512, 1, 1, 1, 1];
+        let is_node =
+            |i, pads, flags| speech_node(&conv(DevOp::Conv1dF32, i, pads, flags)).is_some();
+        assert!(is_node(i, 0, 0x20_2000));
+        // An output activation, padding, a second tap, odd channels.
+        assert!(!is_node(i, 0, 0x20_21c0));
+        assert!(!is_node(i, 1, 0x20_2000));
+        assert!(!is_node([16, 192, 512, 512, 3, 1, 1, 1], 0, 0x20_2000));
+        assert!(!is_node([16, 192, 512, 48, 1, 1, 1, 1], 0, 0x20_2000));
+        // A malformed stride.
+        let zero = [16, 5, 64, 64, 4, 0, 0, 1];
+        assert_eq!(
+            speech_node(&conv(DevOp::ConvTranspose1dF32, zero, 0, 0x20_a000)),
+            None
+        );
+        // Ragged lengths.
+        let mut d = conv(DevOp::Conv1dF32, i, 0, 0x20_2000);
+        d.t[6] = 5;
+        assert_eq!(speech_node(&d), None);
     }
 
     #[test]
