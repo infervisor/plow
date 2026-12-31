@@ -103,6 +103,10 @@ pub struct PacketEncDecTranscriber {
     slots: Vec<Option<SlotState>>,
     stream_to_slot: BTreeMap<u64, usize>,
     next_stream_id: u64,
+    /// Soft VMM ceiling after an OOM failure while active slots hold VRAM: skips repeated
+    /// failing `ensure_slot_mapped` calls (and rollback syncs) for `slot >= cap` until
+    /// cooldown elapses or all slots drain, while still admitting lower already-mapped slots.
+    vmm_oom_cap: Option<(usize, std::time::Instant)>,
 
     // Reusable strongly-typed host staging buffers (zero-copy #[repr(C)], zero per-step allocations)
     sub_in_buf: Vec<u8>,
@@ -318,6 +322,7 @@ impl PacketEncDecTranscriber {
             slots,
             stream_to_slot: BTreeMap::new(),
             next_stream_id: 1,
+            vmm_oom_cap: None,
             sub_in_buf: vec![0u8; t_sub_in.bytes],
             enc_bounds_buf: vec![SpeechPackedRowBounds::default(); max_enc_rows],
             enc_meta_buf: vec![SpeechEncDecRowMeta::default(); max_enc_rows],
@@ -335,16 +340,37 @@ impl PacketEncDecTranscriber {
         let Some(slot_idx) = self.slots.iter().position(Option::is_none) else {
             return Ok(None);
         };
+        if let Some((cap, since)) = self.vmm_oom_cap {
+            if since.elapsed() >= std::time::Duration::from_secs(5) {
+                self.vmm_oom_cap = None;
+            } else if slot_idx >= cap {
+                if self.stream_to_slot.is_empty() {
+                    self.vmm_oom_cap = None;
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
         if let Err(e) = self
             .runtime
             .ensure_slot_mapped(slot_idx as u32, self.max_slots as u32)
         {
-            tracing::warn!(
-                slot = slot_idx,
-                error = %e,
-                "encdec VMM slot allocation failed; applying admission backpressure"
-            );
+            if self.stream_to_slot.is_empty() {
+                return Err(e);
+            }
+            if self.vmm_oom_cap.map(|(c, _)| c) != Some(slot_idx) {
+                tracing::warn!(
+                    slot = slot_idx,
+                    live = self.stream_to_slot.len(),
+                    error = %e,
+                    "encdec VMM slot allocation failed; capping growth at live slots until VRAM frees"
+                );
+            }
+            self.vmm_oom_cap = Some((slot_idx, std::time::Instant::now()));
             return Ok(None);
+        }
+        if self.vmm_oom_cap.is_some_and(|(cap, _)| slot_idx >= cap) {
+            self.vmm_oom_cap = None;
         }
         let id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
@@ -367,6 +393,7 @@ impl PacketEncDecTranscriber {
         if let Some(idx) = self.stream_to_slot.remove(&id) {
             self.slots[idx] = None;
             if self.stream_to_slot.is_empty() {
+                self.vmm_oom_cap = None;
                 self.trim_idle();
             }
         }
