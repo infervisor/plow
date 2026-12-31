@@ -29,7 +29,9 @@ pub const DRIVER: &str = "tts.voxcpm.v1";
 pub const MAX_SLOTS: u32 = 513;
 pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64];
 pub const PREFILL_TEXT_CAPS: &[u32] = &[32, 64, 128, 256, 512];
-pub const PREFILL_PACKED_CAPS: &[u32] = &[64, 128, 256, 512, 1024];
+pub const PREFILL_PACKED_CAPS: &[u32] = &[64, 128, 192, 256, 384, 512, 1024];
+/// Rows of a token-batched step tail: the live streams, then the text of requests joining them.
+pub const RIDE_ROWS: &[u32] = &[128, 256, 384, 512];
 pub const PREFILL_FULL_CAPS: &[u32] = &[64, 128, 256, 512];
 
 struct TransformerCfg {
@@ -1184,6 +1186,7 @@ fn emit_step_prog(
     batch: u32,
     dt_vals: &[f32],
     fp8: bool,
+    audio_only: bool,
 ) -> packet::devbuild::Program {
     let mut b = Builder::new(n_cu);
     b.set_tensor_dedup(true);
@@ -1427,6 +1430,11 @@ fn emit_step_prog(
         0.0,
         Some(dep),
     );
+
+    if audio_only {
+        *tensors = b.tensors();
+        return b.finish();
+    }
 
     // 6. LocEnc on predicted patch -> curr_embed [B, 2048]
     dep = emit_locenc(
@@ -1673,6 +1681,164 @@ fn emit_step_head_prog(
         0.0,
         Some(dep),
     );
+    *tensors = b.tensors();
+    b.finish()
+}
+
+/// `step_tail_ride.b{B}.r{R}`: [`emit_step_tail_prog`] with the text prefill of joining requests in
+/// the same pass. Rows `[0, B)` are the live streams (`tmask` 0, `amask` 1), rows `[B, R)` the
+/// packed text (`tmask` 1, `amask` 0); every row carries its slot and position, so both kinds run
+/// the packed prefill's attention. The language models' weights, which bound a narrow tail and a
+/// narrow prefill alike, are read once for both.
+fn emit_step_tail_ride_prog(
+    n_cu: u32,
+    tensors: &mut Vec<packet::devbuild::TensorDecl>,
+    cfg: &VoxCpmConfig,
+    h: &Handles,
+    batch: u32,
+    rows: u32,
+    fp8: bool,
+) -> packet::devbuild::Program {
+    let mut b = Builder::new(n_cu);
+    b.set_tensor_dedup(true);
+    b.adopt_tensors(std::mem::take(tensors));
+    let lm_d = cfg.base_lm.hidden_size;
+    let max_reqs = STEP_BATCHES.iter().copied().max().unwrap_or(64);
+    let none = TENSOR_NONE;
+    let elem = |b: &mut Builder, kind, t: [u32; 6], m, n, dep| {
+        bf16_elem(b, kind, t, m, n, 0, 0.0, 0.0, Some(dep))
+    };
+    let linear = |b: &mut Builder, out, x, name: &str, m, n, k, dep| {
+        let (w, bias) = (format!("w.{name}.weight"), format!("w.{name}.bias"));
+        bf16_gemm(
+            b,
+            out,
+            x,
+            &w,
+            Some(&bias),
+            None,
+            m,
+            n,
+            k,
+            0,
+            true,
+            Some(dep),
+        )
+    };
+    let gather = |b: &mut Builder, out, dep| {
+        let t = [out, h.act_h, h.pf_req_last, h.pf_n_reqs, none, none];
+        elem(b, 115, t, max_reqs, lm_d, dep)
+    };
+
+    let mut dep = emit_locenc(
+        &mut b,
+        cfg,
+        h,
+        h.act_cfm_x,
+        h.act_feat_emb,
+        batch,
+        fp8,
+        None,
+    );
+    let t = [
+        h.act_h,
+        h.embed_table,
+        h.pf_ids,
+        h.pf_tmask,
+        h.act_feat_emb,
+        h.pf_amask,
+    ];
+    dep = elem(&mut b, 110, t, rows, lm_d, dep);
+    let base = &cfg.base_lm;
+    dep = emit_causal_prefill(
+        &mut b,
+        "base_lm",
+        base,
+        &h.base_kv,
+        h,
+        h.act_h,
+        rows,
+        cfg.max_ctx,
+        fp8,
+        true,
+        dep,
+    );
+    // The live rows' hidden states are quantized (FSQ); a text row's are not.
+    dep = linear(
+        &mut b,
+        h.act_fsq_in,
+        h.act_h,
+        "fsq_layer.in_proj",
+        batch,
+        cfg.fsq_dim,
+        lm_d,
+        dep,
+    );
+    dep = bf16_elem(
+        &mut b,
+        102,
+        [h.act_fsq_q, h.act_fsq_in, none, none, none, none],
+        batch,
+        cfg.fsq_dim,
+        0,
+        cfg.fsq_scale,
+        0.0,
+        Some(dep),
+    );
+    dep = linear(
+        &mut b,
+        h.st_out_lm,
+        h.act_fsq_q,
+        "fsq_layer.out_proj",
+        batch,
+        lm_d,
+        cfg.fsq_dim,
+        dep,
+    );
+    dep = elem(
+        &mut b,
+        114,
+        [h.act_h, h.st_out_lm, none, none, none, none],
+        batch,
+        lm_d,
+        dep,
+    );
+    dep = gather(&mut b, h.pf_packed_out_lm, dep);
+    let t = [h.act_cat, h.act_h, h.act_feat_emb, h.pf_amask, none, none];
+    dep = elem(&mut b, 112, t, rows, lm_d, dep);
+    dep = linear(
+        &mut b,
+        h.act_h,
+        h.act_cat,
+        "fusion_concat_proj",
+        rows,
+        lm_d,
+        2 * lm_d,
+        dep,
+    );
+    let res = &cfg.residual_lm;
+    dep = emit_causal_prefill(
+        &mut b,
+        "residual_lm",
+        res,
+        &h.res_kv,
+        h,
+        h.act_h,
+        rows,
+        cfg.max_ctx,
+        fp8,
+        true,
+        dep,
+    );
+    dep = elem(
+        &mut b,
+        114,
+        [h.st_out_res, h.act_h, none, none, none, none],
+        batch,
+        lm_d,
+        dep,
+    );
+    gather(&mut b, h.pf_packed_out_res, dep);
     *tensors = b.tensors();
     b.finish()
 }
@@ -2317,8 +2483,22 @@ pub fn lower_voxcpm2_with_fp8(
             batch,
             &dt_vals,
             fp8,
+            false,
         ));
         roles.insert(format!("step.b{batch}"), idx);
+        // The fused step up to its patch latent: the audio leaves before `step_tail.b{B}` runs
+        // the language models for the next patch.
+        roles.insert(format!("step_audio.b{batch}"), progs.len() as u32);
+        progs.push(emit_step_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            batch,
+            &dt_vals,
+            fp8,
+            true,
+        ));
         let h_idx = progs.len() as u32;
         progs.push(emit_step_head_prog(
             n_cu,
@@ -2348,6 +2528,21 @@ pub fn lower_voxcpm2_with_fp8(
             fp8,
         ));
         roles.insert(format!("step_tail.b{batch}"), t_idx);
+        for &rows in RIDE_ROWS {
+            roles.insert(
+                format!("step_tail_ride.b{batch}.r{rows}"),
+                progs.len() as u32,
+            );
+            progs.push(emit_step_tail_ride_prog(
+                n_cu,
+                &mut tensors,
+                &cfg,
+                &handles,
+                batch,
+                rows,
+                fp8,
+            ));
+        }
     }
 
     let parse_nk = |spec: &str, full: &str| -> Result<(usize, usize), String> {
