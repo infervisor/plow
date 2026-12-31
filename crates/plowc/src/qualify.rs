@@ -1574,6 +1574,28 @@ mod tests {
                 mutate_idx(1, "batch", json!(257)),
                 false,
             ),
+            (
+                "dec_self_attn fp8 out scales short (4*B instead of 4*B*QH)",
+                {
+                    let mut req = ed_req.clone();
+                    req["sites"][1]["io_bf16"] = json!(false);
+                    req["sites"][1]["in_f16"] = json!(true);
+                    req["sites"][1]["out_bytes"] = json!(16u64 * 8 * 128 + 4 * 16);
+                    req
+                },
+                false,
+            ),
+            (
+                "dec_self_attn fp8 out scales exact (4*B*QH)",
+                {
+                    let mut req = ed_req.clone();
+                    req["sites"][1]["io_bf16"] = json!(false);
+                    req["sites"][1]["in_f16"] = json!(true);
+                    req["sites"][1]["out_bytes"] = json!(16u64 * 8 * 128 + 4 * 16 * 8);
+                    req
+                },
+                true,
+            ),
         ];
         let ed_requests: Vec<_> = ed_cases
             .iter()

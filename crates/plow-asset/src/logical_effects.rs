@@ -184,12 +184,14 @@ pub(crate) fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
         }
         GroupedAttentionF32 if d.i[4] == SPEECH_ENCDEC_OP_DEC_SELF_ATTN => {
             let fused = (d.i[5] & SPEECH_ENCDEC_FLAG_FUSED_QKV) != 0;
-            let missing = if fused {
+            let bf16 = (d.i[5] & packet::dev::SPEECH_ENCDEC_FLAG_BF16) != 0;
+            let missing_base = if fused {
                 [d.t[0], d.t[1], d.t[4], d.t[7]].contains(&TENSOR_NONE16)
             } else {
                 [d.t[0], d.t[1], d.t[2], d.t[3], d.t[4], d.t[7]].contains(&TENSOR_NONE16)
             };
-            if missing {
+            let missing_norms = !bf16 && [d.t[5], d.t[6]].contains(&TENSOR_NONE16);
+            if missing_base || missing_norms {
                 return Err("encdec decoder self-attn missing required operand".into());
             }
             Ok(&[0, 4])

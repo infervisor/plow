@@ -206,13 +206,14 @@ theorem bf16_fused_ln_in_bounds (s : Bf16FusedLnSite) (h : s.Contract) (r k n : 
 /-- The inline BF16 fused LayerNorm GEMM equals a materialized BF16-rounded `LayerNormF32`
     followed by the GEMM, for every accepted site. -/
 theorem bf16_fused_ln_site_eq {α β : Type} (A : Arith α) (s : Bf16FusedLnSite) (_h : s.Contract)
-    (rowStats : (Nat → α) → α × α) (x : Nat → Nat → α) (gamma beta : Nat → Option α)
+    (stats fusedStats : Nat → α × α) (x : Nat → Nat → α) (gamma beta : Nat → Option α)
+    (hstats : ∀ r, r < s.m → fusedStats r = stats r)
     (gemm : (Nat → Nat → α) → Nat → β)
     (hlocal : ∀ a a' : Nat → Nat → α,
       (∀ r k, r < s.m → a r k = a' r k) → ∀ n, gemm a n = gemm a' n) :
-    ∀ n, gemm (bf16FusedLnA A rowStats x gamma beta) n
-      = gemm (fun r k => layerNorm A (fun r => rowStats (x r)) true x gamma beta r k) n :=
-  bf16_fused_ln_gemm_eq A rowStats x gamma beta s.m gemm hlocal
+    ∀ n, gemm (bf16FusedLnA A fusedStats x gamma beta) n
+      = gemm (fun r k => layerNorm A stats true x gamma beta r k) n :=
+  bf16_fused_ln_gemm_eq A stats fusedStats x gamma beta s.m hstats gemm hlocal
 
 /-! ## Ragged multi-token decoder self-attention (`SPEECH_ENCDEC_OP_DEC_SELF_ATTN`) -/
 
@@ -246,7 +247,7 @@ def DecSelfAttnSite.qRowElems (s : DecSelfAttnSite) : Nat :=
 
 def DecSelfAttnSite.outMinBytes (s : DecSelfAttnSite) : Nat :=
   if s.ioBf16 then 2 * (s.batch * s.qHeads * s.headDim)
-  else s.batch * s.qHeads * s.headDim + 4 * s.batch
+  else s.batch * s.qHeads * s.headDim + 4 * (s.batch * s.qHeads)
 
 def DecSelfAttnSite.Contract (s : DecSelfAttnSite) : Prop :=
   0 < s.batch ∧ s.batch ≤ s.maxSlots ∧ 0 < s.maxSlots ∧

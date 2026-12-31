@@ -550,6 +550,7 @@ struct AsrQueueState {
     cap: usize,
     senders: usize,
     rx_closed: bool,
+    closed: bool,
 }
 
 struct AsrQueueInner {
@@ -581,7 +582,7 @@ impl Drop for AsrQueueTx {
 impl AsrQueueTx {
     fn try_send(&self, job: AsrJob) -> Result<(), SubmitError> {
         let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.rx_closed {
+        if g.rx_closed || g.closed {
             return Err(SubmitError::Closed);
         }
         if g.buf.len() >= g.cap {
@@ -592,12 +593,15 @@ impl AsrQueueTx {
         Ok(())
     }
 
+    fn close(&self) {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        self.0.cvar.notify_all();
+    }
+
     fn is_closed(&self) -> bool {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rx_closed
+        let g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.rx_closed || g.closed
     }
 }
 
@@ -624,7 +628,7 @@ impl AsrQueueRx {
             if let Some(job) = g.buf.pop_front() {
                 return RecvEvent::Job(job);
             }
-            if g.senders == 0 {
+            if g.senders == 0 || g.closed {
                 return RecvEvent::Disconnected;
             }
             match deadline {
@@ -664,6 +668,7 @@ fn asr_queue(cap: usize) -> (AsrQueueTx, AsrQueueRx) {
             cap: cap.max(1),
             senders: 1,
             rx_closed: false,
+            closed: false,
         }),
         cvar: std::sync::Condvar::new(),
     });
@@ -1991,10 +1996,12 @@ pub fn host_packet_model(
     );
 }
 
-/// Stop a hosted packet ASR model, join its worker thread so GPU memory is freed before returning,
-/// and optionally forget its reload spec (`deregister`). Returns `(stop_ms, unload_ms)`.
+/// Stop a hosted packet ASR model, wait up to `drain_timeout_ms` for in-flight requests/sessions,
+/// close the queue so leaked WS sessions cannot block unload, join its worker thread so GPU memory
+/// is freed before returning, and optionally forget its reload spec (`deregister`).
+/// Returns `(stop_ms, unload_ms)`.
 #[cfg(feature = "cuda")]
-pub fn unhost_packet_model(name: &str, deregister: bool) -> (f64, f64) {
+pub fn unhost_packet_model(name: &str, deregister: bool, drain_timeout_ms: u64) -> (f64, f64) {
     let t0 = Instant::now();
     let hosted = packet_models().write().remove(name);
     if deregister {
@@ -2003,6 +2010,18 @@ pub fn unhost_packet_model(name: &str, deregister: bool) -> (f64, f64) {
     let Some(mut hosted) = hosted else {
         return (0.0, 0.0);
     };
+    let deadline = Instant::now() + Duration::from_millis(drain_timeout_ms);
+    while Instant::now() < deadline {
+        let asr = &hosted.mux.metrics.serving.asr;
+        if asr.queued.load(Ordering::Relaxed) == 0
+            && asr.running.load(Ordering::Relaxed) == 0
+            && asr.active_sessions.load(Ordering::Relaxed) == 0
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    hosted.mux.tx.close();
     let stop_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     drop(hosted.mux);

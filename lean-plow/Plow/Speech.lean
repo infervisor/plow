@@ -126,23 +126,26 @@ theorem conv_row_scale_residual_eq {α : Type} (A : Arith α)
 /-! ## Inline BF16 fused LayerNorm GEMM (`sp_bf16_fused_ln_gemm_ada`) -/
 
 /-- The GEMM's A operand under inline fused LayerNorm (`SPEECH_GEMM_PATH_FUSED_LN`):
-    each FP32 row `x r` is normalized with `rowStats (x r)` and rounded to BF16 in SMEM
+    each FP32 row `x r` is normalized with `fusedStats r` and rounded to BF16 in SMEM
     before feeding the BF16 GEMM without materializing an intermediate buffer. -/
-def bf16FusedLnA {α : Type} (A : Arith α) (rowStats : (Nat → α) → α × α)
+def bf16FusedLnA {α : Type} (A : Arith α) (fusedStats : Nat → α × α)
     (x : Nat → Nat → α) (gamma beta : Nat → Option α) (r k : Nat) : α :=
-  lnValue A true (x r k) (rowStats (x r)).1 (rowStats (x r)).2 (gamma k) (beta k)
+  lnValue A true (x r k) (fusedStats r).1 (fusedStats r).2 (gamma k) (beta k)
 
-/-- Any GEMM that reads A only through its elements gives the same output for inline
-    BF16 fused LayerNorm and for a materialized BF16-rounded `LayerNormF32` output. -/
+/-- When the inline SMEM statistics (`fusedStats r`) agree with `LayerNormF32`'s row
+    statistics (`stats r`) on every row `r < M`, any GEMM that reads A only through its
+    elements gives the same output for inline BF16 fused LayerNorm and for a materialized
+    BF16-rounded `LayerNormF32` output. -/
 theorem bf16_fused_ln_gemm_eq {α β : Type} (A : Arith α)
-    (rowStats : (Nat → α) → α × α)
+    (stats fusedStats : Nat → α × α)
     (x : Nat → Nat → α) (gamma beta : Nat → Option α) (M : Nat)
+    (hstats : ∀ r, r < M → fusedStats r = stats r)
     (gemm : (Nat → Nat → α) → Nat → β)
     (hlocal : ∀ a a' : Nat → Nat → α,
       (∀ r k, r < M → a r k = a' r k) → ∀ n, gemm a n = gemm a' n) :
-    ∀ n, gemm (bf16FusedLnA A rowStats x gamma beta) n
-      = gemm (fun r k => layerNorm A (fun r => rowStats (x r)) true x gamma beta r k) n :=
-  hlocal _ _ (fun _ _ _ => rfl)
+    ∀ n, gemm (bf16FusedLnA A fusedStats x gamma beta) n
+      = gemm (fun r k => layerNorm A stats true x gamma beta r k) n :=
+  hlocal _ _ (fun r k hr => by simp [bf16FusedLnA, layerNorm, hstats r hr])
 
 /-! ## Ragged multi-token decoder self-attention (`sp_encdec_dec_self_attn_ada`) -/
 

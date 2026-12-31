@@ -477,9 +477,12 @@ async fn generate(
     }
 }
 
+const MAX_QUEUED_SEGMENTS: usize = 256;
+
 struct Context {
     generation: u64,
     buffer: String,
+    queued: std::collections::VecDeque<String>,
     pending: usize,
     started: Option<Instant>,
     first: bool,
@@ -516,6 +519,21 @@ fn sentence_end(text: &str) -> Option<usize> {
 }
 
 impl Context {
+    fn pump(&mut self) -> Result<(), String> {
+        while let Some(seg) = self.queued.front() {
+            match self.queue.try_send(seg.clone()) {
+                Ok(()) => {
+                    self.queued.pop_front();
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err("speech worker closed".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn push(&mut self, text: &str, flush: bool) -> Result<(), String> {
         if !text.trim().is_empty() {
             self.started.get_or_insert_with(Instant::now);
@@ -540,15 +558,16 @@ impl Context {
             let text = self.buffer[..end].trim();
             if !text.is_empty() {
                 for segment in super::segments(text, 200) {
-                    self.queue
-                        .try_send(segment.to_owned())
-                        .map_err(|_| "too many queued segments")?;
+                    if self.queued.len() >= MAX_QUEUED_SEGMENTS {
+                        return Err("too many queued segments".into());
+                    }
+                    self.queued.push_back(segment.to_owned());
                     self.pending += 1;
                 }
             }
             self.buffer.drain(..end);
         }
-        Ok(())
+        self.pump()
     }
 }
 
@@ -610,6 +629,9 @@ async fn session(
                     }
                     Ok(None) => {
                         ctx.pending -= 1;
+                        if let Err(e) = ctx.pump() {
+                            return policy(&e);
+                        }
                         if ctx.ending && ctx.pending == 0 {
                             send(socket, json!({"isFinal":true}), id, multi).await;
                             return normal();
@@ -667,6 +689,7 @@ async fn session(
                         Context {
                             generation,
                             buffer: String::new(),
+                            queued: std::collections::VecDeque::new(),
                             pending: 0,
                             started: None,
                             first: false,
@@ -816,6 +839,7 @@ mod tests {
         let mut ctx = Context {
             generation: 1,
             buffer: String::new(),
+            queued: std::collections::VecDeque::new(),
             pending: 0,
             started: None,
             first: false,

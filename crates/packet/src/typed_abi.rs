@@ -881,6 +881,7 @@ pub struct SpeechEncDecOpArgs {
 impl SpeechEncDecOpArgs {
     pub fn validate(&self) -> Result<(), &'static str> {
         let fused = (self.flags & SPEECH_ENCDEC_FLAG_FUSED_QKV) != 0;
+        let bf16 = (self.flags & crate::dev::SPEECH_ENCDEC_FLAG_BF16) != 0;
         let ok = match self.subop {
             SpeechEncDecSubOp::EncBidirAttnTc | SpeechEncDecSubOp::SubPackFp8 => {
                 !self.t[..3].contains(&TENSOR_NONE)
@@ -888,21 +889,27 @@ impl SpeechEncDecOpArgs {
             SpeechEncDecSubOp::EncRelBidirAttnTc => !self.t[..6].contains(&TENSOR_NONE),
             SpeechEncDecSubOp::CrossKvPack if fused => {
                 ![self.t[0], self.t[1], self.t[4]].contains(&TENSOR_NONE)
+                    && (bf16 || self.t[3] != TENSOR_NONE)
             }
             SpeechEncDecSubOp::DecSelfAttn if fused => {
                 ![self.t[0], self.t[1], self.t[4], self.t[7]].contains(&TENSOR_NONE)
+                    && (bf16 || ![self.t[5], self.t[6]].contains(&TENSOR_NONE))
             }
             SpeechEncDecSubOp::DecCrossAttn => {
                 ![self.t[0], self.t[1], self.t[2], self.t[4]].contains(&TENSOR_NONE)
+                    && (bf16 || self.t[3] != TENSOR_NONE)
             }
             SpeechEncDecSubOp::EncQkNormRope
             | SpeechEncDecSubOp::EncBidirAttn
             | SpeechEncDecSubOp::EncQkvNormRopeF16
             | SpeechEncDecSubOp::CrossKvPack => !self.t[..5].contains(&TENSOR_NONE),
-            SpeechEncDecSubOp::DecSelfAttn => ![
-                self.t[0], self.t[1], self.t[2], self.t[3], self.t[4], self.t[7],
-            ]
-            .contains(&TENSOR_NONE),
+            SpeechEncDecSubOp::DecSelfAttn => {
+                ![
+                    self.t[0], self.t[1], self.t[2], self.t[3], self.t[4], self.t[7],
+                ]
+                .contains(&TENSOR_NONE)
+                    && (bf16 || ![self.t[5], self.t[6]].contains(&TENSOR_NONE))
+            }
         };
         if !ok {
             return Err("SpeechEncDecOpArgs missing required tensor operand");
@@ -1648,8 +1655,38 @@ pub struct SpeechQ8GemmFusedLnArgs {
 }
 
 impl SpeechQ8GemmFusedLnArgs {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        use crate::dev::{
+            SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16,
+            SPEECH_GEMM_PATH_FUSED_LN,
+        };
+        if [self.out, self.x, self.weight, self.ln_gamma, self.ln_beta].contains(&TENSOR_NONE) {
+            return Err("SpeechQ8GemmFusedLnArgs missing required tensor operand");
+        }
+        if self.out == self.x {
+            return Err("SpeechQ8GemmFusedLnArgs output must not alias input");
+        }
+        if (self.path & SPEECH_GEMM_PATH_BF16) == 0 {
+            return Err("SpeechQ8GemmFusedLnArgs requires SPEECH_GEMM_PATH_BF16");
+        }
+        let allowed = SPEECH_GEMM_PATH_BF16 | SPEECH_GEMM_PATH_ACT_OUT | SPEECH_GEMM_PATH_FUSED_LN;
+        if (self.path & !allowed) != 0 || (self.path & SPEECH_GEMM_PATH_ACT_IN) != 0 {
+            return Err("SpeechQ8GemmFusedLnArgs unsupported path flag");
+        }
+        if self.k != 1024
+            || !(1..=16).contains(&self.m)
+            || self.n < 2
+            || (self.n & 1) != 0
+            || self.activation == 3
+        {
+            return Err("SpeechQ8GemmFusedLnArgs geometry outside fused BF16 LN kernel contract");
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn apply(&self, inst: &mut DevInst) {
+        self.validate().expect("valid SpeechQ8GemmFusedLnArgs");
         inst.op = DevOp::Q8GemmF32 as u16;
         inst.t[0] = self.out;
         inst.t[1] = self.x;

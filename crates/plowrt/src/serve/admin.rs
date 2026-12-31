@@ -976,8 +976,9 @@ async fn unload_locked(state: &Arc<AppState>, req: UnloadRequest) -> Response {
             .map(|(f, _)| f);
         let name = req.model.clone();
         let dereg = req.deregister;
+        let drain_ms = unload_drain(req.drain_timeout_ms).map_or(0, |d| d.as_millis() as u64);
         let (stop_ms, unload_ms) = match tokio::task::spawn_blocking(move || {
-            crate::asr::serving::unhost_packet_model(&name, dereg)
+            crate::asr::serving::unhost_packet_model(&name, dereg, drain_ms)
         })
         .await
         {
@@ -2084,8 +2085,8 @@ mod tests {
         assert!(!state.is_standby(&m2));
 
         // Clean up global static entries so other tests don't see them.
-        crate::asr::serving::unhost_packet_model(&m1, true);
-        crate::asr::serving::unhost_packet_model(&m2, true);
+        crate::asr::serving::unhost_packet_model(&m1, true, 0);
+        crate::asr::serving::unhost_packet_model(&m2, true, 0);
     }
 
     #[cfg(feature = "cuda")]

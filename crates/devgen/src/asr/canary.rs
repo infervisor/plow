@@ -592,10 +592,6 @@ pub fn compile_canary_model(
             "model.encoder.layers.0.feed_forward1.linear1.weight",
         ),
         (
-            crate::rewrite_lower::Lowering::AddNorm,
-            "model.encoder.layers.0.norm_self_att.weight",
-        ),
-        (
             crate::rewrite_lower::Lowering::ConvOutputAct,
             "model.encoder.layers.0.conv.depthwise_conv.weight",
         ),
@@ -1359,6 +1355,10 @@ pub fn compile_canary_model(
             enc_eps,
         );
 
+        // Roofline: encoder rungs (M >= 64) are compute-bound on Hopper WGMMA (up to 397 TFLOP/s),
+        // while standalone BF16 LayerNorm is <1% of step time; keeping residual fold in the GEMM
+        // epilogue and standalone LN lets every encoder linear hit WGMMA. Memory-bound decoder
+        // rungs (M <= 16) lower FusedLayerNormLinearBias[Act] via `SpeechQ8GemmFusedLnArgs`.
         for (l_idx, lw) in enc_layers.iter().enumerate() {
             // FFN1 (0.5x residual): linear1 + SiLU -> BF16 -> linear2 (+0.5 res)
             d = emit_bf16_gemm(

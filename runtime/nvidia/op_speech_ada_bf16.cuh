@@ -2045,6 +2045,10 @@ static __device__ __forceinline__ bool sp_wg_bf16_gemm(
     const unsigned path = in->i[7];
     if (!(path & PLOW_SPEECH_GEMM_PATH_BF16)) return false;
     if (!(path & PLOW_SPEECH_GEMM_PATH_ACT_IN)) return false;
+    if (path & ~(PLOW_SPEECH_GEMM_PATH_BF16 | PLOW_SPEECH_GEMM_PATH_ACT_IN |
+                 PLOW_SPEECH_GEMM_PATH_ACT_OUT)) {
+        return false;
+    }
     const unsigned M = in->i[0], N = in->i[1], K = in->i[2], act = in->i[3], a_row0 = in->i[4];
     const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
     const bool out_f16 = (path & PLOW_SPEECH_GEMM_PATH_OUT_F16) != 0u;
