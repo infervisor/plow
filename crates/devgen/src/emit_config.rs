@@ -483,7 +483,8 @@ pub struct EmitConfig {
 
     /// Wgmma convs (flags bit 17) of at least this many million MACs take their own segment, which
     /// plowrt runs on the conv-only `_speechconv` object (its own registers and ping-pong
-    /// warpgroups). Same bits; smaller convs lose to the extra launches.
+    /// warpgroups). Same bits; smaller convs lose to the extra launches. On sm_89 (VoxCPM2's
+    /// AudioVAE) any value isolates the tiled depthwise convs for their direct entry instead.
     #[arg(long, env = "PLOW_EMIT_CODEC_CONV_OBJECT")]
     pub codec_conv_object: Option<u32>,
 

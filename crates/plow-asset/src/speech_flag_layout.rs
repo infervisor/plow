@@ -300,6 +300,8 @@ pub enum SpeechNode {
     RmsNorm { rows: u32 },
     /// BF16 bidirectional attention of `groups` (sequence, KV head) pairs.
     BidirAttention { groups: u32 },
+    /// Tiled depthwise Conv1d: `tiles` of `smem` bytes of shared memory each.
+    Depthwise { tiles: u32, smem: u32 },
 }
 
 pub fn speech_node(d: &DevInst64) -> Option<SpeechNode> {
@@ -309,6 +311,20 @@ pub fn speech_node(d: &DevInst64) -> Option<SpeechNode> {
     } else if d.op == DevOp::AttentionF32 as u16 && d.i[7] == VOX && d.i[6] == 0x201 {
         Some(SpeechNode::BidirAttention {
             groups: d.i[0] * d.i[4],
+        })
+    } else if d.op == DevOp::Conv1dF32 as u16 && d.i[7] > 1 && d.i[7] == d.i[2] && d.i[2] == d.i[3]
+    {
+        // `sp_conv1d_depthwise`: 64 x 64 tiles, 128 rows x 32 channels at 32 channels.
+        let [batch, rows, _, channels, kernel, stride, dilation, _] = d.i;
+        let dilation = dilation & 0x7fff_ffff;
+        let (tr, tc) = if channels == 32 { (128, 32) } else { (64, 64) };
+        let window = (tr - 1) * stride + dilation * (kernel - 1) + 1;
+        let out_rows = rows
+            .saturating_sub(dilation * (kernel - 1))
+            .div_ceil(stride.max(1));
+        Some(SpeechNode::Depthwise {
+            tiles: batch * out_rows.div_ceil(tr) * channels.div_ceil(tc),
+            smem: (window + kernel) * tc * 4,
         })
     } else {
         None

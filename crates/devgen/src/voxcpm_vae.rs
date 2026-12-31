@@ -164,6 +164,14 @@ pub fn lower_voxcpm_audiovae(
     lower_voxcpm_audiovae_with_sites(dir, n_cu, target, crate::whole_graph_audio_sites().0)
 }
 
+/// The convs with a direct kernel entry, on the part that has one, when the recipe asks for them.
+fn isolate_direct_convs(p: &mut StageProgram) {
+    let ada = p.target() == packet::devbuild::gpu_fingerprint("sm_89");
+    if ada && crate::emit_config::active().codec_conv_object.is_some() {
+        p.isolate_depthwise();
+    }
+}
+
 pub fn lower_voxcpm_audiovae_with_sites(
     dir: &std::path::Path,
     n_cu: u32,
@@ -657,6 +665,7 @@ fn emit_step_program(
     let done = fused_conv(&mut p, fuse, None, z.output, z.done, c_out)?;
     debug_assert_eq!(done.output, pcm);
     let _ = done;
+    isolate_direct_convs(&mut p);
     Ok(p.finish(0))
 }
 
@@ -875,6 +884,7 @@ fn emit_encode_program(
     let done = fused_conv(&mut p, fuse, None, z.output, z.done, c_mu)?;
     debug_assert_eq!(done.output, eio.latent);
     let _ = done;
+    isolate_direct_convs(&mut p);
     Ok(p.finish(0))
 }
 

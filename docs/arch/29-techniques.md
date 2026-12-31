@@ -817,6 +817,14 @@ Packet ABI: `segment_roles.json` roles `CUBLASLT` (5), `MOE_PREFILL_CUBLASLT` (1
 (12.0 BF16, 12.9 FP8, 13.4 grouped).
 Kernels and objects: `crates/plowrt/src/device/cuda/lt.rs` (library binding, load-time algorithm
 selection, `PLOW_LT_ALGOS` table), `moe_lt_sm90.cu` glue.
+Speech packets (`dense_cublaslt::apply_speech`) mark BF16 `Q8GemmF32` with the same `CUBLASLT` role
+where the shape measured faster (`segment_roles::cublaslt_speech_bf16`); the packet runtime
+(`exec/gpu/packet_exec.rs`) follows it, runs a gated MLP as one `[gate | up]` multiply and
+`speech_glu_node`, and launches the RMSNorm and short attention between two library segments from
+direct kernel entries. Their plans are *exact* (`Lt::plan_exact`): the tuner keeps only algorithms
+that land on the FP64 product up to final rounding, because the heuristic also offers
+split ones that round partial sums to BF16 and make a row's result depend on the launch's width.
+They are timed under sustained load, at the clock a power-capped part serves at.
 Status: CUDA only.
 
 ### N-concatenated projections (derived weights)

@@ -9038,6 +9038,16 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
     }
 }
 
+#if PLOW_NV_SPEECH && defined(PLOW_NV_ADA) && (PLOW_SPEECH_CONV_ARMS & 0x2ull)
+/* Direct entry of the tiled depthwise conv: the interpreter's body, so the same bits. A tile claims
+ * its own window of shared memory, not the interpreter's whole arena, so several blocks share an SM
+ * and cover each other's memory latency. */
+extern "C" __global__ void __launch_bounds__(256) speech_depthwise_node(const PlowDevInst* in, void* const* T) {
+    SpConvArgs a;
+    if (!sp_conv_args(in, T, false, a) || !sp_conv1d_depthwise(a, blockIdx.x, gridDim.x, sp_smem)) __trap();
+}
+#endif
+
 /* ---- AttentionF32 (203): fp32 flash attention. Optional key prefix (t6, t7, i7): item b's keys
  * are rows [0, i7) of prefix block t7[b] (t6 is [blocks][i7][K | V], 2 * heads * hw wide) followed
  * by its kv_rows own rows; key lengths count both. No bias or causal mask with a prefix.

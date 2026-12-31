@@ -1619,6 +1619,25 @@ impl StageProgram {
     }
 
     /// Append the program to the prefix; `tag` is its `prog_t` entry.
+    /// The compile target's fingerprint.
+    pub fn target(&self) -> u32 {
+        self.prefix.model.target
+    }
+
+    /// Each tiled depthwise conv in its own segment, where plowrt launches its direct entry with
+    /// the shared memory of its own tile ([`speech_node`]). Same bits on an object without one.
+    ///
+    /// [`speech_node`]: plow_asset::speech_flag_layout::speech_node
+    pub fn isolate_depthwise(&mut self) {
+        use plow_asset::speech_flag_layout::{speech_node, SpeechNode};
+        self.builder.isolate_where(|inst| {
+            matches!(
+                speech_node(&inst.pack()),
+                Some(SpeechNode::Depthwise { .. })
+            )
+        });
+    }
+
     pub fn finish(mut self, tag: u32) -> PacketPrefix {
         let program = self.prefix.model.progs.len();
         self.prefix.model.tensors = self.builder.tensors();

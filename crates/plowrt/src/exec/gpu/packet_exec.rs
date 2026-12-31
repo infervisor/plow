@@ -1619,7 +1619,7 @@ impl CudaPacketRuntime {
         use plow_asset::speech_flag_layout::library_gemm;
         let metadata = packet::devbuild::SECT_METADATA;
         let Some(bytes) = blob.section_data_named(raw, metadata, SECTION) else {
-            return Ok(());
+            return self.route_direct(blob);
         };
         let roles = SegmentRoles::from_bytes(bytes).map_err(RuntimeError::Rejected)?;
         let reject = |index: usize, what: &str| {
@@ -1718,7 +1718,7 @@ impl CudaPacketRuntime {
                 let plan = match plans.get(&shape) {
                     Some(plan) => Arc::clone(plan),
                     None => {
-                        let plan = lt.plan(gemm.m, gemm.n, gemm.k, w, None, &[], &[])?;
+                        let plan = lt.plan_exact(gemm.m, gemm.n, gemm.k, w)?;
                         plans.insert(shape, Arc::clone(&plan));
                         plan
                     }
@@ -1749,6 +1749,28 @@ impl CudaPacketRuntime {
         self.be.stream_synchronize(&self.stream)
     }
 
+    /// Direct kernel entries for the one-op segments of a packet without library segments.
+    fn route_direct(&mut self, blob: &DevBlob) -> Result<()> {
+        for (index, p) in blob
+            .progs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.gq_seg_ofs.len() > 2)
+        {
+            let mut routed = vec![None; p.gq_seg_ofs.len() - 1];
+            self.route_nodes(p, index, &mut routed)?;
+            if routed.iter().any(Option::is_some) {
+                let waits = super::cublaslt::ordered_waits_for(p, &routed, &[])?;
+                self.be.upload(
+                    &self.programs[index]._tables[WAITS_TABLE],
+                    0,
+                    pod_bytes(&waits),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Gives each one-op segment left to the interpreter between `routed` library segments of
     /// program `index` its direct kernel entry, when the object has one, and names it in `routed`.
     fn route_nodes(
@@ -1761,13 +1783,15 @@ impl CudaPacketRuntime {
         // Q, K and V of one attention group (`sp_ada_bf16_gqa_bidir`): ten 16 x 136 BF16 tiles.
         const ATTENTION_SMEM: u32 = 10 * 16 * 136 * 2;
         let entry = |name| self.be.get_function(&self.module, name).ok();
-        let (Some(norm), Some(attention)) = (
-            entry("speech_rmsnorm_node"),
-            entry("speech_bidir_attention_node"),
-        ) else {
-            return Ok(());
-        };
-        self.be.set_max_dynamic_smem(attention, ATTENTION_SMEM)?;
+        let norm = entry("speech_rmsnorm_node");
+        let attention = entry("speech_bidir_attention_node");
+        let depthwise = entry("speech_depthwise_node");
+        if let Some(f) = attention {
+            self.be.set_max_dynamic_smem(f, ATTENTION_SMEM)?;
+        }
+        if let Some(f) = depthwise {
+            self.be.set_max_dynamic_smem(f, self.smem)?;
+        }
         let sms = self.be.sm_count();
         for (seg, slot) in routed.iter_mut().enumerate().filter(|(_, s)| s.is_none()) {
             let entries = &p.gq_stream[p.gq_seg_ofs[seg] as usize..p.gq_seg_ofs[seg + 1] as usize];
@@ -1781,13 +1805,20 @@ impl CudaPacketRuntime {
                 // A warp takes a row; two blocks an SM hold the rows of 32 streams.
                 Some(SpeechNode::RmsNorm { rows }) => (norm, rows.div_ceil(BLOCK / 32), 0),
                 Some(SpeechNode::BidirAttention { groups }) => (attention, groups, ATTENTION_SMEM),
+                Some(SpeechNode::Depthwise { tiles, smem }) => (depthwise, tiles, smem),
                 None => continue,
             };
+            let Some(function) = function else {
+                continue;
+            };
+            // Two blocks an SM cover each other's memory latency; a third only adds pressure
+            // (depthwise convs of 16 streams on an L4: 1.55, 1.12 and 1.29 ms with 1, 2 and 3).
+            let blocks = sms * 2.min(self.smem / smem.max(1)).max(1);
             let size = std::mem::size_of::<packet::dev::DevInst64>() as u64;
             self.programs[index].node_segments[seg] = Some(NodeSegment {
                 function,
                 inst: self.programs[index].kernarg.insts + u64::from(inst) * size,
-                grid: grid.clamp(1, 2 * sms),
+                grid: grid.clamp(1, blocks),
                 smem,
             });
             *slot = Some(inst as usize);

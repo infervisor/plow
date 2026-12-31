@@ -103,6 +103,9 @@ PLOW_EMIT_REWRITE = "1"
 # step_tail b1 17.96 -> 16.77, b16 21.89 -> 19.29, b32 24.53 -> 21.76; packed prefill t64
 # 19.47 -> 17.95, t256 32.79 -> 23.39.
 PLOW_EMIT_DECODE_CUBLASLT = "1"
+# AudioVAE depthwise convs launch two blocks an SM instead of one: 2.07 -> 1.12 ms of a 16-stream
+# decode's 7.4 ms.
+PLOW_EMIT_CODEC_CONV_OBJECT = "0"
 PLOW_TTS_CODEC_DIR = "{out}/prep/audiovae"
 
 [bench]
