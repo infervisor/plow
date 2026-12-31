@@ -14,59 +14,14 @@ use packet::dev::{
     SPEECH_GEMM_PATH_BF16, SPEECH_LN_OUT_BF16, TENSOR_NONE,
 };
 use packet::devbuild::{Builder, Model, SectionData};
-use plow_asset::packet_pipeline::{
-    PacketPipeline, PacketPipelines, PipelineDType, PipelineTensor, SECTION, VERSION,
-};
-use plow_asset::packet_weights::{
-    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightDType, WeightSource, WeightTransform,
-    SECTION as PACKET_WEIGHTS_SECTION, VERSION as PACKET_WEIGHTS_VERSION,
-};
 
+use super::encdec_common::{
+    build_encdec_metadata_sections, sub_out_len, EncDecMetadataSpec, EncDecTensorHandles,
+    WeightBinder, BN_EPS, DEC_RUNGS, ENC_RUNGS, MAX_DEC_PER_SLOT, MAX_ENC_PER_SLOT, MAX_ENC_ROWS,
+    MAX_SLOTS, MAX_SUB_BATCH, SUB_RUNGS,
+};
 use crate::checkpoint::TensorReader;
-
-const BN_EPS: f64 = 1e-5;
-const MAX_SLOTS: u32 = 256;
-const MAX_ENC_PER_SLOT: u32 = 384;
-const MAX_DEC_PER_SLOT: u32 = 256;
-const MAX_ENC_ROWS: u32 = 4096;
-const MAX_SUB_BATCH: u32 = 16;
-
-const SUB_RUNGS: &[(u32, u32)] = &[
-    (1, 256),
-    (1, 512),
-    (1, 1024),
-    (1, 1536),
-    (1, 2048),
-    (1, 3584),
-    (4, 512),
-    (4, 1024),
-    (4, 1536),
-    (16, 512),
-    (16, 1024),
-    (16, 1536),
-];
-
-const ENC_RUNGS: &[u32] = &[
-    64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
-];
-
-const DEC_RUNGS: &[u32] = &[1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256];
-
-fn sub_out_len(mel_frames: u32) -> u32 {
-    let t1 = (mel_frames + 1) / 2;
-    let t2 = (t1 + 1) / 2;
-    (t2 + 1) / 2
-}
-
-fn f32_to_bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
-        return ((bits >> 16) as u16) | 0x0040;
-    }
-    let lsb = (bits >> 16) & 1;
-    let rounded = bits.wrapping_add(0x7fff + lsb);
-    (rounded >> 16) as u16
-}
+use crate::speech_common::f32_to_bf16_bits;
 
 /// Exact Slaney mel filterbank `[n_mels, n_fft/2 + 1]` matching `ParakeetFeatureExtractor`.
 fn build_slaney_mel_filterbank(n_mels: usize, n_fft: usize, sr: f64) -> Vec<u8> {
@@ -162,120 +117,6 @@ fn build_dec_sin_pos_bf16(max_dec: u32, dim: u32) -> Vec<u8> {
         }
     }
     out
-}
-
-struct WeightBinder<'a> {
-    reader: &'a TensorReader,
-    bindings: Vec<WeightBinding>,
-}
-
-impl<'a> WeightBinder<'a> {
-    fn check_elems(&self, name: &str, expected: usize) -> Result<WeightSource, String> {
-        let got = self.reader.elem_count(name)?;
-        if got != expected {
-            return Err(format!("{name}: expected {expected} elems, got {got}"));
-        }
-        self.reader.weight_source(name)
-    }
-
-    fn bind_raw(
-        &mut self,
-        b: &mut Builder,
-        tensor: String,
-        bytes: u64,
-        sources: Vec<WeightSource>,
-        transform: WeightTransform,
-    ) -> u32 {
-        let handle = b.tensor(&tensor, bytes);
-        self.bindings.push(WeightBinding {
-            tensor,
-            sources,
-            transform,
-        });
-        handle
-    }
-
-    fn bind_bf16_rows(
-        &mut self,
-        b: &mut Builder,
-        tensor: String,
-        entries: &[(&str, usize)],
-        n: usize,
-        k: usize,
-    ) -> Result<u32, String> {
-        let mut sources = Vec::with_capacity(entries.len());
-        let mut all_bf16 = true;
-        let mut total_rows = 0usize;
-        for &(name, rows) in entries {
-            let src = self.check_elems(name, rows * k)?;
-            all_bf16 &= src.dtype == WeightDType::Bf16;
-            sources.push(src);
-            total_rows += rows;
-        }
-        if total_rows != n {
-            return Err(format!("{tensor}: row sum {total_rows} != expected {n}"));
-        }
-        let transform = if all_bf16 && sources.len() == 1 {
-            WeightTransform::Raw
-        } else if all_bf16 {
-            WeightTransform::Concat
-        } else {
-            WeightTransform::Bf16
-        };
-        Ok(self.bind_raw(b, tensor, (n as u64) * (k as u64) * 2, sources, transform))
-    }
-
-    fn bind_f32(&mut self, b: &mut Builder, name: &str, len: usize) -> Result<u32, String> {
-        let src = self.check_elems(name, len)?;
-        let transform = match src.dtype {
-            WeightDType::F32 => WeightTransform::Raw,
-            WeightDType::Bf16 => WeightTransform::WidenBf16ToF32,
-            _ => WeightTransform::F32,
-        };
-        Ok(self.bind_raw(b, name.to_string(), (len as u64) * 4, vec![src], transform))
-    }
-
-    fn bind_f32_concat(
-        &mut self,
-        b: &mut Builder,
-        tensor: String,
-        entries: &[(&str, usize)],
-    ) -> Result<u32, String> {
-        let mut sources = Vec::with_capacity(entries.len());
-        let mut total = 0usize;
-        let mut all_f32 = true;
-        let mut all_bf16 = true;
-        for &(name, len) in entries {
-            let src = self.check_elems(name, len)?;
-            all_f32 &= src.dtype == WeightDType::F32;
-            all_bf16 &= src.dtype == WeightDType::Bf16;
-            sources.push(src);
-            total += len;
-        }
-        let transform = if all_f32 {
-            WeightTransform::Concat
-        } else if all_bf16 {
-            WeightTransform::WidenBf16ToF32
-        } else {
-            WeightTransform::F32
-        };
-        Ok(self.bind_raw(b, tensor, (total as u64) * 4, sources, transform))
-    }
-
-    fn bind_f16(&mut self, b: &mut Builder, name: &str, len: usize) -> Result<u32, String> {
-        let src = self.check_elems(name, len)?;
-        let transform = match src.dtype {
-            WeightDType::F16 => WeightTransform::Raw,
-            _ => WeightTransform::F16,
-        };
-        Ok(self.bind_raw(
-            b,
-            format!("{name}#f16"),
-            (len as u64) * 2,
-            vec![src],
-            transform,
-        ))
-    }
 }
 
 struct CanaryEncLayer {
@@ -839,10 +680,7 @@ pub fn compile_canary_model(
     let pad_id = cfg.pad_token_id;
 
     let reader = TensorReader::open(checkpoint_dir)?;
-    let mut wb = WeightBinder {
-        reader: &reader,
-        bindings: Vec::new(),
-    };
+    let mut wb = WeightBinder::new(&reader);
     let mut init_b = Builder::new(n_cu);
     init_b.set_tensor_dedup(true);
 
@@ -924,47 +762,19 @@ pub fn compile_canary_model(
             "conv.norm"
         };
 
-        let bn_names = [
-            format!("{p}.conv.depthwise_conv.weight"),
-            format!("{p}.conv.depthwise_conv.bias"),
-            format!("{p}.{bn_p}.weight"),
-            format!("{p}.{bn_p}.bias"),
-            format!("{p}.{bn_p}.running_mean"),
-            format!("{p}.{bn_p}.running_var"),
-        ];
-        let mut bn_sources = Vec::with_capacity(6);
-        bn_sources.push(wb.check_elems(&bn_names[0], c_dim * k_len)?);
-        for s in &bn_names[1..] {
-            bn_sources.push(wb.check_elems(s, c_dim)?);
-        }
-        let conv_dw_w = wb.bind_raw(
+        let (conv_dw_w, conv_dw_b) = wb.bind_dwconv_bn_folded(
             &mut init_b,
-            format!("{p}.conv.dw_folded.w"),
-            (k_len * c_dim * 4) as u64,
-            bn_sources.clone(),
-            WeightTransform::BatchNormFoldDw1d {
-                c: c_dim,
-                k: k_len,
-                eps_bits: BN_EPS.to_bits(),
-                has_dw_bias: true,
-                transpose_kc: true,
-                output: BatchNormFoldOutput::Weight,
-            },
-        );
-        let conv_dw_b = wb.bind_raw(
-            &mut init_b,
-            format!("{p}.conv.dw_folded.b"),
-            (c_dim * 4) as u64,
-            bn_sources,
-            WeightTransform::BatchNormFoldDw1d {
-                c: c_dim,
-                k: k_len,
-                eps_bits: BN_EPS.to_bits(),
-                has_dw_bias: true,
-                transpose_kc: true,
-                output: BatchNormFoldOutput::Bias,
-            },
-        );
+            &format!("{p}.conv"),
+            &format!("{p}.conv.depthwise_conv.weight"),
+            &format!("{p}.conv.depthwise_conv.bias"),
+            &format!("{p}.{bn_p}.weight"),
+            &format!("{p}.{bn_p}.bias"),
+            &format!("{p}.{bn_p}.running_mean"),
+            &format!("{p}.{bn_p}.running_var"),
+            c_dim,
+            k_len,
+            BN_EPS,
+        )?;
 
         let (q_s, k_s, v_s, o_s, rel_s, bu_s, bv_s) = if indic {
             (
@@ -2182,192 +1992,43 @@ pub fn compile_canary_model(
     };
 
     // 11. Pipeline metadata (`encdec.greedy.v1`) + declarative weight bindings
-    let mut pipe_tensors = BTreeMap::new();
-    let add_t = |map: &mut BTreeMap<String, PipelineTensor>,
-                 key: &str,
-                 handle: u32,
-                 dtype: PipelineDType,
-                 shape: Vec<u64>| {
-        map.insert(
-            key.to_string(),
-            PipelineTensor {
-                name: model.tensors[handle as usize].name.clone(),
-                dtype,
-                shape,
-            },
-        );
-    };
-    add_t(
-        &mut pipe_tensors,
-        "audio.frontend.filterbank",
-        fb_t,
-        PipelineDType::F32,
-        vec![128, 257],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.in",
-        sub_in,
-        PipelineDType::F32,
-        vec![max_sub_mel_elems],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.len1",
-        sub_len1,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SUB_BATCH)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.len2",
-        sub_len2,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SUB_BATCH)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.len3",
-        sub_len3,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SUB_BATCH)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.proj",
-        sub_proj,
-        PipelineDType::F32,
-        vec![max_sub_proj_rows, u64::from(enc_dim)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "enc.x",
-        enc_x,
-        PipelineDType::F32,
-        vec![u64::from(MAX_ENC_ROWS), u64::from(enc_dim)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "enc.row_bounds",
-        enc_row_bounds,
-        PipelineDType::U32,
-        vec![u64::from(MAX_ENC_ROWS), 2],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "enc.row_meta",
-        enc_row_meta,
-        PipelineDType::U32,
-        vec![u64::from(MAX_ENC_ROWS), 2],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "dec.tokens_in",
-        dec_tok_in,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SLOTS)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "dec.meta",
-        dec_meta,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SLOTS), 4],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "dec.tokens_out",
-        dec_tok_out,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SLOTS)],
-    );
-
-    let mut params = BTreeMap::new();
-    params.insert("audio.sample_rate".into(), 16_000);
-    params.insert("audio.min_samples".into(), 8_000);
-    params.insert("audio.max_samples".into(), 30 * 16_000);
-    params.insert("audio.frontend.kind".into(), 1);
-    params.insert("audio.frontend.fft".into(), 512);
-    params.insert("audio.frontend.window".into(), 400);
-    params.insert("audio.frontend.hop".into(), 160);
-    params.insert("audio.frontend.bins".into(), 128);
-    params.insert(
-        "audio.frontend.preemphasis_f32".into(),
-        u64::from(0.97f32.to_bits()),
-    );
-    params.insert("audio.frontend.center_window".into(), 1);
-    params.insert("audio.frontend.periodic_hann".into(), 0);
-    params.insert("audio.frontend.normalize_per_feature".into(), 1);
-    params.insert("audio.frontend.mask_invalid_frames".into(), 1);
-    params.insert(
-        "audio.frontend.log_guard_f32".into(),
-        u64::from((2.0f32).powi(-24).to_bits()),
-    );
-    params.insert("encdec.encoder_width".into(), u64::from(enc_dim));
-    params.insert("encdec.sub_halvings".into(), 3);
-    params.insert("encdec.max_slots".into(), u64::from(MAX_SLOTS));
-    params.insert(
-        "encdec.max_enc_per_slot".into(),
-        u64::from(MAX_ENC_PER_SLOT),
-    );
-    params.insert(
-        "encdec.max_dec_per_slot".into(),
-        u64::from(MAX_DEC_PER_SLOT),
-    );
-    params.insert("encdec.max_enc_rows".into(), u64::from(MAX_ENC_ROWS));
-    params.insert("encdec.eos_id".into(), u64::from(eos_id));
-    params.insert("encdec.pad_id".into(), u64::from(pad_id));
-    params.insert("encdec.prompt_len".into(), prompt_ids.len() as u64);
-    params.insert("encdec.lang_prompt_src_idx".into(), lang_src_idx as u64);
-    params.insert("encdec.lang_prompt_tgt_idx".into(), lang_tgt_idx as u64);
-    if let Some(itn_idx) = lang_itn_idx {
-        params.insert("encdec.lang_prompt_itn_idx".into(), itn_idx as u64);
-    }
-    if let Some(rom_idx) = lang_rom_idx {
-        params.insert("encdec.lang_prompt_rom_idx".into(), rom_idx as u64);
-    }
-    for (idx, &tok) in prompt_ids.iter().enumerate() {
-        params.insert(format!("encdec.prompt.{idx}"), u64::from(tok));
-    }
-
-    let mut strings = BTreeMap::new();
-    strings.insert(
-        "served_name".into(),
-        if indic {
-            "indic-transcribe-flex".into()
-        } else {
-            "canary-1b-v2".into()
+    let sections = build_encdec_metadata_sections(
+        &model,
+        program_map,
+        &EncDecTensorHandles {
+            fb_t,
+            sub_in,
+            sub_len1,
+            sub_len2,
+            sub_len3,
+            sub_proj,
+            enc_x,
+            enc_row_bounds,
+            enc_row_meta,
+            dec_tok_in,
+            dec_meta,
+            dec_tok_out,
         },
-    );
-
-    let metadata = PacketPipelines {
-        version: VERSION,
-        pipelines: vec![PacketPipeline {
-            strings,
-            name: "transcribe".into(),
-            driver: "encdec.greedy.v1".into(),
-            programs: program_map,
-            tensors: pipe_tensors,
-            parameters: params,
-        }],
-    };
-    let section = SectionData {
-        kind: packet::devbuild::SECT_METADATA,
-        name: SECTION.into(),
-        data: serde_json::to_vec(&metadata).map_err(|e| e.to_string())?,
-    };
-    let pw = PacketWeights {
-        version: PACKET_WEIGHTS_VERSION,
-        gguf_file: None,
-        bindings: wb.bindings,
-    };
-    pw.validate()?;
-    let pw_section = SectionData {
-        kind: packet::devbuild::SECT_METADATA,
-        name: PACKET_WEIGHTS_SECTION.into(),
-        data: serde_json::to_vec(&pw).map_err(|e| format!("packet_weights.json: {e}"))?,
-    };
-    Ok((model, vec![section, pw_section]))
+        &EncDecMetadataSpec {
+            served_name: if indic {
+                "indic-transcribe-flex"
+            } else {
+                "canary-1b-v2"
+            },
+            enc_dim,
+            max_sub_mel_elems,
+            max_sub_proj_rows,
+            eos_id,
+            pad_id,
+            prompt_ids: &prompt_ids,
+            lang_src_idx: Some(lang_src_idx),
+            lang_tgt_idx: Some(lang_tgt_idx),
+            lang_itn_idx,
+            lang_rom_idx,
+        },
+        wb.into_bindings(),
+    )?;
+    Ok((model, sections))
 }
 
 #[cfg(test)]

@@ -8,15 +8,19 @@ use packet::dev::{
     SPEECH_GEMM_PATH_OUT_F16, TENSOR_NONE,
 };
 use packet::devbuild::{Builder, Model, SectionData};
-use plow_asset::packet_pipeline::{
-    PacketPipeline, PacketPipelines, PipelineDType, PipelineTensor, SECTION, VERSION,
-};
-use plow_asset::packet_weights::{
-    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightDType, WeightSource, WeightTransform,
-    SECTION as PACKET_WEIGHTS_SECTION, VERSION as PACKET_WEIGHTS_VERSION,
-};
+use plow_asset::packet_weights::{WeightDType, WeightTransform};
 
+use super::encdec_common::{
+    build_encdec_metadata_sections, EncDecMetadataSpec, EncDecTensorHandles, WeightBinder,
+};
+pub use super::encdec_common::{
+    sub_out_len, BN_EPS, DEC_RUNGS, ENC_RUNGS, MAX_DEC_PER_SLOT, MAX_ENC_PER_SLOT, MAX_ENC_ROWS,
+    MAX_SLOTS, MAX_SUB_BATCH, SUB_RUNGS,
+};
 use crate::checkpoint::TensorReader;
+use crate::speech_common::{
+    ada_fp8_blk128_bytes as fp8_blk128_bytes, ada_fp8_row_bytes as fp8_row_bytes,
+};
 
 pub const ENC_LAYERS: usize = 48;
 pub const ENC_DIM: u32 = 1280;
@@ -36,147 +40,10 @@ pub const VOCAB: u32 = 16384;
 
 pub const RMS_EPS: f32 = 2.44140625e-10;
 pub const ROPE_THETA: f32 = 10000.0;
-pub const BN_EPS: f64 = 1e-5;
-
-pub const MAX_SLOTS: u32 = 256;
-pub const MAX_ENC_PER_SLOT: u32 = 384;
-pub const MAX_DEC_PER_SLOT: u32 = 256;
-pub const MAX_ENC_ROWS: u32 = 4096;
-pub const MAX_SUB_BATCH: u32 = 16;
 
 pub const PROMPT_IDS: [u32; 6] = [13764, 7, 4, 5, 221, 62];
 pub const EOS_ID: u32 = 3;
 pub const PAD_ID: u32 = 2;
-
-pub const SUB_RUNGS: &[(u32, u32)] = &[
-    (1, 256),
-    (1, 512),
-    (1, 1024),
-    (1, 1536),
-    (1, 2048),
-    (1, 3584),
-    (4, 512),
-    (4, 1024),
-    (4, 1536),
-    (16, 512),
-    (16, 1024),
-    (16, 1536),
-];
-
-pub const ENC_RUNGS: &[u32] = &[
-    64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
-];
-
-pub const DEC_RUNGS: &[u32] = &[1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256];
-
-pub fn sub_out_len(mel_frames: u32) -> u32 {
-    let t1 = (mel_frames + 1) / 2;
-    let t2 = (t1 + 1) / 2;
-    (t2 + 1) / 2
-}
-
-fn fp8_row_bytes(n: u32, k: u32) -> u64 {
-    let scale_off = ((u64::from(n) * u64::from(k)) + 15) & !15;
-    scale_off + u64::from(n) * 4
-}
-
-fn fp8_blk128_bytes(rows: u32, cols: u32) -> u64 {
-    let scale_off = ((u64::from(rows) * u64::from(cols)) + 15) & !15;
-    scale_off + u64::from(rows) * u64::from(cols / 128) * 4
-}
-
-struct WeightBinder<'a> {
-    reader: &'a TensorReader,
-    bindings: Vec<WeightBinding>,
-}
-
-impl<'a> WeightBinder<'a> {
-    fn check_elems(&self, name: &str, expected: usize) -> Result<WeightSource, String> {
-        let got = self.reader.elem_count(name)?;
-        if got != expected {
-            return Err(format!("{name}: expected {expected} elems, got {got}"));
-        }
-        self.reader.weight_source(name)
-    }
-
-    fn bind_raw(
-        &mut self,
-        b: &mut Builder,
-        tensor: String,
-        bytes: u64,
-        sources: Vec<WeightSource>,
-        transform: WeightTransform,
-    ) -> u32 {
-        let handle = b.tensor(&tensor, bytes);
-        self.bindings.push(WeightBinding {
-            tensor,
-            sources,
-            transform,
-        });
-        handle
-    }
-
-    /// Bind 1 or more matrices into Ada Row-FP8 format, automatically choosing zero-conversion
-    /// `RowFp8Prepacked` when the checkpoint already stores `(F8_E4M3, F32 scale)` tensors.
-    fn bind_fp8_rows(
-        &mut self,
-        b: &mut Builder,
-        tensor: String,
-        entries: &[(&str, usize)],
-        n: usize,
-        k: usize,
-        row_offset: usize,
-        transpose_inner: Option<[usize; 2]>,
-    ) -> Result<u32, String> {
-        let mut raw_sources = Vec::with_capacity(entries.len());
-        let mut prepacked_sources = Vec::with_capacity(entries.len() * 2);
-        let mut all_prepacked = true;
-        for &(name, rows) in entries {
-            let src = self.check_elems(name, rows * k)?;
-            if src.dtype == WeightDType::F8E4M3 {
-                let scale = self
-                    .reader
-                    .fp8_row_scale_source(name, rows)
-                    .ok_or_else(|| {
-                        format!("{name}: F8_E4M3 weight is missing matching [{rows}] F32 row scale")
-                    })?;
-                prepacked_sources.push(src.clone());
-                prepacked_sources.push(scale);
-            } else {
-                all_prepacked = false;
-            }
-            raw_sources.push(src);
-        }
-        let (sources, transform) = if all_prepacked {
-            (
-                prepacked_sources,
-                WeightTransform::RowFp8Prepacked {
-                    n,
-                    k,
-                    row_offset,
-                    transpose_inner,
-                },
-            )
-        } else {
-            (
-                raw_sources,
-                WeightTransform::RowFp8 {
-                    n,
-                    k,
-                    row_offset,
-                    transpose_inner,
-                },
-            )
-        };
-        Ok(self.bind_raw(
-            b,
-            tensor,
-            fp8_row_bytes(n as u32, k as u32),
-            sources,
-            transform,
-        ))
-    }
-}
 
 fn load_fp8_weight(
     b: &mut Builder,
@@ -205,19 +72,7 @@ fn load_f32_weight(
     name: &str,
     expected_len: usize,
 ) -> Result<u32, String> {
-    let src = wb.check_elems(name, expected_len)?;
-    let transform = match src.dtype {
-        WeightDType::F32 => WeightTransform::Raw,
-        WeightDType::Bf16 => WeightTransform::WidenBf16ToF32,
-        _ => WeightTransform::F32,
-    };
-    Ok(wb.bind_raw(
-        b,
-        name.to_string(),
-        (expected_len as u64) * 4,
-        vec![src],
-        transform,
-    ))
+    wb.bind_f32(b, name, expected_len)
 }
 
 fn load_f16_weight(
@@ -226,18 +81,7 @@ fn load_f16_weight(
     name: &str,
     expected_len: usize,
 ) -> Result<u32, String> {
-    let src = wb.check_elems(name, expected_len)?;
-    let transform = match src.dtype {
-        WeightDType::F16 => WeightTransform::Raw,
-        _ => WeightTransform::F16,
-    };
-    Ok(wb.bind_raw(
-        b,
-        format!("{name}#f16"),
-        (expected_len as u64) * 2,
-        vec![src],
-        transform,
-    ))
+    wb.bind_f16(b, name, expected_len)
 }
 
 struct EncLayerWeights {
@@ -424,10 +268,7 @@ pub fn compile_encdec_model(
         }
     }
     let reader = TensorReader::open(checkpoint_dir)?;
-    let mut wb = WeightBinder {
-        reader: &reader,
-        bindings: Vec::new(),
-    };
+    let mut wb = WeightBinder::new(&reader);
     let mut init_b = Builder::new(n_cu);
     init_b.set_tensor_dedup(true);
 
@@ -507,47 +348,19 @@ pub fn compile_encdec_model(
         let c_dim = ENC_DIM as usize;
         let k_len = ENC_CONV_K as usize;
         // Fold BatchNorm1d into DWConv1d [K=9][C=1280] F32 + [C=1280] F32 bias at runtime load.
-        let bn_names = [
-            format!("{p}.conv.depthwise_conv.weight"),
-            format!("{p}.conv.depthwise_conv.bias"),
-            format!("{p}.conv.batch_norm.weight"),
-            format!("{p}.conv.batch_norm.bias"),
-            format!("{p}.conv.batch_norm.running_mean"),
-            format!("{p}.conv.batch_norm.running_var"),
-        ];
-        let mut bn_sources = Vec::with_capacity(6);
-        bn_sources.push(wb.check_elems(&bn_names[0], c_dim * k_len)?);
-        for s in &bn_names[1..] {
-            bn_sources.push(wb.check_elems(s, c_dim)?);
-        }
-        let conv_dw_w = wb.bind_raw(
+        let (conv_dw_w, conv_dw_b) = wb.bind_dwconv_bn_folded(
             &mut init_b,
-            format!("{p}.conv.dw_folded.w"),
-            (k_len * c_dim * 4) as u64,
-            bn_sources.clone(),
-            WeightTransform::BatchNormFoldDw1d {
-                c: c_dim,
-                k: k_len,
-                eps_bits: BN_EPS.to_bits(),
-                has_dw_bias: true,
-                transpose_kc: true,
-                output: BatchNormFoldOutput::Weight,
-            },
-        );
-        let conv_dw_b = wb.bind_raw(
-            &mut init_b,
-            format!("{p}.conv.dw_folded.b"),
-            (c_dim * 4) as u64,
-            bn_sources,
-            WeightTransform::BatchNormFoldDw1d {
-                c: c_dim,
-                k: k_len,
-                eps_bits: BN_EPS.to_bits(),
-                has_dw_bias: true,
-                transpose_kc: true,
-                output: BatchNormFoldOutput::Bias,
-            },
-        );
+            &format!("{p}.conv"),
+            &format!("{p}.conv.depthwise_conv.weight"),
+            &format!("{p}.conv.depthwise_conv.bias"),
+            &format!("{p}.conv.batch_norm.weight"),
+            &format!("{p}.conv.batch_norm.bias"),
+            &format!("{p}.conv.batch_norm.running_mean"),
+            &format!("{p}.conv.batch_norm.running_var"),
+            c_dim,
+            k_len,
+            BN_EPS,
+        )?;
 
         // Fuse Q, K, V weights into single [3*1280, 1280] Row-wise FP8 matrix for 1-launch QKV GEMM
         let q_name = format!("{p}.self_attn.linear_q.weight");
@@ -951,7 +764,7 @@ pub fn compile_encdec_model(
         u64::from(MAX_SLOTS) * u64::from(DEC_DIM + 2 * DEC_KV_HEADS * DEC_HD) * 2,
     );
     let dec_act_fp8 = init_b.tensor("act.dec.act_fp8", fp8_blk128_bytes(MAX_SLOTS, DEC_FFN));
-    let dec_argmax_part = init_b.tensor("act.dec.argmax_part", u64::from(MAX_SLOTS) * 64 * 8);
+    let dec_argmax_part = init_b.tensor("act.dec.argmax_part", u64::from(MAX_SLOTS) * 128 * 8);
 
     let mut tensors = init_b.tensors();
     let mut progs = Vec::new();
@@ -1563,8 +1376,8 @@ pub fn compile_encdec_model(
             bs,
             DEC_DIM,
         );
-        let n_splits: u32 = if bs == 1 {
-            n_cu.min(64)
+        let n_splits: u32 = if bs <= 32 {
+            n_cu.min(128)
         } else if bs <= 64 {
             64
         } else if bs <= 128 {
@@ -1621,196 +1434,39 @@ pub fn compile_encdec_model(
     };
 
     // 9. Pipeline metadata section (generic model-independent driver = "encdec.greedy.v1")
-    let mut pipe_tensors = BTreeMap::new();
-    let add_t = |map: &mut BTreeMap<String, PipelineTensor>,
-                 key: &str,
-                 handle: u32,
-                 dtype: PipelineDType,
-                 shape: Vec<u64>| {
-        map.insert(
-            key.to_string(),
-            PipelineTensor {
-                name: model.tensors[handle as usize].name.clone(),
-                dtype,
-                shape,
-            },
-        );
-    };
-    add_t(
-        &mut pipe_tensors,
-        "audio.frontend.filterbank",
-        fb_t,
-        PipelineDType::F32,
-        vec![128, 257],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.in",
-        sub_in,
-        PipelineDType::F32,
-        vec![max_sub_mel_elems],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.len1",
-        sub_len1,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SUB_BATCH)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.len2",
-        sub_len2,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SUB_BATCH)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.len3",
-        sub_len3,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SUB_BATCH)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "sub.proj",
-        sub_proj,
-        PipelineDType::F32,
-        vec![max_sub_proj_rows, u64::from(ENC_DIM)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "enc.x",
-        enc_x,
-        PipelineDType::F32,
-        vec![u64::from(MAX_ENC_ROWS), u64::from(ENC_DIM)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "enc.row_bounds",
-        enc_row_bounds,
-        PipelineDType::U32,
-        vec![u64::from(MAX_ENC_ROWS), 2],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "enc.row_meta",
-        enc_row_meta,
-        PipelineDType::U32,
-        vec![u64::from(MAX_ENC_ROWS), 2],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "dec.tokens_in",
-        dec_tok_in,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SLOTS)],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "dec.meta",
-        dec_meta,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SLOTS), 4],
-    );
-    add_t(
-        &mut pipe_tensors,
-        "dec.tokens_out",
-        dec_tok_out,
-        PipelineDType::U32,
-        vec![u64::from(MAX_SLOTS)],
-    );
-
-    let mut params = BTreeMap::new();
-    params.insert("audio.sample_rate".into(), 16_000);
-    params.insert("audio.min_samples".into(), 8_000);
-    params.insert("audio.max_samples".into(), 30 * 16_000);
-    params.insert("audio.frontend.kind".into(), 1);
-    params.insert("audio.frontend.fft".into(), 512);
-    params.insert("audio.frontend.window".into(), 400);
-    params.insert("audio.frontend.hop".into(), 160);
-    params.insert("audio.frontend.bins".into(), 128);
-    params.insert(
-        "audio.frontend.preemphasis_f32".into(),
-        u64::from(0.97f32.to_bits()),
-    );
-    params.insert("audio.frontend.center_window".into(), 1);
-    params.insert("audio.frontend.periodic_hann".into(), 0);
-    params.insert("audio.frontend.normalize_per_feature".into(), 1);
-    params.insert("audio.frontend.mask_invalid_frames".into(), 1);
-    params.insert(
-        "audio.frontend.log_guard_f32".into(),
-        u64::from((2.0f32).powi(-24).to_bits()),
-    );
-    params.insert("encdec.encoder_width".into(), u64::from(ENC_DIM));
-    params.insert("encdec.sub_halvings".into(), 3);
-    params.insert("encdec.max_slots".into(), u64::from(MAX_SLOTS));
-    params.insert(
-        "encdec.max_enc_per_slot".into(),
-        u64::from(MAX_ENC_PER_SLOT),
-    );
-    params.insert(
-        "encdec.max_dec_per_slot".into(),
-        u64::from(MAX_DEC_PER_SLOT),
-    );
-    params.insert("encdec.max_enc_rows".into(), u64::from(MAX_ENC_ROWS));
-    params.insert("encdec.eos_id".into(), u64::from(EOS_ID));
-    params.insert("encdec.pad_id".into(), u64::from(PAD_ID));
-    params.insert("encdec.prompt_len".into(), PROMPT_IDS.len() as u64);
-    for (idx, &tok) in PROMPT_IDS.iter().enumerate() {
-        params.insert(format!("encdec.prompt.{idx}"), u64::from(tok));
-    }
-
-    let metadata = PacketPipelines {
-        version: VERSION,
-        pipelines: vec![PacketPipeline {
-            strings: Default::default(),
-            name: "transcribe".into(),
-            driver: "encdec.greedy.v1".into(),
-            programs: program_map.clone(),
-            tensors: pipe_tensors,
-            parameters: params,
-        }],
-    };
-    let section = SectionData {
-        kind: packet::devbuild::SECT_METADATA,
-        name: SECTION.into(),
-        data: serde_json::to_vec(&metadata).map_err(|e| e.to_string())?,
-    };
-    let pw = PacketWeights {
-        version: PACKET_WEIGHTS_VERSION,
-        gguf_file: None,
-        bindings: wb.bindings,
-    };
-    pw.validate()?;
-    let pw_section = SectionData {
-        kind: packet::devbuild::SECT_METADATA,
-        name: PACKET_WEIGHTS_SECTION.into(),
-        data: serde_json::to_vec(&pw).map_err(|e| format!("packet_weights.json: {e}"))?,
-    };
-    Ok((model, vec![section, pw_section]))
-}
-
-pub fn compile_encdec_packet(
-    checkpoint_dir: &Path,
-    out_packet: &Path,
-    n_cu: u32,
-) -> Result<serde_json::Value, String> {
-    let (model, sections) = compile_encdec_model(checkpoint_dir, n_cu)?;
-    if let Some(parent) = out_packet.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    crate::write_sidecar_packet(out_packet, &model, &sections);
-
-    let total_tensor_bytes: u64 = model.tensors.iter().map(|t| t.bytes).sum();
-    Ok(serde_json::json!({
-        "driver": "encdec.greedy.v1",
-        "output": out_packet.display().to_string(),
-        "n_cu": n_cu,
-        "programs": model.progs.len(),
-        "tensors": model.tensors.len(),
-        "total_vram_bytes": total_tensor_bytes,
-    }))
+    let sections = build_encdec_metadata_sections(
+        &model,
+        program_map,
+        &EncDecTensorHandles {
+            fb_t,
+            sub_in,
+            sub_len1,
+            sub_len2,
+            sub_len3,
+            sub_proj,
+            enc_x,
+            enc_row_bounds,
+            enc_row_meta,
+            dec_tok_in,
+            dec_meta,
+            dec_tok_out,
+        },
+        &EncDecMetadataSpec {
+            served_name: "cohere-transcribe-2",
+            enc_dim: ENC_DIM,
+            max_sub_mel_elems,
+            max_sub_proj_rows,
+            eos_id: EOS_ID,
+            pad_id: PAD_ID,
+            prompt_ids: &PROMPT_IDS,
+            lang_src_idx: None,
+            lang_tgt_idx: None,
+            lang_itn_idx: None,
+            lang_rom_idx: None,
+        },
+        wb.into_bindings(),
+    )?;
+    Ok((model, sections))
 }
 
 #[cfg(test)]

@@ -153,6 +153,7 @@ pub const DRIVER: &str = "tts.codec_lm.v1";
 
 #[cfg(feature = "cuda")]
 pub struct DetectedPacketSpeech {
+    pub name: String,
     pub packet: std::path::PathBuf,
     pub pipeline: PacketPipeline,
 }
@@ -186,7 +187,9 @@ pub fn detect_packet_dir(dir: &Path) -> Result<Option<DetectedPacketSpeech>> {
             packet.display()
         )));
     }
+    let name = crate::asset::serve::resolve_packet_served_name(dir, &packet, pipeline, "speech");
     Ok(Some(DetectedPacketSpeech {
+        name,
         packet,
         pipeline: pipeline.clone(),
     }))

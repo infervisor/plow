@@ -2329,7 +2329,7 @@ pub(super) fn emit_dense_gqa(
             if speech.has_any && speech.pure_speech {
                 man["speech_pure"] = true.into();
             }
-            if arch == "sm_89" && speech.has_any {
+            if (arch == "sm_89" || arch == "sm_90a") && speech.has_any {
                 man["speech_ada_families"] = speech.ada_families.into();
             }
             if speech.conv_object {

@@ -4310,7 +4310,7 @@ async fn bringup_runtime(
                 .get(i)
                 .cloned()
                 .flatten()
-                .unwrap_or_else(|| speech.pipeline.name.clone());
+                .unwrap_or_else(|| speech.name.clone());
             speech_packets.push((name, speech));
             continue;
         }

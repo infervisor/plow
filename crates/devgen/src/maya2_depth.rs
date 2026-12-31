@@ -216,7 +216,7 @@ fn quantize_f16_to_fp8_row(bytes: &[u8], expected_len: usize) -> Result<Vec<u8>,
         let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
         for c in 0..k {
             let v = f16_to_f32(u16::from_le_bytes([row[c * 2], row[c * 2 + 1]]));
-            out[r * k + c] = crate::asr::qwen::f32_to_e4m3fn(v * inv);
+            out[r * k + c] = crate::speech_common::f32_to_e4m3fn(v * inv);
         }
         out[q_aligned + r * 4..q_aligned + (r + 1) * 4].copy_from_slice(&scale.to_le_bytes());
     }
@@ -603,7 +603,7 @@ impl Chain {
                     format!("fp8row/{w}")
                 };
                 self.p
-                    .declare(&fp8_name, crate::asr::qwen::ada_fp8_row_bytes(n, k))
+                    .declare(&fp8_name, crate::speech_common::ada_fp8_row_bytes(n, k))
             } else {
                 self.p.declare(w, u64::from(n) * u64::from(k) * 2)
             };

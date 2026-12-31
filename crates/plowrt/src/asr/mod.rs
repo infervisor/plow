@@ -495,36 +495,7 @@ pub fn detect_packet_dir(dir: &Path) -> crate::Result<Option<DetectedPacketAsr>>
             packet.display()
         )));
     }
-    let bundle_name = std::fs::read(dir.join("bundle.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("name")?.as_str().map(str::trim).map(str::to_string))
-        .filter(|s| !s.is_empty());
-    let pipe_string_name = ["served_name", "model_name"]
-        .into_iter()
-        .find_map(|k| pipeline.strings.get(k))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let pipe_name = (!pipeline.name.trim().is_empty() && pipeline.name != "transcribe")
-        .then(|| pipeline.name.trim().to_string());
-    let stem_name = packet
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let dir_name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let name = bundle_name
-        .or(pipe_string_name)
-        .or(pipe_name)
-        .or(stem_name)
-        .or(dir_name)
-        .unwrap_or_else(|| "asr".into());
+    let name = crate::asset::serve::resolve_packet_served_name(dir, &packet, pipeline, "asr");
     let tk_file = dir.join("tokenizer.json");
     let (checkpoint, source) = crate::asset::serve::checkpoint_source(dir);
     let tokenizer =

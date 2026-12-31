@@ -85,6 +85,11 @@ __device__ __forceinline__ constexpr bool sp_arm_on(unsigned arm) {
 #define PLOW_SPEECH_ADA_CORE                                                                    \
     (PLOW_SPEECH_ADA_Q8 || PLOW_SPEECH_ADA_FP8 || PLOW_SPEECH_ADA_BF16 ||                       \
      PLOW_SPEECH_ADA_F32 || PLOW_SPEECH_ADA_ENCDEC || PLOW_SPEECH_ADA_RNNT)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900)
+#define SP_ADA_ARCH 1
+#else
+#define SP_ADA_ARCH 0
+#endif
 
 #define SPG_TM 8
 #define SPG_TN 8
@@ -2453,8 +2458,8 @@ static __device__ __noinline__ void d_q8_gemm_f32(float* __restrict__ out, const
                                      float* arena, const float* __restrict__ res = nullptr,
                                      float res_scale = 0.0f, const unsigned* __restrict__ dyn_state = nullptr) {
     arena = sp_smem;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900) && PLOW_SPEECH_ADA_CORE
-    if (__CUDA_ARCH__ == 890 || (path & (PLOW_SPEECH_GEMM_PATH_FP8_ROW | PLOW_SPEECH_GEMM_PATH_BF16 | PLOW_SPEECH_GEMM_PATH_Q8_PLANAR)) != 0u) {
+#if SP_ADA_ARCH && PLOW_SPEECH_ADA_CORE
+    if (__CUDA_ARCH__ == 890 || (path & (PLOW_SPEECH_GEMM_PATH_FP8_ROW | PLOW_SPEECH_GEMM_PATH_BF16 | PLOW_SPEECH_GEMM_PATH_Q8_PLANAR | PLOW_SPEECH_GEMM_PATH_F32)) != 0u) {
         sp_q8_gemm_ada_entry(out, x, w, bias, res, res_scale, m, n, k, activation, a_row0, path, slice, nblk, arena,
                              dyn_state);
         return;
@@ -2950,7 +2955,7 @@ static __device__ __forceinline__ void sp_cs_conv(const float* __restrict__ x, c
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if SP_ADA_ARCH
 __device__ __forceinline__ void sp_cs_mma_fp8(float (&d)[4], const unsigned (&a)[4],
                                               unsigned b0, unsigned b1) {
     asm volatile(
@@ -3478,7 +3483,7 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
          *  - in_layout==0, out_layout==0: Conv2 NHWC FP8 -> NHWC FP8 (BN=160 cp.async TC)
          *  - in_layout==0, out_layout==1: Conv3 NHWC FP8 -> Packed Row-Order Per-Row FP8 [B*OW, OF*OC]
          *  - in_layout==2: legacy NCFW F32 -> NCFW F32 staged FP8 TC */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if SP_ADA_ARCH
         if (!depthwise && ic == 1u && kernel == 3u && stride == 2u && wstride == 2u &&
             pad_before == 1u && pad_after == 1u && in_layout == 2u && out_layout == 0u &&
             weight_f32 && (oc & 3u) == 0u && oc * 10u <= SP_ARENA_FLOATS) {
@@ -4220,7 +4225,7 @@ static __device__ __noinline__ void d_lstm_cell_f32(float* h_new, float* c_new, 
                                        unsigned h_stride, unsigned h_offset, unsigned slice,
                                        unsigned nblk, const unsigned* __restrict__ dyn_state = nullptr) {
     rows = rows ? rows : 1u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if SP_ADA_ARCH
     if (dyn_state) {
         const unsigned dyn_m = dyn_state[1];
         if (dyn_m == 0u) return;
@@ -5091,7 +5096,7 @@ static __device__ __noinline__ void d_gather_rows_f32(const PlowDevInst* in, voi
     const void* table = SP_TEN(1);
     const unsigned* index = (const unsigned*)SP_TEN(2);
     unsigned rows = in->i[0];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if SP_ADA_ARCH
     if (in->t[3] != PLOW_TENSOR_NONE) {
         const unsigned dyn_rows = ((const unsigned*)SP_TEN(3))[1];
         if (dyn_rows == 0u) return;
@@ -5221,7 +5226,7 @@ static __device__ __noinline__ void d_copy_cols_f32(const PlowDevInst* in, void*
  * straddles the state window or a row, so the per-element cases hold per quad. */
 static __device__ __noinline__ void d_stream_tail_f32(const PlowDevInst* in, void* const* T, unsigned slice,
                                                       unsigned nblk) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
+#if SP_ADA_ARCH && PLOW_SPEECH_ADA_CORE
     if (in->i[7] == 5u) {
         sp_stream_ring_kv_store_ada(in, T, slice, nblk);
         return;
@@ -5348,7 +5353,7 @@ static __device__ __noinline__ void d_stream_tail_f32(const PlowDevInst* in, voi
          * thread per column quad walking the rows upward (row n + i is read before row i of the same
          * state is written). t5 = pos, src stride i6. */
         unsigned B_eff = B;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if SP_ADA_ARCH
         if (in->t[6] != PLOW_TENSOR_NONE) {
             const unsigned dyn_b = ((const unsigned*)SP_TEN(6))[1];
             if (dyn_b == 0u) return;
@@ -10481,7 +10486,7 @@ static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void*
         __trap();
         return;
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
+#if SP_ADA_ARCH && PLOW_SPEECH_ADA_CORE
     if (in->i[7] == 5u) {
         sp_stream_ring_kv_store_ada(in, T, slice, nblk);
         return;
@@ -10819,14 +10824,14 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
         }
 #endif
 #if PLOW_SPEECH_ADA_CORE
-        if (__CUDA_ARCH__ == 890 && in->i[6] > 0u) { sp_causal_dwconv1d_cached_ada(in, T, slice, nblk); break; }
+        if (SP_ADA_ARCH && in->i[6] > 0u) { sp_causal_dwconv1d_cached_ada(in, T, slice, nblk); break; }
 #endif
 #endif
         d_causal_dwconv1d_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), SP_TEN(2), in->i[0],
                               in->i[1], in->i[2], in->i[3], in->i[4], slice, nblk);
         break;
     SP_CASE(RELATIVE_ATTENTION_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if SP_ADA_ARCH
 #if PLOW_SPEECH_ADA_RNNT
         if (in->i[7] == PLOW_SPEECH_REL_ATTN_MODE_PACKED_TC) {
             sp_rel_attn_packed_tc_ada(in, T, slice, nblk, arena);
@@ -10843,7 +10848,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                                  slice, nblk, (const unsigned*)SP_TEN(7), in->i[5], in->i[6]);
         break;
     SP_CASE(SILU_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_ENCDEC
+#if SP_ADA_ARCH && PLOW_SPEECH_ADA_ENCDEC
         if (in->i[1] > 0u) {
             sp_encdec_silu_mask_nhwc_ada((float*)SP_TEN(0), (const unsigned*)SP_TEN(1),
                                          in->i[0], in->i[1], in->i[2], in->i[3], slice, nblk);

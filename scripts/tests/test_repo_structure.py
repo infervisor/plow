@@ -80,6 +80,7 @@ LEGACY_DEVGEN_ASR_WITHOUT_REWRITE = {
 DEVGEN_ASR_HELPERS = {
     "mod.rs",
     "frontend.rs",
+    "encdec_common.rs",
 }
 
 # Frozen legacy production recipes that predate explicit PLOW_EMIT_REWRITE = "1": may shrink, never grow.

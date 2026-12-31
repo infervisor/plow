@@ -763,47 +763,9 @@ const ADA_FP8_QKV_TAG: &str = "#fp8r_qkv:";
 /// Name suffix of fused `[q_proj; k_proj; v_proj]` bias as F32 (`#qkv_bias:<W>`).
 const ADA_QKV_BIAS_TAG: &str = "#qkv_bias:";
 
-pub(crate) fn ada_fp8_row_bytes(n: u32, k: u32) -> u64 {
-    let q = (u64::from(n) * u64::from(k) + 15) & !15;
-    q + u64::from(n) * 4
-}
-
-fn ada_fp8_act_bytes(rows: u32, cols: u32) -> u64 {
-    let q = (u64::from(rows) * u64::from(cols) + 15) & !15;
-    q + u64::from(rows) * u64::from(cols / 128) * 4
-}
-
-pub(crate) fn f32_to_e4m3fn(v: f32) -> u8 {
-    let clamped = v.clamp(-448.0, 448.0);
-    let bits = clamped.to_bits();
-    let sign = ((bits >> 31) as u8) << 7;
-    let abs_bits = bits & 0x7fff_ffff;
-    if abs_bits == 0 {
-        return sign;
-    }
-    let exp = ((abs_bits >> 23) & 0xff) as i32 - 127;
-    let mant = abs_bits & 0x7f_ffff;
-    if exp < -6 {
-        let q = (clamped.abs() * 512.0).round_ties_even() as u32;
-        return if q >= 8 {
-            sign | 0x08
-        } else {
-            sign | (q as u8)
-        };
-    }
-    let e_biased = (exp + 7) as u32;
-    let frac = mant >> 20;
-    let rem = mant & 0xf_ffff;
-    let round_up = rem > 0x8_0000 || (rem == 0x8_0000 && (frac & 1) != 0);
-    let mut code = (e_biased << 3) | frac;
-    if round_up {
-        code += 1;
-    }
-    if code > 0x7e {
-        code = 0x7e;
-    }
-    sign | (code as u8)
-}
+use crate::speech_common::{
+    ada_fp8_blk128_bytes as ada_fp8_act_bytes, ada_fp8_row_bytes, f32_to_e4m3fn,
+};
 
 fn quantize_to_ada_fp8_row(dtype: AudioWeightDType, bytes: &[u8], n: usize, k: usize) -> Vec<u8> {
     let scale_off = (n * k + 15) & !15;

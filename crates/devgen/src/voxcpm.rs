@@ -22,7 +22,7 @@ use packet::typed_abi::{
     SpeechSwiGluGemmFp8Args,
 };
 
-use crate::asr::qwen::{ada_fp8_row_bytes, f32_to_e4m3fn};
+use crate::speech_common::{ada_fp8_row_bytes, f32_to_e4m3fn};
 
 pub const PIPELINE: &str = "voxcpm2";
 pub const DRIVER: &str = "tts.voxcpm.v1";
@@ -2722,7 +2722,7 @@ fn build_pipeline_section(
             programs: roles,
             tensors,
             parameters,
-            strings: Default::default(),
+            strings: BTreeMap::from([("served_name".into(), PIPELINE.into())]),
         }],
     };
     metadata.validate(model.progs.len(), |name| {

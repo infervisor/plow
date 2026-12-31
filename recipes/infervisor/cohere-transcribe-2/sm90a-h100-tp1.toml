@@ -1,0 +1,77 @@
+# Cohere Transcribe 2.0 (2.0B) on H100 SXM5 (sm_90a, 132 SMs): unified single-packet
+# 48L Macaron Conformer encoder + 8L GQA cross-attention decoder (`encdec.greedy.v1`,
+# vocab=16384, 100% Lean-qualified 39/39 obligations) in 7.74 GiB VRAM.
+#
+# Hopper (sm_90a) native FP8 + FP16-TC lowering via `plowc --emit devblob+cubin`
+# (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS` in `build.json`):
+# - Fused FP16-I/O TC subsampler (`sub.1/4/16.*`: `Conv2dFused` + DW + 1x1 SiLU).
+# - Per-Row FP8 RMSNorm + 1-pass Dual-B Per-Row FP8 SwiGLU + `OUT_F16` QKV/PW1/cross_kv/self_qkv +
+#   quant-only `O_proj` + unified `encdec_common` lowering.
+# - 128-split fused Per-Row FP8 `lm_head+argmax` (widened for H100 132 SMs, eliminates `dec_logits` R/W)
+#   + continuous-batching `encode_now` scheduling across 256 concurrent slots.
+# - Standalone serving via bare `plowrt serve --assets <dir>` (embedded `served_name = "cohere-transcribe-2"`).
+#
+#   nix develop --command python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/cohere-transcribe-2/sm90a-h100-tp1.toml --hf-dir <cohere-transcribe-2.0 dir> --out <fresh dir>
+#
+# Gate (73-clip LibriSpeech set, 0 errors, bare `plowrt serve --assets <dir>` on H100 SXM5):
+# - c=1   (73 reqs):  113.7 RTFx /  47.0 ms p50 (p90  98.3 ms, p99  359.9 ms), WER 3.217%
+# - c=2   (73 reqs):  159.1 RTFx /  67.1 ms p50 (p90 130.6 ms, p99  461.5 ms), WER 3.043%
+# - c=16  (73 reqs):  591.8 RTFx / 142.1 ms p50 (p90 300.3 ms, p99  720.8 ms), WER 3.130%
+# - c=64  (512 reqs): 1129.0 RTFx / 298.2 ms p50 (p90 521.4 ms, p99  986.2 ms), WER 3.186%
+# - c=256 (512 reqs): 1396.4 RTFx / 835.8 ms p50 (p90 1003.6 ms, p99 1393.2 ms), WER 3.173%
+# - >30s audio guard: HTTP 413 OK; co-serves alongside Indic + Canary + Nemotron + VoxCPM2 + Silero VAD (41.4 GiB total).
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "cohere-transcribe-2"
+label = "sm90a-h100-tp1"
+plow_git = "ce80877eb7acc5159132d5a753443ec1974780d0"
+network = "conformer-seq2seq"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_90a"
+sku = "H100 SXM5"
+toolchain = "cuda-12.9-nix"
+units = 132
+num_gpus = 1
+parallel = "tp"
+max_ctx = 3000
+
+[checkpoint]
+source = "hf:CohereLabs/cohere-transcribe-2.0"
+revision = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
+
+[cell]
+name = "cohere-transcribe-2-h100"
+hf_dir = "{hf:CohereLabs/cohere-transcribe-2.0@e7a14c47621a0b2f905fe22e42f601ac0e218201}"
+gpu = "h100"
+arch = "sm_90a"
+n_cu = 132
+n_gpu = 1
+max_ctx = 3000
+
+[emit]
+emit = "devblob+cubin"
+output = "cohere.pkt"
+args = ["--served-name", "cohere-transcribe-2"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+
+[bench]
+kind = "asr"
+client = "crates/plowrt/examples/asr/packet_dataset.rs"
+manifest = "scripts/asr/nvidia/get_audio.py"
+
+[serve]
+# plowrt serve --assets <dir>
+served_name = "cohere-transcribe-2"
+backend = "cuda"
+
+[gates.asr_wer]
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,2,16,64,256"
+wer_max = 0.036
