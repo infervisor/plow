@@ -1475,13 +1475,14 @@ fn finish_speech_only_emit(
         let ext = sections
             .iter()
             .any(|s| s.name == plow_asset::packet_weights::SECTION);
-        write_speech_only_manifest(outp, model, arch, &lean, speech_cubins, ext);
+        write_speech_only_manifest(outp, model, sections, arch, &lean, speech_cubins, ext);
     }
 }
 
 fn write_speech_only_manifest(
     outp: &std::path::Path,
     model: &packet::devbuild::Model,
+    sections: &[packet::devbuild::SectionData],
     arch: &str,
     lean: &LeanReport,
     speech_cubins: Vec<serde_json::Value>,
@@ -1492,6 +1493,25 @@ fn write_speech_only_manifest(
     man["objects"]["speech_cubins"] = serde_json::json!(speech_cubins);
     if external_weights {
         man["objects"]["external_weights"] = serde_json::json!(true);
+    }
+    // The library routes, declared as a language-model packet declares them.
+    let lt_shapes = dense_cublaslt::lt_shapes(model, sections);
+    if !lt_shapes.is_empty() {
+        man["runtime_requires"] = dense_cublaslt::runtime_requires(model, sections);
+        let packetized = emit_config::active()
+            .tunedb_root()
+            .map_or(Ok(0), |root| {
+                let root = std::path::Path::new(&root);
+                dense_cublaslt::packetize_algo_table(&lt_shapes, arch, root, outp)
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("  cuBLASLt algorithms: not packetized: {error}");
+                0
+            });
+        man["cublaslt"] = serde_json::json!({
+            "shapes": lt_shapes.iter().map(dense_cublaslt::LtShape::json).collect::<Vec<_>>(),
+            "packetized": packetized,
+        });
     }
     std::fs::write(
         outp.with_file_name("build.json"),
@@ -1668,7 +1688,7 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         );
         let target = packet::devbuild::gpu_fingerprint(&arch);
         let fp8 = emit_config::active().fp8;
-        let (model, section) =
+        let (mut model, section) =
             voxcpm::lower_voxcpm2_with_fp8(&dir, n_cu, target, fp8).expect("lower voxcpm2");
         let outp = std::path::Path::new(&out);
         let mut extra_cubins = Vec::new();
@@ -1706,11 +1726,19 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         } else {
             ", precision=bf16"
         };
+        let mut sections = vec![section];
+        let ecfg = emit_config::active();
+        if ecfg.decode_cublaslt {
+            let min_rows = ecfg.decode_cublaslt_min_rows.unwrap_or(1);
+            let routed = dense_cublaslt::apply_speech(&mut model, &mut sections, &arch, min_rows)
+                .expect("voxcpm2 cuBLASLt segment roles");
+            eprintln!("voxcpm2: {routed} cuBLASLt segment(s) from {min_rows} rows");
+        }
         finish_speech_only_emit(
             &out,
             &arch,
             &model,
-            &[section],
+            &sections,
             verify.as_ref(),
             "voxcpm2",
             prec,

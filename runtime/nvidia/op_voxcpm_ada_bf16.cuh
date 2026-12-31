@@ -328,6 +328,56 @@ __device__ __forceinline__ void vox_store_hd128(uint16_t* ptr, unsigned lane, co
     *(uint32_t*)(ptr + 64u + half_off) = sp_ada_pack2_bf16(v[2], v[3]);
 }
 
+/* One query head's running softmax over KV rows, ROWS rows in flight per warp: the reads of a group
+ * are independent, so a scan waits for memory once per group instead of once per row. */
+struct VoxAttnAcc {
+    float m = -INFINITY, l = 0.f;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+    template <unsigned ROWS>
+    __device__ __forceinline__ void fold(const float (&dot)[ROWS], const float (&vv)[ROWS][4]) {
+        float m_new = m;
+#pragma unroll
+        for (unsigned i = 0; i < ROWS; i++) m_new = fmaxf(m_new, dot[i]);
+        const float alpha = __expf(m - m_new);
+        l *= alpha;
+        acc[0] *= alpha; acc[1] *= alpha; acc[2] *= alpha; acc[3] *= alpha;
+#pragma unroll
+        for (unsigned i = 0; i < ROWS; i++) {
+            const float p = __expf(dot[i] - m_new);
+            l += p;
+            acc[0] = fmaf(p, vv[i][0], acc[0]);
+            acc[1] = fmaf(p, vv[i][1], acc[1]);
+            acc[2] = fmaf(p, vv[i][2], acc[2]);
+            acc[3] = fmaf(p, vv[i][3], acc[3]);
+        }
+        m = m_new;
+    }
+
+    /* Rows [first, n) in groups of ROWS, every `step` rows. */
+    template <unsigned ROWS>
+    __device__ __forceinline__ void scan(
+        const float (&qv)[4], const uint16_t* k_base, const uint16_t* v_base, size_t row,
+        unsigned lane, unsigned first, unsigned step, unsigned n, float scale) {
+        for (unsigned k0 = first; k0 < n; k0 += step) {
+            float kv[ROWS][4], vv[ROWS][4], dot[ROWS];
+#pragma unroll
+            for (unsigned i = 0; i < ROWS; i++) {
+                /* Rows past the end re-read the last one and are weighted zero. */
+                const size_t k = min(k0 + i, n - 1u);
+                vox_load_rope_hd128(k_base + k * row, nullptr, nullptr, lane, kv[i]);
+                vox_load_rope_hd128(v_base + k * row, nullptr, nullptr, lane, vv[i]);
+            }
+#pragma unroll
+            for (unsigned i = 0; i < ROWS; i++) {
+                const float d = warp_sum32(qv[0] * kv[i][0] + qv[1] * kv[i][1] + qv[2] * kv[i][2] + qv[3] * kv[i][3]);
+                dot[i] = k0 + i < n ? d * scale : -INFINITY;
+            }
+            fold(dot, vv);
+        }
+    }
+};
+
 /* ---- 2a. Causal KV-cached GQA decode attention (AttentionF32, i[6] == 0x200u, Q == 1) ----
  * t0=out(BF16 [B, nq*128]), t1=qkv(BF16 [B, (nq+2*nkv)*128]), t2=kv_cache(BF16 [slots, 2, max_ctx, nkv*128]),
  * t3=slot_ids(u32 [B]), t4=pos_ids(u32 [B]), t5=cos(F32 [max_ctx, 128] or NONE), t6=sin(F32 or NONE).
@@ -335,7 +385,7 @@ __device__ __forceinline__ void vox_store_hd128(uint16_t* ptr, unsigned lane, co
  * Writes rotated K_cur/V_cur to kv_cache[slot, pos] (on q_head % gqa == 0), uses local K_cur/V_cur
  * for k == pos (100% race-free without an extra grid barrier!), and attends k in [0..pos]. */
 static __device__ __noinline__ void sp_ada_bf16_gqa_decode_kv(
-    const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
+    const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
     uint16_t* out = (uint16_t*)SP_TEN(0);
     const uint16_t* qkv = (const uint16_t*)SP_TEN(1);
     uint16_t* kv_cache = (uint16_t*)SP_TEN(2);
@@ -349,52 +399,64 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_decode_kv(
     const float scale = in->fj[0].f;
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const size_t slot_stride = (size_t)2u * max_ctx * kv_dim;
+    constexpr unsigned U = 8u; /* history rows in flight per warp */
+    /* Per warp: accumulator [32 lanes][4], then (max, sum). */
+    float4* part = (float4*)arena;
+    float2* norm = (float2*)(arena + PLOW_NV_WARPS * 32u * 4u);
 
-    for (unsigned u = slice * PLOW_NV_WARPS + warp; u < B * nq; u += nblk * PLOW_NV_WARPS) {
+    /* One block per (request, head): its warps split the history, so a step's attention costs
+     * pos / (WARPS * U) dependent reads instead of pos. */
+    for (unsigned u = slice; u < B * nq; u += nblk) {
         const unsigned b = u / nq, h = u - b * nq, kvh = h / gqa;
         const unsigned slot = slot_ids[b], pos = pos_ids[b];
         if (pos >= max_ctx) continue;
         const float* cos_r = cos_tbl ? (cos_tbl + (size_t)pos * 128u) : nullptr;
         const float* sin_r = sin_tbl ? (sin_tbl + (size_t)pos * 128u) : nullptr;
         const uint16_t* qkv_b = qkv + (size_t)b * qkv_stride;
+        const uint16_t* k_base = kv_cache + (size_t)slot * slot_stride + kvh * 128u;
+        const uint16_t* v_base = k_base + (size_t)max_ctx * kv_dim;
 
-        float qv[4], kv_cur[4], vv_cur[4];
+        float qv[4];
         vox_load_rope_hd128(qkv_b + h * 128u, cos_r, sin_r, lane, qv);
-        vox_load_rope_hd128(qkv_b + q_dim + kvh * 128u, cos_r, sin_r, lane, kv_cur);
-        vox_load_rope_hd128(qkv_b + q_dim + kv_dim + kvh * 128u, nullptr, nullptr, lane, vv_cur);
-
-        uint16_t* k_base = kv_cache + (size_t)slot * slot_stride + kvh * 128u;
-        uint16_t* v_base = kv_cache + (size_t)slot * slot_stride + (size_t)max_ctx * kv_dim + kvh * 128u;
-        if (h % gqa == 0u) {
-            vox_store_hd128(k_base + (size_t)pos * kv_dim, lane, kv_cur);
-            vox_store_hd128(v_base + (size_t)pos * kv_dim, lane, vv_cur);
-        }
-
-        float m = -INFINITY, l = 0.f;
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        for (unsigned k = 0; k <= pos; k++) {
-            float kv[4], vv[4];
-            if (k == pos) {
-                kv[0] = kv_cur[0]; kv[1] = kv_cur[1]; kv[2] = kv_cur[2]; kv[3] = kv_cur[3];
-                vv[0] = vv_cur[0]; vv[1] = vv_cur[1]; vv[2] = vv_cur[2]; vv[3] = vv_cur[3];
-            } else {
-                vox_load_rope_hd128(k_base + (size_t)k * kv_dim, nullptr, nullptr, lane, kv);
-                vox_load_rope_hd128(v_base + (size_t)k * kv_dim, nullptr, nullptr, lane, vv);
+        VoxAttnAcc a;
+        a.scan<U>(qv, k_base, v_base, kv_dim, lane, warp * U, PLOW_NV_WARPS * U, pos, scale);
+        if (warp == 0u) {
+            /* The current row: from the projection, never from the cache another block is writing. */
+            float kv_cur[4], vv[1][4], dot[1];
+            vox_load_rope_hd128(qkv_b + q_dim + kvh * 128u, cos_r, sin_r, lane, kv_cur);
+            vox_load_rope_hd128(qkv_b + q_dim + kv_dim + kvh * 128u, nullptr, nullptr, lane, vv[0]);
+            if (h % gqa == 0u) {
+                vox_store_hd128((uint16_t*)k_base + (size_t)pos * kv_dim, lane, kv_cur);
+                vox_store_hd128((uint16_t*)v_base + (size_t)pos * kv_dim, lane, vv[0]);
             }
-            const float dot = warp_sum32(qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3]) * scale;
-            const float m_new = fmaxf(m, dot);
-            const float alpha = __expf(m - m_new);
-            const float p = __expf(dot - m_new);
-            l = l * alpha + p;
-            acc[0] = acc[0] * alpha + p * vv[0];
-            acc[1] = acc[1] * alpha + p * vv[1];
-            acc[2] = acc[2] * alpha + p * vv[2];
-            acc[3] = acc[3] * alpha + p * vv[3];
-            m = m_new;
+            dot[0] = warp_sum32(qv[0] * kv_cur[0] + qv[1] * kv_cur[1] + qv[2] * kv_cur[2] + qv[3] * kv_cur[3]) * scale;
+            a.fold(dot, vv);
         }
-        const float inv_l = l > 0.f ? (1.f / l) : 0.f;
-        acc[0] *= inv_l; acc[1] *= inv_l; acc[2] *= inv_l; acc[3] *= inv_l;
-        vox_store_hd128(out + (size_t)b * q_dim + h * 128u, lane, acc);
+        part[warp * 32u + lane] = make_float4(a.acc[0], a.acc[1], a.acc[2], a.acc[3]);
+        if (lane == 0u) norm[warp] = make_float2(a.m, a.l);
+        __syncthreads();
+        if (warp == 0u) {
+            float mx = norm[0].x;
+#pragma unroll
+            for (unsigned w = 1; w < PLOW_NV_WARPS; w++) mx = fmaxf(mx, norm[w].x);
+            float sum = 0.f, acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (unsigned w = 0; w < PLOW_NV_WARPS; w++) {
+                const float2 ml = norm[w];
+                if (ml.y == 0.f) continue; /* a warp with no rows */
+                const float f = __expf(ml.x - mx);
+                const float4 v = part[w * 32u + lane];
+                sum = fmaf(f, ml.y, sum);
+                acc[0] = fmaf(f, v.x, acc[0]);
+                acc[1] = fmaf(f, v.y, acc[1]);
+                acc[2] = fmaf(f, v.z, acc[2]);
+                acc[3] = fmaf(f, v.w, acc[3]);
+            }
+            const float inv = 1.f / sum;
+            acc[0] *= inv; acc[1] *= inv; acc[2] *= inv; acc[3] *= inv;
+            vox_store_hd128(out + (size_t)b * q_dim + h * 128u, lane, acc);
+        }
+        __syncthreads();
     }
 }
 
@@ -542,25 +604,11 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_prefill_packed_attend(
         vox_load_rope_hd128(qkv + (size_t)t * qkv_stride + h * 128u, cos_r, sin_r, lane, qv);
         const uint16_t* k_base = kv_cache + (size_t)slot * slot_stride;
         const uint16_t* v_base = k_base + (size_t)max_ctx * kv_dim;
-        float m = -INFINITY, l = 0.f;
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        for (unsigned k = 0; k <= pos; k++) {
-            float kv[4], vv[4];
-            vox_load_rope_hd128(k_base + (size_t)k * kv_dim + kvh * 128u, nullptr, nullptr, lane, kv);
-            vox_load_rope_hd128(v_base + (size_t)k * kv_dim + kvh * 128u, nullptr, nullptr, lane, vv);
-            const float dot = warp_sum32(qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3]) * scale;
-            const float m_new = fmaxf(m, dot);
-            const float alpha = __expf(m - m_new);
-            const float p = __expf(dot - m_new);
-            l = l * alpha + p;
-            acc[0] = acc[0] * alpha + p * vv[0];
-            acc[1] = acc[1] * alpha + p * vv[1];
-            acc[2] = acc[2] * alpha + p * vv[2];
-            acc[3] = acc[3] * alpha + p * vv[3];
-            m = m_new;
-        }
-        const float inv_l = l > 0.f ? (1.f / l) : 0.f;
-        acc[0] *= inv_l; acc[1] *= inv_l; acc[2] *= inv_l; acc[3] *= inv_l;
+        VoxAttnAcc a;
+        const unsigned kv_off = kvh * 128u;
+        a.scan<4u>(qv, k_base + kv_off, v_base + kv_off, kv_dim, lane, 0u, 4u, pos + 1u, scale);
+        const float inv = 1.f / a.l;
+        float acc[4] = {a.acc[0] * inv, a.acc[1] * inv, a.acc[2] * inv, a.acc[3] * inv};
         vox_store_hd128(out + (size_t)t * q_dim + h * 128u, lane, acc);
     }
 }
@@ -1097,6 +1145,36 @@ static __device__ __noinline__ void sp_ada_bf16_elem(
             dst[idx] = src[(size_t)last_tok[r] * D + d];
         }
         return;
+    }
+}
+
+/* Direct entries of the ops between two library GEMMs: the interpreter's bodies, so the same bits,
+ * without reloading the interpreter's code after each library kernel. plowrt launches one for a
+ * segment that holds only its instruction; any grid is correct. */
+extern "C" __global__ void __launch_bounds__(256) speech_rmsnorm_node(const PlowDevInst* in, void* const* T) {
+    sp_ada_bf16_rmsnorm(in, T, blockIdx.x, gridDim.x);
+}
+extern "C" __global__ void __launch_bounds__(256) speech_bidir_attention_node(const PlowDevInst* in, void* const* T) {
+    sp_ada_bf16_gqa_bidir(in, T, blockIdx.x, gridDim.x, sp_smem);
+}
+
+/* The gate of a gated MLP whose two halves one library GEMM produced (`gu` = [M, gate N | up N]
+ * BF16): out[M, N] = bf16(silu(gate)) * up, the reference's order of rounding. plowrt launches it
+ * after the multiply of a segment devgen isolated (packet_exec's library route). */
+extern "C" __global__ void __launch_bounds__(256) speech_glu_node(
+    const uint4* __restrict__ gu, uint4* __restrict__ out, unsigned m, unsigned n) {
+    const unsigned n8 = n >> 3, items = m * n8;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < items; i += gridDim.x * blockDim.x) {
+        const unsigned r = i / n8, c = i - r * n8;
+        const uint4 g = gu[(size_t)r * 2u * n8 + c], u = gu[(size_t)r * 2u * n8 + n8 + c];
+        auto half2 = [](uint32_t gp, uint32_t up) -> uint32_t {
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gp));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&up));
+            const float s0 = __bfloat162float(__float2bfloat16_rn(__fdividef(a.x, 1.f + __expf(-a.x))));
+            const float s1 = __bfloat162float(__float2bfloat16_rn(__fdividef(a.y, 1.f + __expf(-a.y))));
+            return sp_ada_pack2_bf16(s0 * b.x, s1 * b.y);
+        };
+        out[i] = make_uint4(half2(g.x, u.x), half2(g.y, u.y), half2(g.z, u.z), half2(g.w, u.w));
     }
 }
 #endif

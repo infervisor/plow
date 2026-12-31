@@ -97,6 +97,12 @@ output = "voxcpm2.pkt"
 args = ["--served-name", "voxcpm2"]
 [emit.env]
 PLOW_EMIT_REWRITE = "1"
+# BF16 multiplies on cuBLASLt wherever it measured faster in place (`segment_roles`
+# `cublaslt_speech_bf16`; `packet_bench --segments`, L4 at 72 W, native -> library): dit_step
+# b1 2.37 -> 2.11 ms, b4 3.18 -> 2.32, b8 3.97 -> 2.73, b16 5.93 -> 3.99, b32 9.43 -> 7.46;
+# step_tail b1 17.96 -> 16.77, b16 21.89 -> 19.29, b32 24.53 -> 21.76; packed prefill t64
+# 19.47 -> 17.95, t256 32.79 -> 23.39.
+PLOW_EMIT_DECODE_CUBLASLT = "1"
 PLOW_TTS_CODEC_DIR = "{out}/prep/audiovae"
 
 [bench]

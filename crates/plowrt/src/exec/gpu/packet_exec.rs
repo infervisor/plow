@@ -418,9 +418,44 @@ struct Program {
     /// Per segment: one wgmma conv alone (its device instruction, blocks), launched on the conv
     /// object's kernel entry when loaded.
     conv_segments: Vec<Option<(u64, u32)>>,
+    /// Per segment: the BF16 GEMM of a `CUBLASLT` segment cuBLASLt serves.
+    library_segments: Vec<Option<LibrarySegment>>,
+    /// Per segment of a program with library segments: the one op between two of them, on its
+    /// direct kernel entry.
+    node_segments: Vec<Option<NodeSegment>>,
     counters: u64,
     counter_bytes: usize,
     _tables: Vec<DeviceMem>,
+}
+
+/// One isolated BF16 GEMM on cuBLASLt ([`route_library_gemms`]).
+#[derive(Clone)]
+struct LibrarySegment {
+    plan: Arc<crate::device::cuda::lt::Plan>,
+    a: u64,
+    w: u64,
+    out: u64,
+    gemm: plow_asset::speech_flag_layout::LibraryGemm,
+}
+
+/// One op on its own kernel entry of the speech object ([`speech_node`]).
+///
+/// [`speech_node`]: plow_asset::speech_flag_layout::speech_node
+#[derive(Clone, Copy)]
+struct NodeSegment {
+    function: KernelFn,
+    inst: u64,
+    grid: u32,
+    smem: u32,
+}
+
+/// `Program::_tables` index of the wait list.
+const WAITS_TABLE: usize = 4;
+
+/// What every library segment shares: the gate kernel and the ungated product of a gated MLP.
+struct LibraryGate {
+    function: KernelFn,
+    product: DeviceMem,
 }
 
 pub(crate) struct SharedPacketTensors {
@@ -592,6 +627,7 @@ pub struct CudaPacketRuntime {
     block: u32,
     smem: u32,
     conv: Option<ConvObject>,
+    library_gate: Option<LibraryGate>,
     names: Vec<String>,
     tensors: Vec<DeviceMem>,
     /// Demand-backed VMM owners for `DeviceMem::view` entries in `tensors`; dropped after `tensors`.
@@ -1362,6 +1398,8 @@ impl CudaPacketRuntime {
                 kernarg,
                 segments,
                 conv_segments,
+                library_segments: vec![None; segments],
+                node_segments: vec![None; segments],
                 counters,
                 counter_bytes: counter_only + cursor_bytes,
                 _tables: vec![
@@ -1382,7 +1420,7 @@ impl CudaPacketRuntime {
         let stream = be.stream_create()?;
         let events = (be.event_create(true)?, be.event_create(true)?);
         tracing::info!(packet = %path.display(), programs = programs.len(), tensors = tensors.len(), grid = blob.n_cu, smem, "cuda packet runtime loaded");
-        Ok(CudaPacketRuntime {
+        let mut runtime = CudaPacketRuntime {
             be,
             stream,
             events,
@@ -1392,6 +1430,7 @@ impl CudaPacketRuntime {
             block,
             smem,
             conv,
+            library_gate: None,
             names: blob.tensors.iter().map(|t| t.name.clone()).collect(),
             tensors,
             vmm_slot_tensors,
@@ -1415,7 +1454,11 @@ impl CudaPacketRuntime {
                     .push((dir.to_path_buf(), ordinal, Arc::downgrade(&token)));
                 token
             },
-        })
+        };
+        if arena_symbol.is_none() {
+            runtime.route_library_gemms(blob, raw, dir)?;
+        }
+        Ok(runtime)
     }
 
     pub(crate) fn tick_kernels(&self) -> Result<(KernelFn, KernelFn, KernelFn)> {
@@ -1568,6 +1611,305 @@ impl CudaPacketRuntime {
         Ok(())
     }
 
+    /// Serves the packet's `CUBLASLT` segments (`segment_roles.json`) with cuBLASLt. The role is
+    /// the compiler's measured choice; a library that does not load leaves every segment on the
+    /// interpreter, whose instructions and counters the packet carries in full.
+    fn route_library_gemms(&mut self, blob: &DevBlob, raw: &[u8], assets: &Path) -> Result<()> {
+        use plow_asset::segment_roles::{SegmentRoles, CUBLASLT, SECTION};
+        use plow_asset::speech_flag_layout::library_gemm;
+        let metadata = packet::devbuild::SECT_METADATA;
+        let Some(bytes) = blob.section_data_named(raw, metadata, SECTION) else {
+            return Ok(());
+        };
+        let roles = SegmentRoles::from_bytes(bytes).map_err(RuntimeError::Rejected)?;
+        let reject = |index: usize, what: &str| {
+            RuntimeError::Rejected(format!("program {index}: cuBLASLt segment {what}"))
+        };
+        let mut routed = Vec::new();
+        for record in &roles.programs {
+            let p = blob
+                .progs
+                .get(record.index)
+                .filter(|p| p.gq_seg_ofs.len() == record.roles.len() + 1)
+                .ok_or_else(|| reject(record.index, "roles do not cover the program"))?;
+            let mut insts = vec![None; record.roles.len()];
+            for (seg, _) in record
+                .roles
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| **r == CUBLASLT)
+            {
+                let entries =
+                    &p.gq_stream[p.gq_seg_ofs[seg] as usize..p.gq_seg_ofs[seg + 1] as usize];
+                let inst = entries.first().map(|e| e.inst as usize);
+                insts[seg] = inst.filter(|&i| {
+                    entries.iter().all(|e| e.inst as usize == i)
+                        && library_gemm(&p.insts[i]).is_some()
+                });
+                if insts[seg].is_none() {
+                    return Err(reject(record.index, "is not one library GEMM"));
+                }
+            }
+            if insts.iter().any(Option::is_some) {
+                routed.push((record.index, insts));
+            }
+        }
+        if routed.is_empty() {
+            return Ok(());
+        }
+        let lt = match crate::device::cuda::lt::Lt::load(&self.be, Some(assets)) {
+            Ok(lt) => lt,
+            Err(error) => {
+                tracing::warn!(%error, "cuBLASLt segments run on the interpreter");
+                return Ok(());
+            }
+        };
+        let gemms = || {
+            routed.iter().flat_map(|(index, insts)| {
+                let p = &blob.progs[*index];
+                insts
+                    .iter()
+                    .flatten()
+                    .filter_map(|&i| library_gemm(&p.insts[i]))
+            })
+        };
+        let product = gemms()
+            .filter(|g| g.glu)
+            .map(|g| u64::from(g.m) * u64::from(g.n) * 2)
+            .max();
+        if let Some(bytes) = product {
+            match self.be.get_function(&self.module, "speech_glu_node") {
+                Ok(function) => {
+                    let product = self.be.alloc(0, bytes)?;
+                    self.library_gate = Some(LibraryGate { function, product });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "speech object has no gate kernel: gated MLPs run on the interpreter");
+                }
+            }
+        }
+        let mut plans = std::collections::HashMap::new();
+        let mut segments = 0usize;
+        for (index, mut insts) in routed {
+            let p = &blob.progs[index];
+            for (seg, slot) in insts.iter_mut().enumerate() {
+                let Some(d) = slot.map(|i| &p.insts[i]) else {
+                    continue;
+                };
+                let gemm = library_gemm(d).expect("validated above");
+                if gemm.glu && self.library_gate.is_none() {
+                    *slot = None;
+                    continue;
+                }
+                let operand = |slot: usize, rows: u32, cols: u32| -> Result<u64> {
+                    let mem = &self.tensors[usize::from(d.t[slot])];
+                    if mem.len < u64::from(rows) * u64::from(cols) * 2 {
+                        return Err(reject(index, "operand is shorter than its shape"));
+                    }
+                    Ok(mem.base)
+                };
+                let columns = if gemm.glu { gemm.n / 2 } else { gemm.n };
+                let (a, w, out) = (
+                    operand(1, gemm.m, gemm.k)?,
+                    operand(2, gemm.n, gemm.k)?,
+                    operand(0, gemm.m, columns)?,
+                );
+                let shape = (gemm.m, gemm.n, gemm.k);
+                let plan = match plans.get(&shape) {
+                    Some(plan) => Arc::clone(plan),
+                    None => {
+                        let plan = lt.plan(gemm.m, gemm.n, gemm.k, w, None, &[], &[])?;
+                        plans.insert(shape, Arc::clone(&plan));
+                        plan
+                    }
+                };
+                self.programs[index].library_segments[seg] = Some(LibrarySegment {
+                    plan,
+                    a,
+                    w,
+                    out,
+                    gemm,
+                });
+                segments += 1;
+            }
+            self.route_nodes(p, index, &mut insts)?;
+            // Stream order replaces the counter of each instruction the interpreter no longer runs.
+            let waits = super::cublaslt::ordered_waits_for(p, &insts, &[])?;
+            self.be.upload(
+                &self.programs[index]._tables[WAITS_TABLE],
+                0,
+                pod_bytes(&waits),
+            )?;
+        }
+        tracing::info!(
+            segments,
+            shapes = plans.len(),
+            "speech cuBLASLt segments routed"
+        );
+        self.be.stream_synchronize(&self.stream)
+    }
+
+    /// Gives each one-op segment left to the interpreter between `routed` library segments of
+    /// program `index` its direct kernel entry, when the object has one, and names it in `routed`.
+    fn route_nodes(
+        &mut self,
+        p: &crate::asset::devblob::DevProg,
+        index: usize,
+        routed: &mut [Option<usize>],
+    ) -> Result<()> {
+        use plow_asset::speech_flag_layout::{speech_node, SpeechNode};
+        // Q, K and V of one attention group (`sp_ada_bf16_gqa_bidir`): ten 16 x 136 BF16 tiles.
+        const ATTENTION_SMEM: u32 = 10 * 16 * 136 * 2;
+        let entry = |name| self.be.get_function(&self.module, name).ok();
+        let (Some(norm), Some(attention)) = (
+            entry("speech_rmsnorm_node"),
+            entry("speech_bidir_attention_node"),
+        ) else {
+            return Ok(());
+        };
+        self.be.set_max_dynamic_smem(attention, ATTENTION_SMEM)?;
+        let sms = self.be.sm_count();
+        for (seg, slot) in routed.iter_mut().enumerate().filter(|(_, s)| s.is_none()) {
+            let entries = &p.gq_stream[p.gq_seg_ofs[seg] as usize..p.gq_seg_ofs[seg + 1] as usize];
+            let Some(inst) = entries.first().map(|e| e.inst) else {
+                continue;
+            };
+            if entries.iter().any(|e| e.inst != inst) {
+                continue;
+            }
+            let (function, grid, smem) = match speech_node(&p.insts[inst as usize]) {
+                // A warp takes a row; two blocks an SM hold the rows of 32 streams.
+                Some(SpeechNode::RmsNorm { rows }) => (norm, rows.div_ceil(BLOCK / 32), 0),
+                Some(SpeechNode::BidirAttention { groups }) => (attention, groups, ATTENTION_SMEM),
+                None => continue,
+            };
+            let size = std::mem::size_of::<packet::dev::DevInst64>() as u64;
+            self.programs[index].node_segments[seg] = Some(NodeSegment {
+                function,
+                inst: self.programs[index].kernarg.insts + u64::from(inst) * size,
+                grid: grid.clamp(1, 2 * sms),
+                smem,
+            });
+            *slot = Some(inst as usize);
+        }
+        Ok(())
+    }
+
+    fn launch_node(&self, node: NodeSegment, tensors: u64, stream: &CudaStream) -> Result<()> {
+        let (mut inst, mut tensors) = (node.inst, tensors);
+        let mut params = [
+            &mut inst as *mut u64 as *mut std::ffi::c_void,
+            &mut tensors as *mut u64 as *mut std::ffi::c_void,
+        ];
+        self.be.launch_kernel(
+            node.function,
+            node.grid,
+            BLOCK,
+            node.smem,
+            &mut params,
+            Some(stream),
+        )
+    }
+
+    fn launch_library(&self, s: &LibrarySegment, stream: &CudaStream) -> Result<()> {
+        let gate = s.gemm.glu.then_some(self.library_gate.as_ref()).flatten();
+        let product = gate.map_or(s.out, |g| g.product.base);
+        let beta = if s.gemm.accumulate { 1.0 } else { 0.0 };
+        s.plan.matmul_beta(1.0, beta, s.w, s.a, product, stream)?;
+        let Some(gate) = gate else {
+            return Ok(());
+        };
+        let (mut gu, mut out, mut m, mut n) = (product, s.out, s.gemm.m, s.gemm.n / 2);
+        let mut params = [
+            &mut gu as *mut u64 as *mut std::ffi::c_void,
+            &mut out as *mut u64 as *mut std::ffi::c_void,
+            &mut m as *mut u32 as *mut std::ffi::c_void,
+            &mut n as *mut u32 as *mut std::ffi::c_void,
+        ];
+        let grid = (u64::from(m) * u64::from(n / 8)).div_ceil(u64::from(BLOCK)) as u32;
+        self.be
+            .launch_kernel(gate.function, grid, BLOCK, 0, &mut params, Some(stream))
+    }
+
+    fn launch_segment(&self, p: &Program, seg: usize, stream: &CudaStream) -> Result<()> {
+        let mut arg = p.kernarg;
+        arg.gq_seg_ofs += (seg * 4) as u64;
+        arg.gq_cursor += (seg * CTR_STRIDE as usize * 4) as u64;
+        let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
+        self.be.launch_cooperative(
+            self.function,
+            self.grid,
+            self.block,
+            self.smem,
+            &mut params,
+            Some(stream),
+        )
+    }
+
+    /// Captures the sequence's launch graph once; a sequence whose capture fails launches directly.
+    fn capture(&mut self, programs: &[usize]) -> Result<()> {
+        if let Some(&bad) = programs.iter().find(|&&p| p >= self.programs.len()) {
+            return Err(RuntimeError::Rejected(format!(
+                "packet program {bad} is missing"
+            )));
+        }
+        if !self.graphs.contains_key(programs) {
+            let graph = match self
+                .be
+                .graph_capture(&self.stream, || self.enqueue(programs))
+            {
+                Ok(g) => Some(g),
+                Err(error) => {
+                    tracing::warn!(%error, programs = programs.len(), "packet sequence graph capture failed; launching directly");
+                    None
+                }
+            };
+            self.graphs.insert(programs.to_vec(), graph);
+        }
+        Ok(())
+    }
+
+    /// Median device time of every segment of `program`, with what ran it: `(segment, us)`. An
+    /// event follows each launch, so the sum exceeds a captured run by the events' own cost.
+    pub fn time_segments(&mut self, program: usize, iters: usize) -> Result<Vec<(String, f64)>> {
+        self.ensure_vmm_fallback_mapped()?;
+        let p = &self.programs[program];
+        let events: Vec<_> = (0..=p.segments)
+            .map(|_| self.be.event_create(true))
+            .collect::<Result<_>>()?;
+        let mut us = vec![Vec::with_capacity(iters); p.segments];
+        for _ in 0..iters {
+            self.be
+                .memset_d8_async(p.counters, 0, p.counter_bytes, &self.stream)?;
+            self.be.event_record(&events[0], &self.stream)?;
+            for seg in 0..p.segments {
+                self.enqueue_segment(p, seg, &self.stream)?;
+                self.be.event_record(&events[seg + 1], &self.stream)?;
+            }
+            self.be.stream_synchronize(&self.stream)?;
+            for (seg, us) in us.iter_mut().enumerate() {
+                let ms = self.be.event_elapsed_ms(&events[seg], &events[seg + 1])?;
+                us.push(f64::from(ms) * 1e3);
+            }
+        }
+        Ok(us
+            .into_iter()
+            .enumerate()
+            .map(|(seg, mut us)| {
+                us.sort_by(f64::total_cmp);
+                let label = match (&p.library_segments[seg], p.node_segments[seg]) {
+                    (Some(s), _) => {
+                        let g = s.gemm;
+                        format!("library {}x{}x{} glu={}", g.m, g.n, g.k, g.glu)
+                    }
+                    (None, Some(n)) => format!("node grid={} smem={}", n.grid, n.smem),
+                    (None, None) => "interpreter".into(),
+                };
+                (label, us[us.len() / 2])
+            })
+            .collect())
+    }
+
     fn enqueue(&self, programs: &[usize]) -> Result<()> {
         self.enqueue_on(programs, &self.stream)
     }
@@ -1587,37 +1929,35 @@ impl CudaPacketRuntime {
                     .memset_d8_async(p.counters, 0, p.counter_bytes, stream)?;
             }
             for seg in 0..p.segments {
-                if let (Some(c), Some((mut inst, blocks))) = (&self.conv, p.conv_segments[seg]) {
-                    let mut tensors = p.kernarg.tensors;
-                    let mut params = [
-                        &mut inst as *mut u64 as *mut std::ffi::c_void,
-                        &mut tensors as *mut u64 as *mut std::ffi::c_void,
-                    ];
-                    self.be.launch_kernel(
-                        c.function,
-                        blocks,
-                        BLOCK,
-                        c.smem,
-                        &mut params,
-                        Some(stream),
-                    )?;
-                    continue;
-                }
-                let mut arg = p.kernarg;
-                arg.gq_seg_ofs += (seg * 4) as u64;
-                arg.gq_cursor += (seg * CTR_STRIDE as usize * 4) as u64;
-                let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
-                self.be.launch_cooperative(
-                    self.function,
-                    self.grid,
-                    self.block,
-                    self.smem,
-                    &mut params,
-                    Some(stream),
-                )?;
+                self.enqueue_segment(p, seg, stream)?;
             }
         }
         Ok(())
+    }
+
+    fn enqueue_segment(&self, p: &Program, seg: usize, stream: &CudaStream) -> Result<()> {
+        if let (Some(c), Some((mut inst, blocks))) = (&self.conv, p.conv_segments[seg]) {
+            let mut tensors = p.kernarg.tensors;
+            let mut params = [
+                &mut inst as *mut u64 as *mut std::ffi::c_void,
+                &mut tensors as *mut u64 as *mut std::ffi::c_void,
+            ];
+            return self.be.launch_kernel(
+                c.function,
+                blocks,
+                BLOCK,
+                c.smem,
+                &mut params,
+                Some(stream),
+            );
+        }
+        if let Some(segment) = &p.library_segments[seg] {
+            return self.launch_library(segment, stream);
+        }
+        if let Some(node) = p.node_segments[seg] {
+            return self.launch_node(node, p.kernarg.tensors, stream);
+        }
+        self.launch_segment(p, seg, stream)
     }
 
     /// Every transfer goes through the packet stream: it is NON_BLOCKING, so a legacy-stream copy
@@ -2404,24 +2744,7 @@ impl PacketRuntime for CudaPacketRuntime {
     fn run_sequence(&mut self, programs: &[usize]) -> Result<()> {
         self.check_inputs()?;
         self.ensure_vmm_fallback_mapped()?;
-        if let Some(&bad) = programs.iter().find(|&&p| p >= self.programs.len()) {
-            return Err(RuntimeError::Rejected(format!(
-                "packet program {bad} is missing"
-            )));
-        }
-        if !self.graphs.contains_key(programs) {
-            let graph = match self
-                .be
-                .graph_capture(&self.stream, || self.enqueue(programs))
-            {
-                Ok(g) => Some(g),
-                Err(error) => {
-                    tracing::warn!(%error, programs = programs.len(), "packet sequence graph capture failed; launching directly");
-                    None
-                }
-            };
-            self.graphs.insert(programs.to_vec(), graph);
-        }
+        self.capture(programs)?;
         self.be.event_record(&self.events.0, &self.stream)?;
         match self.graphs.get(programs).and_then(Option::as_ref) {
             Some(graph) => self.be.graph_launch(graph, &self.stream)?,
@@ -2544,6 +2867,10 @@ impl PacketRuntime for CudaPacketRuntime {
         }
         self.last_us = f64::from(self.be.event_elapsed_ms(&self.events.0, &self.events.1)?) * 1e3;
         Ok(())
+    }
+
+    fn prepare(&mut self, program: usize) -> Result<()> {
+        self.capture(&[program])
     }
 
     fn last_run_us(&self) -> f64 {

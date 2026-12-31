@@ -8,6 +8,9 @@
 //! `PB_IN=NAME=FILE,..` writes raw little-endian inputs (zero-padded) before timing.
 //! `PB_PRE=ROLE,..` runs those programs once first (e.g. the encoder, so a CFM program sees real
 //! key lengths instead of zeroed inputs).
+//! With `--segments` each global-queue segment of every role in the comma list ROLE is timed by its
+//! own events (JSON lines `{"role":..,"segment":..,"kernel":..,"us":..}` after one
+//! `{"role":..,"us":..}` for the whole program): library, direct-entry and interpreter launches.
 //! `PB_STEP_FRAMES=N` fills every `stream.n.K` with N * `lengths.K.rows_per_frame` (a stateful
 //! codec step of N frames per item instead of zero-length items). `--sweep` lines carry the op.
 
@@ -128,6 +131,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             programs.len(),
             us[iters / 2]
         );
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--segments") {
+        for role in pos[2].split(',') {
+            let program = pipeline.program(role)?;
+            for _ in 0..iters {
+                rt.run(program)?;
+            }
+            let whole = rt.last_run_us();
+            println!("{{\"role\":\"{role}\",\"us\":{whole:.2}}}");
+            for (n, (kernel, us)) in rt.time_segments(program, iters)?.into_iter().enumerate() {
+                println!("{{\"role\":\"{role}\",\"segment\":{n},\"kernel\":\"{kernel}\",\"us\":{us:.2}}}");
+            }
+        }
         return Ok(());
     }
     let program = pipeline.program(pos[2])?;

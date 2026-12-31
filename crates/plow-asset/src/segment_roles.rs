@@ -440,6 +440,17 @@ pub fn cublaslt_prefill_fp8(profile: &str, m: u32, n: u32, k: u32) -> bool {
         && !(m == 2112 && [(3840, 4096), (3840, 8192)].contains(&(n, k)))
 }
 
+/// Speech BF16 multiplies `(m, n, k)` that an L4 runs faster on the interpreter's own kernel. Every
+/// other multiply of every VoxCPM2 program (step, token-batched
+/// tail and prefill rungs alike; `packet_bench --segments` with and without the library, in place, 72 W) is faster on
+/// cuBLASLt: by 3% at one row, 7-15% in the language models, up to 2x in the diffusion transformer.
+pub const SPEECH_NATIVE_BF16_SHAPES: [(u32, u32, u32); 2] = [(24, 12288, 2048), (32, 12288, 2048)];
+
+/// Whether a speech packet routes a BF16 multiply to cuBLASLt; only measured parts do.
+pub fn cublaslt_speech_bf16(profile: &str, m: u32, n: u32, k: u32) -> bool {
+    matches!(profile, "sm89" | "sm_89") && !SPEECH_NATIVE_BF16_SHAPES.contains(&(m, n, k))
+}
+
 pub fn cublaslt_prefill_bf16(profile: &str, m: u32, n: u32, k: u32) -> bool {
     // At M <= 512 the small set is the down projection (3840, 15360), the o projection
     // (3840, 8192) and the unfused gate/up (15360, 3840): measured on H100 2026-09-17, Lt

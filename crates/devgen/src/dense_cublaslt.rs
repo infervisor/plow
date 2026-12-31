@@ -4,6 +4,7 @@ use plow_asset::segment_roles::{
     ProgramRoles, SegmentRoles, CUBLASLT, INTERPRETER, MOE_DECODE_CUBLASLT, MOE_PREFILL_CUBLASLT,
     SECTION,
 };
+use plow_asset::speech_flag_layout::library_gemm;
 
 pub(crate) fn apply(model: &mut Model) -> Result<SectionData, String> {
     let config = crate::emit_config::active();
@@ -24,6 +25,34 @@ pub(crate) fn apply_prefill(
             .iter()
             .enumerate()
             .map(|(inst, op)| prefill_eligible(model, op, rows, profile).then_some(inst))
+            .collect()
+    })
+}
+
+/// [`CUBLASLT`] segments of a speech packet: every BF16 `Q8GemmF32` a dense library GEMM computes
+/// ([`library_gemm`]) whose shape measured faster there ([`cublaslt_speech_bf16`]), from `min_rows`
+/// rows. A speech program's `t` is no row count, so the threshold reads the multiply's own rows.
+/// The instructions stay as they are: a runtime without the route runs them on the interpreter.
+///
+/// [`cublaslt_speech_bf16`]: plow_asset::segment_roles::cublaslt_speech_bf16
+pub(crate) fn apply_speech(
+    model: &mut Model,
+    sections: &mut Vec<SectionData>,
+    profile: &str,
+    min_rows: u32,
+) -> Result<usize, String> {
+    let programs = 0..model.progs.len();
+    isolate_segments(model, sections, CUBLASLT, programs, |model, index| {
+        model.progs[index]
+            .insts
+            .iter()
+            .enumerate()
+            .map(|(inst, op)| {
+                let g = library_gemm(&op.pack())?;
+                let routed = g.m >= min_rows
+                    && plow_asset::segment_roles::cublaslt_speech_bf16(profile, g.m, g.n, g.k);
+                routed.then_some(inst)
+            })
             .collect()
     })
 }
@@ -889,6 +918,17 @@ pub(crate) fn lt_shapes(model: &Model, sections: &[SectionData]) -> Vec<LtShape>
             else {
                 continue;
             };
+            if let Some(g) = library_gemm(&op.pack()) {
+                shapes.insert(LtShape {
+                    decode: true,
+                    rows: g.m,
+                    m: g.m,
+                    n: g.n,
+                    k: g.k,
+                    fp8: false,
+                });
+                continue;
+            }
             let fp8 = match DevOp::from_u16(op.op) {
                 Some(DevOp::GemmFp8 | DevOp::GemmMedFp8 | DevOp::GemmSmallFp8) => true,
                 Some(DevOp::Gemv | DevOp::Gemm | DevOp::GemmMed | DevOp::GemmSmall) => false,
@@ -1356,6 +1396,80 @@ mod tests {
             .unwrap_err()
             .contains("no measured"));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A speech step's wide multiplies take the route, its narrow ones do not, and neither an
+    /// instruction nor a counter changes: the packet still runs on the interpreter alone.
+    #[test]
+    fn speech_gemms_take_the_library_role_from_the_row_threshold() {
+        use packet::dev::{
+            SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16,
+        };
+        use packet::typed_abi::SpeechQ8GemmArgs;
+        let mut b = Builder::new(4);
+        let [x, h, wide, weight, bias] =
+            ["act.x", "act.h", "act.wide", "w.w", "w.b"].map(|n| b.tensor(n, 1 << 20));
+        let gemm = |b: &mut Builder, dep: Option<u32>, m, activation, residual, bias| {
+            let deps: Vec<u32> = dep.into_iter().collect();
+            let out = if activation == 3 { wide } else { h };
+            b.emit(DevOp::Q8GemmF32, b.all(), &deps, |d| {
+                SpeechQ8GemmArgs {
+                    out,
+                    x,
+                    weight,
+                    bias,
+                    residual,
+                    dyn_state: None,
+                    m,
+                    n: 64,
+                    k: 128,
+                    activation,
+                    a_row0: 0,
+                    weight_stride: 0,
+                    column_offset: 0,
+                    path: SPEECH_GEMM_PATH_BF16
+                        | SPEECH_GEMM_PATH_ACT_IN
+                        | SPEECH_GEMM_PATH_ACT_OUT,
+                }
+                .apply(d)
+            })
+        };
+        let first = gemm(&mut b, None, 88, 0, None, None);
+        let gated = gemm(&mut b, Some(first), 88, 3, None, None);
+        let added = gemm(&mut b, Some(gated), 88, 0, Some((h, 1.0)), None);
+        let biased = gemm(&mut b, Some(added), 88, 0, None, Some(bias));
+        let other = gemm(&mut b, Some(biased), 88, 0, Some((x, 1.0)), None);
+        gemm(&mut b, Some(other), 22, 0, None, None);
+        let tensors = b.tensors();
+        let mut m = Model {
+            n_cu: 4,
+            target: 0,
+            tensors,
+            progs: vec![b.finish()],
+            kv_row_insts: Vec::new(),
+            prog_t: vec![0],
+            gen: Vec::new(),
+        };
+        let state = |p: &packet::devbuild::Program| {
+            let insts: Vec<_> = p.insts.iter().map(|d| d.pack()).collect();
+            (insts, p.waits.clone(), p.succs.clone())
+        };
+        let before = state(&m.progs[0]);
+        let mut sections = Vec::new();
+        assert_eq!(apply_speech(&mut m, &mut sections, "sm_90a", 88), Ok(0));
+        assert_eq!(apply_speech(&mut m, &mut sections, "sm_89", 88), Ok(3));
+        let roles = SegmentRoles::from_bytes(&sections[0].data).unwrap();
+        assert_eq!(
+            roles.programs[0].roles,
+            [CUBLASLT, CUBLASLT, CUBLASLT, INTERPRETER]
+        );
+        assert!(state(&m.progs[0]) == before);
+        let shapes: Vec<_> = lt_shapes(&m, &sections)
+            .into_iter()
+            .map(|s| (s.m, s.n, s.k))
+            .collect();
+        assert_eq!(shapes, [(88, 64, 128), (88, 128, 128)]);
+        assert_eq!(runtime_requires(&m, &sections)["cublaslt"], "12.0");
     }
 
     #[test]

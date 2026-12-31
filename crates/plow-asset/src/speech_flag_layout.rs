@@ -257,6 +257,64 @@ pub fn conv_object_segments(
         .collect()
 }
 
+/// A BF16 Q8GemmF32 a dense library GEMM computes: BF16 in and out, no bias, whole operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LibraryGemm {
+    pub m: u32,
+    /// Output columns of the multiply (both halves of a gated MLP).
+    pub n: u32,
+    pub k: u32,
+    /// The output is the residual: `C += A * W`.
+    pub accumulate: bool,
+    /// A gated MLP: the multiply writes `[m, gate | up]`, the gate follows.
+    pub glu: bool,
+}
+
+pub fn library_gemm(d: &DevInst64) -> Option<LibraryGemm> {
+    use packet::dev::{SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16};
+    let [m, n, k, activation, a_row0, stride, column, path] = d.i;
+    let residual = d.t[4] != TENSOR_NONE16;
+    let glu = activation == 3;
+    let accumulate = residual && d.t[4] == d.t[0] && d.fj[0] == 1.0f32.to_bits();
+    (d.op == DevOp::Q8GemmF32 as u16
+        && path == SPEECH_GEMM_PATH_BF16 | SPEECH_GEMM_PATH_ACT_IN | SPEECH_GEMM_PATH_ACT_OUT
+        && (activation == 0 || glu && n % 8 == 0)
+        && residual == accumulate
+        && !(glu && residual)
+        && d.t[3] == TENSOR_NONE16
+        && d.t[5] == TENSOR_NONE16
+        && [a_row0, stride, column] == [0; 3])
+        .then_some(LibraryGemm {
+            m,
+            n: if glu { 2 * n } else { n },
+            k,
+            accumulate,
+            glu,
+        })
+}
+
+/// An op between two library GEMMs with a direct kernel entry in the speech object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechNode {
+    /// BF16 RMSNorm of `rows` rows.
+    RmsNorm { rows: u32 },
+    /// BF16 bidirectional attention of `groups` (sequence, KV head) pairs.
+    BidirAttention { groups: u32 },
+}
+
+pub fn speech_node(d: &DevInst64) -> Option<SpeechNode> {
+    const VOX: u32 = 0x564F_5800;
+    if d.op == DevOp::RmsNormF32 as u16 && d.i[4] == 256 && d.i[1] <= 1 {
+        Some(SpeechNode::RmsNorm { rows: d.i[0] })
+    } else if d.op == DevOp::AttentionF32 as u16 && d.i[7] == VOX && d.i[6] == 0x201 {
+        Some(SpeechNode::BidirAttention {
+            groups: d.i[0] * d.i[4],
+        })
+    } else {
+        None
+    }
+}
+
 /// Conv1dF32 / ConvTranspose1dF32 flags (`j1`, wire `fj[2]`) assigned since layout 0.
 pub const CONV_FLAGS: u32 = 0xffe0_000c;
 /// AttentionF32 `i6` bits assigned since layout 0.
