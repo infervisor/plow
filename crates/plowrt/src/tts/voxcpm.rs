@@ -572,7 +572,9 @@ impl StepPacer {
             max_step_batch
         };
         let room = target.saturating_sub(active_len).min(free_slots);
-        let next = self.predict_step_ms(target).unwrap_or(self.chunk_ms * 0.5);
+        let next = self
+            .predict_step_ms(active_len + room)
+            .unwrap_or(self.chunk_ms * 0.5);
         let tight =
             self.realtime && min_runway_ms.is_some_and(|ms| ms < next + Self::RIDE_GUARD_MS);
         (room, if tight { 128 } else { usize::MAX })
@@ -636,8 +638,9 @@ impl StepPacer {
             return (room, cap);
         };
 
+        // The step that follows this wave, not the widest one allowed.
         let next_step_ms = self
-            .predict_step_ms(target_b)
+            .predict_step_ms(active_len + room)
             .unwrap_or(self.chunk_ms * 0.5);
         let pf_budget_ms = runway_ms - next_step_ms - Self::PREFILL_GUARD_MS;
 
@@ -1817,7 +1820,7 @@ fn worker_loop(
                 active.len(),
                 min_runway_ms,
                 max_b,
-                free_slots.len(),
+                free_slots.len().min(pending.len()),
                 pending[0].tokens.len(),
                 has_packed,
             );
@@ -2284,8 +2287,12 @@ fn worker_loop(
                     .filter(|(_, finished)| !**finished)
                     .filter_map(|(s, _)| s.runway_ms(now_emit, chunk_ms))
                     .reduce(f64::min);
-                let (max_admit, max_rows) =
-                    pacer.plan_ride(staying, min_runway_ms, max_b, free_slots.len());
+                let (max_admit, max_rows) = pacer.plan_ride(
+                    staying,
+                    min_runway_ms,
+                    max_b,
+                    free_slots.len().min(pending.len()),
+                );
                 let ride_cap = ride_cap.min(max_rows.saturating_sub(b_cap));
                 while riders.len() < max_admit.min(max_pk_reqs) {
                     let Some(job) = pending.front() else { break };
@@ -2920,7 +2927,9 @@ mod tests {
         // A stream about to run dry: a separate prefill waits, the narrowest tail still takes text.
         assert_eq!(p.plan_ride(16, Some(110.0), 48, 100), (16, 128));
         assert_eq!(p.plan_admission(16, Some(110.0), 48, 100, 90, true), (0, 0));
-        assert_eq!(p.plan_ride(16, Some(135.0), 48, 3).0, 3);
+        // The step to come is the one these three join (16 wide), not the widest allowed.
+        assert_eq!(p.plan_ride(8, Some(110.0), 48, 3), (3, usize::MAX));
+        assert_eq!(p.plan_admission(1, Some(155.0), 48, 9, 90, true), (9, 512));
     }
 
     #[test]

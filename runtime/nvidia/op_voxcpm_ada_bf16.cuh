@@ -606,7 +606,7 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_prefill_packed_attend(
         const uint16_t* v_base = k_base + (size_t)max_ctx * kv_dim;
         VoxAttnAcc a;
         const unsigned kv_off = kvh * 128u;
-        a.scan<4u>(qv, k_base + kv_off, v_base + kv_off, kv_dim, lane, 0u, 4u, pos + 1u, scale);
+        a.scan<8u>(qv, k_base + kv_off, v_base + kv_off, kv_dim, lane, 0u, 8u, pos + 1u, scale);
         const float inv = 1.f / a.l;
         float acc[4] = {a.acc[0] * inv, a.acc[1] * inv, a.acc[2] * inv, a.acc[3] * inv};
         vox_store_hd128(out + (size_t)t * q_dim + h * 128u, lane, acc);
