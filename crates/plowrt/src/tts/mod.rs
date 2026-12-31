@@ -50,6 +50,7 @@ pub mod serving {
 pub mod text_encoder;
 #[cfg(feature = "cuda")]
 pub mod voice_cond;
+mod voice_prefix;
 #[cfg(feature = "cuda")]
 pub mod voxcpm;
 

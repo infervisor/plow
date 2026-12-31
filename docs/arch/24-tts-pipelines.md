@@ -60,6 +60,18 @@ language or normalization is a prep change, not a runtime one.
   at load; without them, the whole prefix) and emits all but `stream.hold_tokens`,
   crossfading `stream.fade_samples`; the LM yields while a first chunk renders.
 
+## Shared pieces for a stepped driver
+
+- `sched/playback.rs` (`StepPacer`): which waiting streams join the batch and when, from measured
+  step and prefill rungs and each stream's runway (audio sent beyond what has played).
+- `tts/voice_prefix.rs` (`VoicePrefixes`): device cache of the KV rows a reference clip leaves at
+  the head of a cloning prompt; a cached voice's text joins the packed prefill at that offset.
+- A token-batched tail (`step_tail_ride.b{B}.r{R}`, VoxCPM2) runs joining requests' text as extra
+  rows of the live streams' language-model pass; `examples/voxcpm_parity.rs` checks it and the
+  voice cache against the plain paths.
+- `PLOW_MAX_QUEUED_REQUESTS` bounds the queue (default four per stream of the widest step);
+  beyond it a request gets HTTP 429 with `Retry-After`.
+
 ## Adding another TTS family
 
 1. Reuse a driver (new profile / parameters / strings) or introduce a versioned driver when the

@@ -15,6 +15,7 @@ pub mod het;
 pub mod kv_budget;
 pub mod mdq;
 pub mod multistep;
+pub mod playback;
 pub mod prefill;
 pub mod ride;
 pub mod row_plan;
