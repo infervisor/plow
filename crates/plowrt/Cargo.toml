@@ -76,9 +76,9 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "fla
 sha2.workspace = true
 # Ids the server mints (request, session, turn; `serve::session`): sortable 64-bit, tagged; W3C
 # traceparent parsing and span ids. Not `monotonic`: minted session ids must not be guessable.
-svid = { version = "0.6.0", default-features = false, features = ["bits-high-rand"] }
+svid = { version = "0.7.0", default-features = false, features = ["bits-high-rand"] }
 # The voice turn table (`serve::turns`): TTL + size-bounded concurrent cache.
-svcache = "0.1.1"
+svcache = "0.2.0"
 # The random half of a minted W3C trace id; already in the lock through svid.
 rand = "0.9"
 
