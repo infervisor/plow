@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # Build plow's Trainium ops from this checkout and run them on one idle Trainium2 chip.
 #
-#   scripts/bench/neuron_check.sh --venv VENV --out DIR [--first-core N | --no-chip]
+#   scripts/bench/gpuq.py --vendor aws submit check 1 scripts/bench/neuron_check.sh --venv VENV --out DIR
+#   scripts/bench/neuron_check.sh --venv VENV --out DIR --no-chip
 #
 # 1. checks the tools, 2. builds plowc and neuron_op_check, 3. lowers, simulates and compiles the
-# projections below, 4. runs them on core N against a CPU reference, 5. calibrates core N, then the
-# chip's 8 cores together (N..N+7, N a multiple of 8). --no-chip stops after 3.
+# projections below, 4. runs them on the leased chip's first core against a CPU reference,
+# 5. calibrates that core, then the chip's 8 cores together. --no-chip stops after 3.
 # DIR gets ops/ (programs, NEFFs), ops.jsonl, core.json, chip.json, logs and versions.txt.
 # VENV holds the Neuron SDK's nki (>= 0.8), neuronx-cc and ml_dtypes.
 # Steps 2 and 3 load the host CPU: do not run them beside a timed benchmark.
 set -euo pipefail
 
-venv='' out='' first='' chip=1
+venv='' out='' chip=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --venv) venv=${2:?}; shift 2 ;;
         --out) out=${2:?}; shift 2 ;;
-        --first-core) first=${2:?}; shift 2 ;;
         --no-chip) chip=0; shift ;;
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
@@ -47,8 +47,9 @@ print("\n".join(bad) or f"nki {nki}, neuronx-cc {ncc}", file=sys.stderr)
 sys.exit(bool(bad))
 PY
 if [ "$chip" = 1 ]; then
-    [[ "$first" =~ ^[0-9]+$ ]] && [ $((first % 8)) -eq 0 ] || stop "--first-core must be a multiple of 8"
-    [ -e "/dev/neuron$((first / 8))" ] || stop "no /dev/neuron$((first / 8)) for core $first"
+    # The lease names physical cores; the node may default to paired ones.
+    [ -n "${GPULEASE_DEVICES:-}" ] && [ "${NEURON_LOGICAL_NC_CONFIG:-}" = 1 ] || stop "not under a gpuq lease (or pass --no-chip)"
+    first=$((${GPULEASE_DEVICES%%,*} * 8))
     ldconfig -p | grep -q 'libnrt\.so\.1' || [ -e /opt/aws/neuron/lib/libnrt.so.1 ] || stop "no libnrt.so.1"
 fi
 mkdir -p "$out/ops"

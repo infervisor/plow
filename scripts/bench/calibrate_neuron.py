@@ -6,7 +6,7 @@
   calibrate_neuron.py --sim --compile          no device: simulator values, NEFF builds only
 
 The Neuron counterpart of calibrate_ceilings.py. Run it on an otherwise idle chip, picked with
-NEURON_RT_VISIBLE_CORES (--chip needs the chip's whole range, e.g. 0-7). Needs nki >= 0.8 and
+NEURON_RT_VISIBLE_CORES (--chip needs the chip's whole range, e.g. 0-7; a gpuq lease sets it). Needs nki >= 0.8 and
 neuronx-cc. Kernels compile under $TMPDIR."""
 
 import json, os, subprocess, sys, time
@@ -240,8 +240,8 @@ def chip():
     """One process per core, released together by a file, each timing the same 32 KiB-per-partition read."""
     import tempfile
 
-    lo, hi = os.environ["NEURON_RT_VISIBLE_CORES"].split("-")
-    cores = list(range(int(lo), int(hi) + 1))
+    spans = [s.split("-") for s in os.environ["NEURON_RT_VISIBLE_CORES"].split(",")]
+    cores = [c for s in spans for c in range(int(s[0]), int(s[-1]) + 1)]
     assert len(cores) == 8 and cores[0] % 8 == 0, "--chip needs the 8 cores of one chip"
     gate = os.path.join(tempfile.mkdtemp(prefix="calibrate_neuron_gate_"), "go")
     ps = [

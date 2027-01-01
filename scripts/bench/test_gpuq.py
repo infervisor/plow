@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -164,6 +165,28 @@ class QueueTests(unittest.TestCase):
                 gpuq.work(root)
                 audit.assert_not_called()
                 self.assertEqual(launch.call_args.args[0][1:4], ["--devices", "nvidia:0,amd:1", "x"])
+
+    def test_aws_jobs_run_side_by_side_on_their_own_chips(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for n in (1, 2):
+                gpuq.save(root / f"{n}.json", dict(state="queued", ngpu=1, label=str(n), command=["true"],
+                                                   cwd=directory, vendor="aws", devices="aws:3" if n == 2 else None))
+            both = threading.Barrier(2, timeout=10)
+            clock = iter(range(0, 100000, 600))
+            with patch.object(gpuq, "gpu_count", return_value=16), \
+                 patch.object(gpuq.platform, "system", return_value="Linux"), \
+                 patch.object(gpuq.os, "access", return_value=True), \
+                 patch.object(gpuq.time, "monotonic", side_effect=lambda: next(clock)), \
+                 patch.object(gpuq.time, "sleep", side_effect=lambda s: threading.Event().wait(0.01)), \
+                 patch.object(gpuq.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "GPU: no foreign compute procs\n")), \
+                 patch.object(gpuq.subprocess, "Popen") as launch:
+                launch.return_value.pid = 123
+                launch.return_value.wait.side_effect = lambda: both.wait() * 0
+                gpuq.work(root)
+            leases = sorted(call.args[0][1:-1] for call in launch.call_args_list)
+            self.assertEqual(leases, [["--devices", "aws:3", "2"], ["--vendor", "aws", "-n", "1", "1"]])
+            self.assertTrue(all(json.loads((root / f"{n}.json").read_text())["state"] == "done" for n in (1, 2)))
 
 
 if __name__ == "__main__":

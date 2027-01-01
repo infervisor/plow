@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Persistent FIFO for campaign GPU jobs; gpulease owns device locks and audits."""
+"""Persistent FIFO for campaign GPU jobs; gpulease owns device locks and audits.
+
+The `aws` pool (Trainium) runs jobs side by side, one per free chip; other pools run one job at a time.
+"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -26,6 +30,8 @@ def save(path, value):
 
 def gpu_count(vendor=None):
     """Cards in the vendor's pool as gpulease counts them (nvidia-smi -L lines; one amd-smi process entry per GPU)."""
+    if vendor == "aws":
+        return len(list(Path("/dev").glob("neuron[0-9]*"))) or None
     if Path("/dev/nvidiactl").exists() and vendor != "amd":
         smi = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
         return None if smi.returncode else len(smi.stdout.splitlines())
@@ -93,6 +99,35 @@ def wait_job(path, runner):
             signal.signal(sig, handler)
 
 
+def run_job(root, path, job):
+    metal = platform.system() == "Darwin"
+    cancellation = path.with_suffix(".cancel")
+    vendor = ["--vendor", job["vendor"]] if job.get("vendor") else []
+    devices = job.get("devices")
+    with (root / (path.stem + ".log")).open("ab") as log:
+        # The runner outlives submitters; a later job must not inherit the first job's Plow knobs.
+        child_env = {key: value for key, value in os.environ.items() if not key.startswith("PLOW_")}
+        child_env["GPU_LEASE_TIMEOUT"] = str(job.get("lease_timeout", LEASE_TIMEOUT))
+        # Metal has no SMI process audit or gpulease/flock utility.
+        # Share an advisory lock across queue roots on this Mac.
+        metal_lock = None
+        if metal:
+            metal_lock = open("/tmp/plow-metal-gpu.lock", "a")
+            fcntl.flock(metal_lock, fcntl.LOCK_EX)
+        lease = ["--devices", devices] if devices else [*vendor, "-n", str(job["ngpu"])]
+        command = job["command"] if metal else [str(LEASE), *lease, job["label"], *job["command"]]
+        child = subprocess.Popen(command,
+                                 cwd=job["cwd"], env=child_env, stdout=log, stderr=subprocess.STDOUT)
+        job["pid"] = child.pid
+        save(path, job)
+        rc = wait_process(child, cancellation) if job.get("wait") else child.wait()
+        if metal_lock is not None:
+            metal_lock.close()
+    state = "cancelled" if cancellation.exists() else "done" if rc == 0 else "failed"
+    job.update(state=state, rc=rc, finished=time.time())
+    save(path, job)
+
+
 def work(root):
     render_nodes = list(Path("/dev/dri").glob("renderD*"))
     if Path("/dev/kfd").exists() and (not render_nodes or not all(os.access(p, os.R_OK | os.W_OK) for p in render_nodes)):
@@ -103,13 +138,19 @@ def work(root):
         except BlockingIOError:
             return
         idle = time.monotonic()
+        pool, running = ThreadPoolExecutor(max_workers=gpu_count("aws") or 1), []
         while time.monotonic() - idle < 1800:
+            for job in [job for job in running if job.done()]:
+                running.remove(job)
+                job.result()
             pending = []
             for path in sorted(root.glob("*.json")):
                 job = json.loads(path.read_text())
                 if job["state"] == "queued":
                     pending.append((path, job))
             if not pending:
+                if running:
+                    idle = time.monotonic()
                 time.sleep(1)
                 continue
             idle = time.monotonic()
@@ -131,37 +172,19 @@ def work(root):
                 continue
             job.update(state="running", runner_pid=os.getpid(), started=time.time())
             save(path, job)
-            with (root / (path.stem + ".log")).open("ab") as log:
-                # The runner outlives submitters; a later job must not inherit the first job's Plow knobs.
-                child_env = {key: value for key, value in os.environ.items() if not key.startswith("PLOW_")}
-                child_env["GPU_LEASE_TIMEOUT"] = str(job.get("lease_timeout", LEASE_TIMEOUT))
-                # Metal has no SMI process audit or gpulease/flock utility.
-                # Share an advisory lock across queue roots on this Mac.
-                metal_lock = None
-                if metal:
-                    metal_lock = open("/tmp/plow-metal-gpu.lock", "a")
-                    fcntl.flock(metal_lock, fcntl.LOCK_EX)
-                lease = ["--devices", devices] if devices else [*vendor, "-n", str(job["ngpu"])]
-                command = job["command"] if metal else [str(LEASE), *lease, job["label"], *job["command"]]
-                child = subprocess.Popen(command,
-                                         cwd=job["cwd"], env=child_env, stdout=log, stderr=subprocess.STDOUT)
-                job["pid"] = child.pid
-                save(path, job)
-                rc = wait_process(child, cancellation) if job.get("wait") else child.wait()
-                if metal_lock is not None:
-                    metal_lock.close()
-            state = "cancelled" if cancellation.exists() else "done" if rc == 0 else "failed"
-            job.update(state=state, rc=rc, finished=time.time())
-            save(path, job)
+            if job.get("vendor") == "aws":
+                running.append(pool.submit(run_job, root, path, job))
+                continue
+            run_job(root, path, job)
             idle = time.monotonic()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path)
-    parser.add_argument("--vendor", choices=["nvidia", "amd"], default=os.environ.get("GPU_LEASE_VENDOR") or None,
-                        help="lease pool on a mixed NVIDIA+AMD box; default queue root /tmp/plow-gpuq.<vendor>")
-    parser.add_argument("--devices", help="exact cards, e.g. nvidia:0,amd:1 (either vendor or both); "
+    parser.add_argument("--vendor", choices=["nvidia", "amd", "aws"], default=os.environ.get("GPU_LEASE_VENDOR") or None,
+                        help="lease pool: nvidia or amd on a mixed box, aws for Trainium chips; default queue root /tmp/plow-gpuq.<vendor>")
+    parser.add_argument("--devices", help="exact cards, e.g. nvidia:0,amd:1 (either vendor or both) or aws:3; "
                         "the ngpu argument must equal their count; default queue root /tmp/plow-gpuq.devices")
     sub = parser.add_subparsers(dest="action", required=True)
     submit = sub.add_parser("submit")
@@ -175,7 +198,9 @@ def main():
     sub.add_parser("run")
     sub.add_parser("status")
     args = parser.parse_args()
-    pool = "devices" if args.devices else args.vendor
+    if args.devices and args.devices.startswith("aws:"):
+        args.vendor = "aws"
+    pool = args.vendor if args.vendor == "aws" else "devices" if args.devices else args.vendor
     root = (args.root or Path("/tmp/plow-gpuq" + (f".{pool}" if pool else ""))).resolve()
     root.mkdir(parents=True, exist_ok=True)
     if args.action == "run":
