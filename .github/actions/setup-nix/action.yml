@@ -1,0 +1,23 @@
+name: Set up Nix and the cargo cache
+description: >-
+  Installs Nix for the flake's dev shells and, when a cache key is given,
+  restores the cargo cache. The cache is saved only from pushes to main, so
+  pull requests read main's cache and never write their own. A pull request
+  that changes flake.nix or flake.lock (the Rust toolchain) starts cold.
+inputs:
+  cargo-cache-key:
+    description: Shared key for Swatinem/rust-cache. Leave empty to skip the cargo cache.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: cachix/install-nix-action@v31
+    - if: inputs.cargo-cache-key != ''
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.cargo-cache-key }}
+        save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        # Save even when a test fails: the compiled dependencies are still good,
+        # and main going red should not leave every pull request cold.
+        cache-on-failure: true

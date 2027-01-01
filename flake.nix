@@ -455,6 +455,17 @@
             cargoBuildFlags = [ "--package" "plowrt" ];
             # Every test binary runs: a failure in one does not hide the rest.
             cargoTestFlags = [ "--package" "plowrt" "--no-fail-fast" ];
+            # The check phase compiles some 50 test binaries, and on the release
+            # profile (fat LTO, one codegen unit) each is a whole-program LTO
+            # link: 58 of this package's 70 minutes in CI. The tests still build
+            # optimized (opt-level 3, no debug assertions); only link-time
+            # optimization is dropped for them. The installed binaries were
+            # copied aside after the build phase (cargoInstallPostBuildHook), so
+            # they keep fat LTO.
+            preCheck = ''
+              export CARGO_PROFILE_RELEASE_LTO=off
+              export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            '';
 
             meta = {
               description = "plow host runtime — CPU + GPU in one binary on Linux (drivers dlopen'd), CPU-only on darwin";

@@ -1,0 +1,351 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    # ready_for_review: a draft skips CI, so it runs when marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push cancels the older run, on a pull request and on main alike.
+# Cancelling main is safe: release.yml publishes only after a run passes, and
+# the next passing run releases everything since the last release.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Every job runs on GitHub-hosted runners: sandboxed, so fork pull requests get
+# the same checks as ours, and free for a public repository. No job needs a
+# GPU: the CUDA and ROCm drivers are `dlopen`ed at run time and nothing here
+# runs a kernel. Publishing a release is release.yml, after this workflow
+# passes on main. Draft pull requests run nothing: every job is skipped until
+# the pull request is marked ready for review.
+jobs:
+  # Fast repository checks in the `ci` shell: workflow lint, formatting, and
+  # the recipe, repo-structure and perf-tool validators.
+  lint:
+    name: Lint and repo checks
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: nix develop .#ci --command bash -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - name: Lint workflows (actionlint)
+        run: actionlint
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+      - name: Reject stale perf tool paths
+        run: |
+          old_path='perf-data/'"harness/"
+          ! git grep -n --fixed-strings "$old_path" -- .
+      - name: Reject new amd-bench performance consumers
+        run: scripts/check_amd_bench_consumers.sh
+      - name: Self-test fusion-ladder result tools
+        run: |
+          python3 perf-data/tools/fusion_ladder_results.py --self-test
+          python3 perf-data/tools/fusion_ladder_run.py --self-test
+      - name: Self-test bench/serve parity checker
+        run: python3 perf-data/tools/check_bench_serve_parity.py --self-test
+      - name: Check repo structure, workspace deps and CMake/plowc hygiene
+        run: python3 -m unittest scripts/tests/test_repo_structure.py
+      - name: Self-test recipe tools
+        run: |
+          python3 scripts/check_recipe.py --self-test
+          python3 scripts/render_recipe.py --self-test
+      - name: Check recipes describe their builds
+        run: |
+          python3 scripts/check_recipe.py recipes/*/*/*.toml
+          python3 scripts/render_recipe.py recipes/*/*/*.toml --check
+
+  # The Rust workspace and the C runtime on Linux and macOS, in the `ci` shell.
+  # No GPU toolchain or driver required. Each OS runs as two parallel jobs:
+  # `workspace` (type-check and test the whole workspace) and `plowrt` (the
+  # runtime's feature sets, linkage checks and the C kernel oracles). As one
+  # job per OS, macOS took 47 minutes; split, the longer half is about 30.
+  rust-tests:
+    name: Rust tests (${{ matrix.os }}, ${{ matrix.part }})
+    if: github.event.pull_request.draft != true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [Linux, macOS]
+        part: [workspace, plowrt]
+        include:
+          - os: Linux
+            runner: ubuntu-24.04
+          - os: macOS
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: nix develop .#ci --command bash -euo pipefail {0}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          cargo-cache-key: rust-${{ matrix.part }}-${{ matrix.runner }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+      - name: Type-check workspace
+        if: matrix.part == 'workspace'
+        run: cargo check --locked --workspace --all-targets
+      - name: Test workspace
+        if: matrix.part == 'workspace'
+        run: |
+          cargo test --locked --workspace --no-fail-fast 2>&1 | awk '
+            { print }
+            /^test [[:alnum:]_:]+ \.\.\. FAILED$/ { print "::error::Failed test " $2 }
+            /panicked at .*\.rs:[0-9]+/ { print "::error::" $0 }
+          '
+      - name: Test CPU runtime (scalar fallbacks)
+        if: matrix.part == 'plowrt'
+        run: cargo test --locked -p plowrt --no-default-features --features cpu
+      - name: Test CPU runtime (default host optimizations)
+        if: matrix.part == 'plowrt'
+        run: cargo test --locked -p plowrt --features cpu
+      # `serve` performs no network I/O, and that is the property the whole
+      # producer/consumer split rests on: the CLI fetches, in a separate
+      # process, and the serving binary needs no egress. A dependency edge is
+      # how it would silently stop being true, so the serve-only feature set is
+      # asserted to contain no HTTP or TLS crate. `dist` is the feature that
+      # legitimately adds them, and it is not in this set.
+      # The store, the reference grammar, the selector and the pull pipeline all
+      # run against a `file://` fixture, so this needs no network and no GPU.
+      - name: Test distribution (dist)
+        if: matrix.part == 'plowrt'
+        # Quoted: a plain scalar ending in `::` is a YAML mapping indicator, and
+        # GitHub then refuses the whole workflow before any job starts.
+        run: "cargo test --locked -p plowrt --no-default-features --features cpu,dist --lib dist::"
+      - name: Check serve links no HTTP/TLS crate
+        if: matrix.part == 'plowrt'
+        run: |
+          tree=$(cargo tree --locked -p plowrt --features cuda,hsa,cpu -e normal)
+          for crate in ureq rustls hyper-tls native-tls reqwest openssl; do
+            if grep -qE "^[^a-z]*${crate} v" <<<"$tree"; then
+              echo "FAIL: ${crate} is reachable from a serve-only plowrt build"
+              exit 1
+            fi
+          done
+          echo "serve-only build links no HTTP/TLS crate"
+      # The feature set the README's quickstart tells people to build, and the
+      # only step that compiles the CUDA and HSA backends at all. `cargo check
+      # --workspace --all-targets` above runs on default features,
+      # so every `#[cfg(feature = "cuda")]` and `#[cfg(feature = "hsa")]`
+      # line is invisible to it — which is how a `chat_stop_ids` call in
+      # `exec/gpu.rs` sat one argument short of its own signature until someone
+      # tried the documented build. Neither driver is linked (both are
+      # `dlopen`ed), so this needs no CUDA or ROCm on the runner.
+      - name: Type-check GPU backends (cuda,hsa)
+        if: matrix.part == 'plowrt' && runner.os == 'Linux'
+        run: cargo check --locked -p plowrt --all-targets --features cuda,hsa
+      - name: Check plowrt links only libc/libm/libgcc_s (CUDA/ROCm dlopen-only)
+        if: matrix.part == 'plowrt' && runner.os == 'Linux'
+        run: |
+          check_linkage() {
+            cargo build --locked -p plowrt --bin plowrt "$@"
+            bad=$(readelf -d "${CARGO_TARGET_DIR:-target}/debug/plowrt" | awk -F'[][]' '/\(NEEDED\)/{print $2}' | grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' || true)
+            if [ -n "$bad" ]; then
+              echo "FAIL: plowrt dynamically links unexpected shared libraries:"
+              echo "$bad"
+              exit 1
+            fi
+            echo "plowrt links only base glibc/libgcc_s (CUDA/ROCm are dlopen-only)"
+          }
+          check_linkage --no-default-features --features cuda,hsa,cpu,dist
+          check_linkage --features cuda,hsa,cpu,dist
+      - name: Test runtime host paths (cuda,hsa)
+        if: matrix.part == 'plowrt' && runner.os == 'Linux'
+        run: cargo test --locked -p plowrt --features cuda,hsa --lib
+      - name: Type-check Apple backends (metal,ane)
+        if: matrix.part == 'plowrt' && runner.os == 'macOS'
+        run: cargo check --locked -p plowrt --all-targets --features metal,ane
+      - name: Test CPU kernel oracles (CMake)
+        if: matrix.part == 'plowrt'
+        run: |
+          cmake -S runtime -B build-cpu -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cpu --parallel 2
+          ctest --test-dir build-cpu --output-on-failure --no-tests=error --parallel 2
+
+  # Lean correctness and the knob/perf checkpoints (CPU only), in the `lean`
+  # shell: the hosted tools plus elan, without the GPU toolchains.
+  lean-gates:
+    name: Lean proofs and gates
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: nix develop .#lean --command bash -euo pipefail {0}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          cargo-cache-key: lean-${{ hashFiles('flake.lock', 'flake.nix') }}
+      # The pinned Lean toolchain; the verifier itself is always rebuilt, so
+      # its identity check never reads a cached binary.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-upstream-${{ runner.os }}-${{ hashFiles('lean-plow/lean-toolchain') }}
+      # Build the pinned plow_verify, audit every endpoint's acceptance theorems
+      # for sorry/unapproved axioms, check the binary against
+      # lean-plow/approved-verifiers.json, and run the explicit list of ignored
+      # CPU-verifier tests (docs/bringup/03-lean-verify.md).
+      - name: Lean correctness (build, proof audit, CPU verifier suites)
+        run: scripts/lean_correctness_ci.sh
+      # Checkpoint S for every knob this change touches (scripts/knob_scope_ci.sh).
+      # Passes at once when no knob is touched. Checking a touched knob needs
+      # the production checkpoint (KNOB_SCOPE_HF_DIR, KNOB_SCOPE_RECIPE), which
+      # no hosted runner has: the script then warns, naming the unchecked
+      # knobs, and checkpoint S for them is run by hand on a host that has it.
+      - name: Knob scope (checkpoint S)
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          scripts/knob_scope_ci.sh "$BASE_SHA"
+      # Checkpoint P on default flips (scripts/perf_gate_ci.sh): a change to a
+      # production default or Qualified status needs a committed
+      # perf-certs/<knob>.json that the plow_verify built above accepts.
+      - name: Perf gate (checkpoint P)
+        run: scripts/perf_gate_ci.sh "$BASE_SHA"
+
+  # The three Nix jobs below run in parallel on separate runners. As one job
+  # they took about 100 minutes end to end; split, the longest (the package
+  # build) sets the pace at about 75.
+
+  # The flake's GPU toolchains (ROCm, CUDA) and the build-script checks that
+  # need them. Nothing here compiles a kernel.
+  gpu-toolchain-checks:
+    name: GPU toolchain checks (gfx942)
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The two SDKs are several GB each; a stock runner has about 14 GB free.
+      - name: Free disk for the GPU toolchains
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+      - uses: ./.github/actions/setup-nix
+      # The toolchains come from vendor servers and GitHub; one retry for a
+      # download that fails.
+      - name: Enter Nix shell
+        run: nix develop --command true || { sleep 30; nix develop --command true; }
+      # Both need the flake's ROCm toolchain (build_gfx942.sh refuses to run without it), and
+      # neither compiles a kernel: PLOW_DEFINES_ONLY resolves the axes in seconds. The first
+      # asserts the PLOW_HSACO_CONFIG path derives the object set from a packet and refuses a
+      # disagreeing environment by name; the second asserts every checked-in recipe's
+      # `[objects].env` produces the -D set `check_recipe.py` would later compare against.
+      - name: Check build_gfx942.sh packet-config path
+        run: nix develop --command scripts/build_gfx942_config_selftest.sh
+      - name: Check recipes' object env against build_gfx942.sh
+        run: nix develop --command python3 scripts/tests/test_recipe_objects_env.py
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  # The flake's default package: plowrt with cuda,hsa on the release profile,
+  # and its test suite (the derivation's check phase). The slowest job in CI.
+  nix-package:
+    name: Nix package (plowrt)
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disk for the release build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: ./.github/actions/setup-nix
+      - name: Build default package
+        run: nix build --print-build-logs
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  # release.yml runs only on main. Build and publish the same artifact here,
+  # into a directory, so a change that breaks the release fails on its pull
+  # request.
+  release-dry-run:
+    name: Release dry run
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disk for the release build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: ./.github/actions/setup-nix
+      - name: Self-test next-release.sh
+        run: bash scripts/ci/next-release.sh --self-test
+      - name: Build, check and publish the release into a directory
+        run: |
+          semver="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          out="$(nix build .#plowrt-release --no-link --print-out-paths)"
+          bash scripts/ci/check-release.sh "$semver" "$out"
+          work="$(mktemp -d)"
+          tar -xzf "$out"/*.tar.gz -C "$work" --strip-components=1
+          "$work/plowrt" push-runtime --release "$out" --install-script scripts/install.sh \
+            --to "file://$work/registry"
+          test -s "$work/registry/v1/plow-runtime/latest"
+          rm -rf "$work"
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  # One stable check for the main ruleset to require, whatever the jobs above
+  # are called or however their matrices change.
+  ci-passed:
+    name: CI passed
+    if: always() && github.event.pull_request.draft != true
+    needs: [lint, rust-tests, lean-gates, gpu-toolchain-checks, nix-package, release-dry-run]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job above to pass
+        env:
+          LINT: ${{ needs.lint.result }}
+          RUST_TESTS: ${{ needs.rust-tests.result }}
+          LEAN_GATES: ${{ needs.lean-gates.result }}
+          GPU_TOOLCHAIN_CHECKS: ${{ needs.gpu-toolchain-checks.result }}
+          NIX_PACKAGE: ${{ needs.nix-package.result }}
+          RELEASE_DRY_RUN: ${{ needs.release-dry-run.result }}
+        run: |
+          failed=0
+          for job in LINT RUST_TESTS LEAN_GATES GPU_TOOLCHAIN_CHECKS NIX_PACKAGE RELEASE_DRY_RUN; do
+            echo "$job: ${!job}"
+            [ "${!job}" = success ] || failed=1
+          done
+          exit "$failed"
