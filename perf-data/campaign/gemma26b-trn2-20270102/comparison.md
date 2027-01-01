@@ -62,8 +62,41 @@ of every expert's hidden features, so the 8 routed experts are 16 pieces, 2 per 
 | Turn a full K block into its transposed FP8 form | 3.5 us | exact |
 | Embedding rows from a row-major table, 1 / 128 rows | 3.4 / 5.9 us | below 1e-7 |
 
-Steps queued back to back read the rows the previous step wrote. None of this is inside the full layer yet, and a global
-layer has not run.
+Steps queued back to back read the rows the previous step wrote. None of this is inside the full layer yet.
+
+## Global layer
+
+Layer 5 with real weights and real KV at 640 tokens, on 8 cores: output cosine 0.99999 at 32 rows, 7.97 of 8 experts the
+same, all cores identical. Each KV head's rows are split over 4 cores. Attention and each further whole layer in a chain,
+microseconds, all 128 experts read at every row count; contexts above 640 use random KV and were checked against FP64:
+
+| Rows | Whole layer, 640 | Attention, 640 | 4K | 16K | 64K |
+|---|---|---|---|---|---|
+| 1 | 428 | 71 | 63 | 76 | 130 |
+| 8 | 489 | 82 | 105 | 194 | 709 to 757 |
+| 32 | 561 to 586 | 139 | 246 | 564 | 4462 |
+
+64K at 8 and 32 rows is slower than its KV bytes explain, and the cause is not known.
+
+Attention scores are at most 32.1 in all 30 layers, because q and k are normalised and their gains are constants. `exp` in
+FP32 therefore needs no max. Without it, 5 sliding layers at 32 rows take 2.86 ms instead of 2.90 (mean of 4 chips, both
+versions on each chip) with the same accuracy.
+
+## Prefill and mixed steps, sliding layer, 8 cores
+
+| Kernel | 128 rows | 512 rows | 1024 rows |
+|---|---|---|---|
+| Attention, per 128-token tile and KV head | 7.0 us | 7.0 us | 7.0 us |
+| One expert, every row | 21.1 us | 70.7 us | 136.6 us |
+| One expert, its own rows gathered, per block of 128 | | 26.5 us | 35.5 us |
+
+Every row through every expert wins at 128 rows; gathering wins from 512. Several prompts share a chunk: changing one
+prompt's cache changed no bit of the others. Kernel sums put prefill near 11600, 27000 and 32000 tokens/s per chip at 128,
+512 and 1024 rows. That leaves out norms, RoPE, KV quantising, the router and the exchanges; the layer as assembled gives
+about 4400 at 128.
+
+Prompt rows added to a 32-row decode step, everything except attention: 32 more rows cost 3% in the experts and 11% in
+all; 96 more cost 45%.
 
 ## What changed a kernel
 
