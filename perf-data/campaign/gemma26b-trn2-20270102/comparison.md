@@ -6,6 +6,53 @@ kernels: plow does not emit them yet.
 
 Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Datasheet: 2900.
 
+
+## Whole model on one chip
+
+All 30 layers, embedding, head, token exchange and KV writes in one program per step, 8 cores, prototype kernels driven from
+a host script (not plowrt yet). Real prompts of 24 to 1841 tokens, steps queued back to back, host clock, first launch
+excluded:
+
+| Rows | ms per step | tokens/s | vLLM-Neuron, same model and node |
+|---|---|---|---|
+| 1 | 9.23 | 108 | 13.1 to 14.1 ms |
+| 32 | 16.74 | 1910 | |
+
+Two chips each. The peer figure is time per output token through its server; this one has no server around it, so the two
+are not yet like for like. Positions and write indices were on the device before the clock started. Runs that generate text
+and start cold take 9.5 to 10.3 ms per step at 1 row.
+
+Against the FP32 reference with the reference's tokens fed in: top-1 agrees on 381 of 384 tokens at 1 row and 3040 of 3072
+at 32, mean KL 0.002. Hugging Face in BF16 agrees on 98.2% of the same 32-row tokens, the chip on 99.0%.
+
+HBM: at most 8.75 GB per stack at 1 row and 9.95 at 32, of 23.5 usable.
+
+## Where the data sits
+
+HBM is NUMA (docs/bringup/isa/trn2.md, section 1): with the chip busy a core reads its own stack at 300 to 352 GB/s and the
+other stack of its half at 108. At 1 row half of the cores were reading routed experts from the other stack. Splitting every
+expert over the four stacks, 176 of 704 hidden features each, keeps every read local. Five chained sliding layers:
+
+| Rows | Experts split by chip half | By stack |
+|---|---|---|
+| 1 | 1134 us | 774 us |
+| 32 | 2886 to 3216 us | 3231 to 3280 us |
+
+Same accuracy, and both row counts read one stored copy. The whole-model figures above still use the first layout.
+
+## KV in host memory
+
+Each chip has a PCIe Gen4 x8 link, shared by pairs of chips: 13.9 GB/s to the device and 14.3 back.
+
+| One sequence | FP8 KV | Park | Restore |
+|---|---|---|---|
+| 4K | 147 MB | 10.6 ms | 11.1 ms |
+| 32K | 440 MB | 31.4 ms | 32.7 ms |
+| 128K | 1447 MB | 102 ms | 105 ms |
+
+Restoring slows a decode step on the same chip by under 2%, parking by 12 to 25%. Reading the KV of 128 sequences at 4K from
+the host would take 1.35 s per step, so host memory holds only idle sequences.
+
 ## Kernels, all 8 cores running
 
 | Kernel | Rows | Time per core | GB/s per core | Share of ceiling |
