@@ -1,32 +1,35 @@
-//! The packet of a decode step: which HBM stack holds each tensor and what every core binds.
+//! The packet of the decode steps: which HBM stack holds each tensor and what every core binds.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use hwspec::aws::isa::Dtype::{self, Bf16, Fp32, Fp8E4m3, Int32, Uint32};
-use hwspec::aws::isa::PARTITIONS;
+use hwspec::aws::isa::{NeuronIsa, PARTITIONS};
 use hwspec::IsaLevel;
 use plow_asset::neuron_packet::{
     Binding, Kind, NeuronPacket, PlacedTensor, Program, Role, Stage, Table, IN_PLACE, VERSION,
 };
-use plow_asset::step_plan::{Arg, StepOp, StepPlan};
+use plow_asset::step_plan::{Arg, Cache, Op, Span, StepOp, StepPlan, RANK_COLUMNS};
 use plow_asset::tile_program::{bytes_of, Io};
 
+use super::tables::{self, SlotColumn, SEAL_COLUMNS, SLOT_COLUMNS};
 use super::weights::{halved, le_bytes, Files, Packer, Packing, EXPERT_LAYERS};
-use super::{step_plan, tables, Chip, StepSpec, BLOCK, CHUNK};
+use super::{step_plan, Chip, BLOCK, CHUNK};
 use crate::checkpoint::TensorReader;
 use crate::config::Cfg;
 
 /// The name neuronx-cc gives the first tensor a program allocates and returns.
 const SAMPLED: &str = "output_0";
+/// Arguments of a move that are the caches it reads.
+const FROM: &str = "from_";
 
-/// A lowered decode step: two plans to compile, and the packet that binds them.
+/// The lowered decode steps: the plans to compile, and the packet that binds them.
 pub struct NeuronStep {
-    pub decode: StepPlan,
-    pub seal: StepPlan,
+    pub plans: Vec<StepPlan>,
     pub packet: NeuronPacket,
     cfg: Cfg,
-    chip: Chip,
+    rungs: Vec<Chip>,
+    context: u32,
     pack: Packing,
 }
 
@@ -38,308 +41,607 @@ enum Share {
     Stack,
 }
 
+/// What a program sees under an argument's name.
 struct Use {
-    arg: Arg,
+    /// The tensor's name in the packet, before its holder's.
+    tensor: String,
+    dtype: Dtype,
+    /// Of the argument, and of the tensor where that is longer.
+    shape: Vec<u32>,
+    whole: Option<Vec<u32>>,
+    /// Elements the second core of a stack skips.
+    skip: u64,
     share: Share,
     /// Given the holder's number: a core or a stack.
     kind: Box<dyn Fn(u32) -> Kind>,
 }
 
-fn arg(name: &str, dtype: Dtype, shape: &[u32]) -> Arg {
-    Arg {
-        name: name.into(),
+fn used(
+    name: &str,
+    dtype: Dtype,
+    shape: &[u32],
+    share: Share,
+    kind: Box<dyn Fn(u32) -> Kind>,
+) -> Use {
+    Use {
+        tensor: name.into(),
         dtype,
         shape: shape.into(),
-        in_place: false,
-    }
-}
-
-fn experts_args(chip: &Chip, layers: u32) -> Vec<(Arg, String)> {
-    let s = &chip.shape;
-    let (w, k) = (s.expert_hidden, s.hidden);
-    let groups = layers.div_ceil(EXPERT_LAYERS);
-    let both = |g: u32| {
-        let n = EXPERT_LAYERS.min(layers - g * EXPERT_LAYERS) * s.experts;
-        [
-            (
-                arg(
-                    &format!("experts_in_{g}"),
-                    Fp8E4m3,
-                    &[n, PARTITIONS, 2 * k * w],
-                ),
-                format!("experts_in.g{g}"),
-            ),
-            (
-                arg(
-                    &format!("experts_out_{g}"),
-                    Fp8E4m3,
-                    &[n, w, k * PARTITIONS],
-                ),
-                format!("experts_out.g{g}"),
-            ),
-        ]
-    };
-    (0..groups).flat_map(both).collect()
-}
-
-/// Every tensor of the step, in the order of the executable's parameters.
-fn uses(cfg: &Cfg, chip: &Chip, pack: &Packing) -> Vec<Use> {
-    let (s, p) = (&chip.shape, PARTITIONS);
-    let (k, layers) = (s.hidden, cfg.layers);
-    let kind = |k: Kind| move |_: u32| k.clone();
-    let weight = |arg: Arg, share: Share, file: Box<dyn Fn(u32) -> String>| Use {
-        arg,
+        whole: None,
+        skip: 0,
         share,
-        kind: Box::new(move |i| Kind::Weight { file: file(i) }),
-    };
-    let per = |name: &'static str, by: &'static str| -> Box<dyn Fn(u32) -> String> {
-        Box::new(move |i| format!("{name}.{by}{i}.bin"))
-    };
-    let same = |name: &'static str| -> Box<dyn Fn(u32) -> String> {
-        Box::new(move |_| format!("{name}.bin"))
-    };
-    let state = |arg: Arg, k: Kind| Use {
-        arg,
-        share: Share::Core,
-        kind: Box::new(kind(k)),
-    };
-    let scale_columns = s.experts * (4 + k);
-    let mut out = vec![
-        weight(
-            arg("dense", Fp8E4m3, &[p, pack.tiles * p]),
-            Share::Core,
-            per("dense", "c"),
-        ),
-        weight(
-            arg("constants", Fp32, &[p, pack.columns]),
-            Share::Core,
-            per("constants", "c"),
-        ),
-        weight(
-            arg("router", Bf16, &[layers, p, k, s.experts]),
-            Share::Stack,
-            same("router"),
-        ),
-        weight(
-            arg("expert_scale", Fp32, &[layers, p, scale_columns]),
-            Share::Stack,
-            per("expert_scale", "s"),
-        ),
-        weight(
-            arg("embedding", Bf16, &[cfg.vocab, cfg.hidden]),
-            Share::Stack,
-            same("embedding"),
-        ),
-        weight(
-            arg("head", Bf16, &[s.vocab_chunks, p, k, CHUNK]),
-            Share::Core,
-            per("head", "c"),
-        ),
-        weight(
-            arg("rank", Int32, &[1, 2 + s.routed]),
-            Share::Core,
-            per("rank", "c"),
-        ),
-        weight(
-            arg("core", Fp32, &[p, chip.cores + s.vocab_chunks]),
-            Share::Core,
-            per("core", "c"),
-        ),
-    ];
-    for (a, file) in experts_args(chip, layers) {
-        out.push(weight(
-            a,
-            Share::Stack,
-            Box::new(move |i| format!("{file}.s{i}.bin")),
-        ));
+        kind,
     }
-    let (ring, blocks) = (s.ring_blocks, s.global_blocks);
-    let (sliding, global) = (s.sliding_layers * p, s.global_layers * p);
-    let (key, pair) = (s.sliding_head * p, 2 * s.global_head * p);
-    let empty = Kind::StateFrom {
-        file: "global_scale.bin".into(),
+}
+
+fn elements(shape: &[u32]) -> u64 {
+    shape.iter().map(|d| u64::from(*d)).product()
+}
+
+/// The arguments an op reads and those it updates in place.
+fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
+    let (reads, writes): (Vec<&str>, Vec<&str>) = match op {
+        Op::StepInputs => (vec!["position", "cache_row", "rank"], vec![]),
+        Op::Receive { values } => (values.iter().map(String::as_str).collect(), vec![]),
+        Op::Send { values } => (vec![], values.iter().map(String::as_str).collect()),
+        Op::Embedding { .. } => (vec!["embedding", "token"], vec![]),
+        Op::LayerInputs {
+            cache,
+            open,
+            expert_scales,
+            ..
+        } => {
+            let (scales, block) = match cache {
+                Cache::Sliding(_) => (&["sliding_k_scale", "sliding_v_scale"][..], "sliding_open"),
+                Cache::Global(_) => (&["global_scale"][..], "global_open"),
+            };
+            let mut reads = [&["constants", "router"], scales].concat();
+            reads.extend(open.then_some(block));
+            reads.extend((*expert_scales > 0).then_some("expert_scale"));
+            (reads, vec![])
+        }
+        Op::NormInputs { .. } => (vec!["constants"], vec![]),
+        Op::HeadInputs { .. } => (vec!["constants", "core", "head"], vec![]),
+        Op::Linear { .. } | Op::GatedLinear { .. } => (vec!["dense"], vec![]),
+        Op::AttentionSliding { .. } => (vec!["sliding_kv", "sliding_open"], vec![]),
+        Op::AttentionGlobal { .. } => (vec!["global_kv", "global_open"], vec![]),
+        Op::AppendSliding { .. } => (
+            vec![],
+            vec!["sliding_kv", "sliding_open", "sliding_v_scale"],
+        ),
+        Op::AppendGlobal { .. } => (vec![], vec!["global_open"]),
+        Op::FetchExperts { experts } | Op::FixedExperts { experts, .. } => {
+            let of = |d: &str| format!("experts_{d}_{}", experts.tensor);
+            let mut reads = vec![of("in"), of("out")];
+            reads.push(match op {
+                Op::FetchExperts { .. } => "expert_scale".into(),
+                _ => "expert_select".into(),
+            });
+            return (reads, vec![]);
+        }
+        Op::NextToken => (vec![], vec!["token"]),
+        Op::SealSliding { .. } => (
+            vec!["sliding_open", "seal_row"],
+            vec!["sliding_kv", "sliding_k_scale"],
+        ),
+        Op::SealGlobal { .. } => (
+            vec!["global_open", "seal_row"],
+            vec!["global_kv", "global_scale"],
+        ),
+        Op::Truncate { .. } => (vec!["keep", "slot_row"], vec!["global_scale"]),
+        Op::CopySlot { from, to, .. } => (
+            vec![from.tensor.as_str(), "slot_row"],
+            vec![to.tensor.as_str()],
+        ),
+        Op::Norm { .. }
+        | Op::NormRopeSliding { .. }
+        | Op::NormRopeGlobal { .. }
+        | Op::Exchange { .. }
+        | Op::NormResidualNorm { .. }
+        | Op::Router { .. }
+        | Op::RoutedExperts { .. }
+        | Op::NormPairAdd { .. }
+        | Op::NormResidualScaleNorm { .. }
+        | Op::Head { .. } => (vec![], vec![]),
     };
-    for (a, k) in [
-        (
-            arg("sliding_kv", Fp8E4m3, &[sliding * 2 * ring, key]),
-            Kind::State,
-        ),
-        (arg("sliding_open", Bf16, &[sliding, key]), Kind::State),
-        (
-            arg("sliding_k_scale", Fp32, &[sliding * ring, 1]),
-            Kind::State,
-        ),
-        (
-            arg("sliding_v_scale", Fp32, &[sliding * ring, 1]),
-            Kind::State,
-        ),
-        (
-            arg("global_kv", Fp8E4m3, &[global * blocks, pair]),
-            Kind::State,
-        ),
-        (arg("global_open", Bf16, &[global, pair]), Kind::State),
-        (arg("global_scale", Fp32, &[global * 3 * blocks, 1]), empty),
-        (arg("token", Uint32, &[1, 1]), Kind::NextToken),
-    ] {
-        out.push(state(a, k));
+    let own = |names: Vec<&str>| names.into_iter().map(String::from).collect();
+    (own(reads), own(writes))
+}
+
+/// The packet under construction.
+struct Builder<'a> {
+    level: IsaLevel,
+    cfg: &'a Cfg,
+    pack: &'a Packing,
+    context: u32,
+    tensors: Vec<PlacedTensor>,
+    index: HashMap<String, u32>,
+    plans: Vec<StepPlan>,
+    programs: Vec<Program>,
+}
+
+/// A program to add: its caches are `chip`'s, and a move reads those of `from`.
+struct Spec<'a> {
+    role: Role,
+    name: String,
+    chip: &'a Chip,
+    from: Option<&'a Chip>,
+    /// Rows of a run.
+    rows: u32,
+    stages: Vec<Vec<StepOp>>,
+}
+
+impl Builder<'_> {
+    /// The cache `name` of `chip`, as `NeuronPacket` and the executable both shape it.
+    fn cache(&self, name: &str, chip: &Chip) -> Option<Use> {
+        let (s, p, n) = (&chip.shape, PARTITIONS, chip.rows);
+        let (sliding, global) = (s.sliding_layers * p * n, s.global_layers * p * n);
+        let (key, pair) = (s.sliding_head * p, 2 * s.global_head * p);
+        let (ring, blocks) = (s.ring_blocks, s.global_blocks);
+        let (dtype, shape) = match name {
+            "sliding_kv" => (Fp8E4m3, [sliding * 2 * ring, key]),
+            "sliding_open" => (Bf16, [sliding, key]),
+            "sliding_k_scale" | "sliding_v_scale" => (Fp32, [sliding * ring, 1]),
+            "global_kv" => (Fp8E4m3, [global * blocks, pair]),
+            "global_open" => (Bf16, [global, pair]),
+            "global_scale" => (Fp32, [global * 3 * blocks, 1]),
+            "token" => (Uint32, [n, 1]),
+            _ => return None,
+        };
+        let file = format!("global_scale.r{n}.bin");
+        let kind = match name {
+            "global_scale" => Kind::StateFrom { file },
+            "token" => Kind::NextToken,
+            _ => Kind::State,
+        };
+        let holder = Box::new(move |_| kind.clone());
+        Some(used(
+            &format!("{name}.r{n}"),
+            dtype,
+            &shape,
+            Share::Core,
+            holder,
+        ))
     }
-    let table = |name: &'static str, dtype, shape: &[u32], every: u32| {
-        let arg = arg(name, dtype, shape);
-        let entry = bytes(&arg);
-        Use {
-            arg,
-            share: Share::Core,
-            kind: Box::new(move |c| {
-                Kind::ByPosition(Table::whole(format!("{name}.c{c}.bin"), every, entry))
-            }),
+
+    fn weight(&self, name: &str, chip: &Chip) -> Option<Use> {
+        let (s, p) = (&chip.shape, PARTITIONS);
+        let (k, layers, n) = (s.hidden, self.cfg.layers, chip.rows);
+        let own = name.to_string();
+        let per = |by: &'static str| -> Box<dyn Fn(u32) -> Kind> {
+            Box::new(move |i| Kind::Weight {
+                file: format!("{own}.{by}{i}.bin"),
+            })
+        };
+        let file = format!("{name}.bin");
+        let same: Box<dyn Fn(u32) -> Kind> = Box::new(move |_| Kind::Weight { file: file.clone() });
+        let (core, stack) = (Share::Core, Share::Stack);
+        // For a fixed set of experts a stack's second core starts half way down its tensors.
+        let skipped = if n == 1 { 0 } else { chip.fixed_experts() };
+        let from_own_half = |u: Use, rows: u32| {
+            let whole = u.shape.clone();
+            let mut shape = whole.clone();
+            shape[0] -= rows;
+            Use {
+                skip: elements(&whole[1..]) * u64::from(rows),
+                whole: Some(whole),
+                shape,
+                ..u
+            }
+        };
+        Some(match name {
+            "dense" => used(name, Fp8E4m3, &[p, self.pack.tiles * p], core, per("c")),
+            "constants" => used(name, Fp32, &[p, self.pack.columns], core, per("c")),
+            "router" => used(name, Bf16, &[layers, p, k, s.experts], stack, same),
+            "embedding" => used(name, Bf16, &[self.cfg.vocab, self.cfg.hidden], stack, same),
+            "head" => used(name, Bf16, &[s.vocab_chunks, p, k, CHUNK], core, per("c")),
+            "core" => used(
+                name,
+                Fp32,
+                &[p, chip.cores + s.vocab_chunks],
+                core,
+                per("c"),
+            ),
+            "rank" => {
+                let file = move |c| Kind::Weight {
+                    file: format!("rank.r{n}.c{c}.bin"),
+                };
+                let shape = [1, RANK_COLUMNS + s.routed];
+                used(&format!("rank.r{n}"), Int32, &shape, core, Box::new(file))
+            }
+            "expert_select" => {
+                let halves = chip.cores_per_stack;
+                let file = move |c| Kind::Weight {
+                    file: format!("expert_select.h{}.bin", c % halves),
+                };
+                let shape = [p, chip.fixed_experts() * p];
+                used(name, Fp8E4m3, &shape, core, Box::new(file))
+            }
+            "expert_scale" => {
+                let shape = [layers * p * s.experts, 4 + k];
+                from_own_half(used(name, Fp32, &shape, stack, per("s")), skipped)
+            }
+            _ => {
+                let (into, group) = match name.strip_prefix("experts_in_") {
+                    Some(g) => (true, g),
+                    None => (false, name.strip_prefix("experts_out_")?),
+                };
+                let group: u32 = group.parse().ok()?;
+                let n = EXPERT_LAYERS.min(layers - group * EXPERT_LAYERS) * s.experts;
+                let shape = match into {
+                    true => [n, p, 2 * k * s.expert_hidden],
+                    false => [n, s.expert_hidden, k * p],
+                };
+                from_own_half(used(name, Fp8E4m3, &shape, stack, per("s")), skipped)
+            }
+        })
+    }
+
+    /// What the host writes for a run of `spec`. Every program has its own.
+    fn host(&self, name: &str, spec: &Spec) -> Option<Use> {
+        let (chip, n, context) = (*spec.chip, spec.chip.rows, self.context);
+        let wide = if let Some(from) = spec.from.filter(|f| f.rows > n) {
+            *from
+        } else {
+            chip
+        };
+        let group = move |c| chip.group_rank(c);
+        let blocks = chip.shape.global_blocks;
+        type PerCore = Box<dyn Fn(u32) -> Table>;
+        let (dtype, shape, table): (_, _, PerCore) = match name {
+            "position" => (
+                Fp32,
+                [PARTITIONS, tables::position_columns(&chip)],
+                Box::new(move |c| tables::position_table(&chip, group(c))),
+            ),
+            "cache_row" => (
+                Uint32,
+                [n, 4],
+                Box::new(move |c| {
+                    tables::by_slot(format!("cache_row.r{n}.g{}.bin", group(c)), n, n, 4, 1)
+                }),
+            ),
+            "seal_row" => (
+                Int32,
+                [1, SEAL_COLUMNS],
+                Box::new(move |c| {
+                    let file = format!("seal_row.r{n}.g{}.bin", group(c));
+                    tables::by_slot(file, n, 1, SEAL_COLUMNS, BLOCK)
+                }),
+            ),
+            "slot_row" => (
+                Int32,
+                [1, SLOT_COLUMNS],
+                Box::new(move |c| {
+                    let n = wide.rows;
+                    let file = format!("slot_row.r{n}.g{}.bin", group(c));
+                    tables::by_slot(file, n, 1, SLOT_COLUMNS, context)
+                }),
+            ),
+            "keep" => (
+                Fp32,
+                [PARTITIONS, 2 * blocks],
+                Box::new(move |c| tables::keep_table(&chip, group(c))),
+            ),
+            _ => return None,
+        };
+        let holder = Box::new(move |c| Kind::ByPosition(table(c)));
+        let tensor = format!("{name}.{}", spec.name);
+        Some(used(&tensor, dtype, &shape, Share::Core, holder))
+    }
+
+    fn find(&self, name: &str, spec: &Spec) -> Result<Use, String> {
+        let (chip, n) = (spec.chip, spec.chip.rows);
+        let scratch = |dtype| {
+            let shape = [PARTITIONS, chip.shape.hidden, n];
+            let kind = Box::new(|_| Kind::Scratch);
+            used(&format!("{name}.r{n}"), dtype, &shape, Share::Core, kind)
+        };
+        let found = match name {
+            "hidden" => Some(scratch(Fp32)),
+            "normed" => Some(scratch(Bf16)),
+            _ => match name.strip_prefix(FROM) {
+                Some(cache) => spec.from.and_then(|from| self.cache(cache, from)),
+                None => self
+                    .cache(name, chip)
+                    .or_else(|| self.host(name, spec))
+                    .or_else(|| self.weight(name, chip)),
+            },
+        };
+        found.ok_or_else(|| format!("{}: no tensor for {name}", spec.name))
+    }
+
+    /// The tensor `holder` keeps of `u`, placed on its first use.
+    fn place(&mut self, u: &Use, holder: u32, chip: &Chip) -> u32 {
+        let (name, home) = match u.share {
+            Share::Core => (format!("{}.c{holder}", u.tensor), holder),
+            Share::Stack => (
+                format!("{}.s{holder}", u.tensor),
+                holder * chip.cores_per_stack,
+            ),
+        };
+        let next = self.tensors.len() as u32;
+        let at = *self.index.entry(name.clone()).or_insert(next);
+        if at == next {
+            let shape = u.whole.as_ref().unwrap_or(&u.shape);
+            self.tensors.push(PlacedTensor {
+                name,
+                dtype: u.dtype,
+                shape: shape.iter().map(|d| u64::from(*d)).collect(),
+                home,
+                kind: (u.kind)(holder),
+            });
+        }
+        at
+    }
+
+    fn program(&mut self, spec: Spec) -> Result<(), String> {
+        let (chip, count) = (spec.chip, spec.stages.len());
+        let mut stages = vec![];
+        for (i, ops) in spec.stages.iter().enumerate() {
+            let (mut args, mut writes) = (vec![], BTreeSet::new());
+            for op in ops {
+                let (read, written) = touches(&op.op);
+                writes.extend(written.iter().cloned());
+                for name in read.into_iter().chain(written) {
+                    if !args.contains(&name) {
+                        args.push(name);
+                    }
+                }
+            }
+            let part = if count > 1 {
+                format!("_{i}")
+            } else {
+                String::new()
+            };
+            let name = format!("{}_c{}{part}", spec.name, self.context);
+            let mut cores = vec![vec![]; chip.cores as usize];
+            let mut listed = vec![];
+            for arg in args {
+                let u = self.find(&arg, &spec)?;
+                let in_place = writes.contains(&arg);
+                for (core, bindings) in (0..).zip(&mut cores) {
+                    let holder = match u.share {
+                        Share::Core => core,
+                        Share::Stack => chip.stack(core),
+                    };
+                    let second = u64::from(core % chip.cores_per_stack);
+                    let size = bytes_of(u.dtype);
+                    let bind = |arg: String, io: Io, tensor: u32| Binding {
+                        arg,
+                        io,
+                        tensor,
+                        offset: second * u.skip * size,
+                        bytes: elements(&u.shape) * size,
+                    };
+                    let tensor = self.place(&u, holder, chip);
+                    if in_place {
+                        bindings.push(bind(format!("{arg}{IN_PLACE}"), Io::In, tensor));
+                        bindings.push(bind(arg.clone(), Io::Out, tensor));
+                    } else {
+                        bindings.push(bind(arg.clone(), Io::In, tensor));
+                    }
+                }
+                listed.push(Arg {
+                    name: arg,
+                    dtype: u.dtype,
+                    shape: u.shape,
+                    in_place,
+                });
+            }
+            if ops.iter().any(|o| o.op == Op::NextToken) {
+                let out = format!("sampled.r{}", chip.rows);
+                let kind = Box::new(|_| Kind::Sampled);
+                let u = used(&out, Uint32, &[chip.rows, 1], Share::Core, kind);
+                for (core, bindings) in (0..).zip(&mut cores) {
+                    bindings.push(Binding {
+                        arg: SAMPLED.into(),
+                        io: Io::Out,
+                        tensor: self.place(&u, core, chip),
+                        offset: 0,
+                        bytes: u64::from(chip.rows) * 4,
+                    });
+                }
+            }
+            let collective = |o: &StepOp| matches!(o.op, Op::Exchange { .. } | Op::NextToken);
+            stages.push(Stage {
+                neff: format!("{name}.neff"),
+                collective: ops.iter().any(collective),
+                cores,
+            });
+            let ops = ops.clone();
+            let plan = step_plan(self.level, chip, self.context, name, listed, ops);
+            self.plans.push(plan);
+        }
+        self.programs.push(Program {
+            role: spec.role,
+            rows: spec.rows,
+            slots: spec.from.map_or(chip.rows, |from| from.rows.max(chip.rows)),
+            context: self.context,
+            stages,
+        });
+        Ok(())
+    }
+}
+
+fn unfused(ops: impl IntoIterator<Item = Op>) -> Vec<Vec<StepOp>> {
+    let op = |op| StepOp {
+        layer: None,
+        fused: vec![],
+        op,
+    };
+    vec![ops.into_iter().map(op).collect()]
+}
+
+fn slots(layers: u32, op: impl Fn(u32) -> Op) -> impl Iterator<Item = Op> {
+    (0..layers).map(op)
+}
+
+/// The next token and every part of every cache of one sequence, from `from`'s caches to `to`'s.
+fn moved(from: &Chip, to: &Chip) -> Vec<Op> {
+    let span =
+        |chip: &Chip, prefix: &str, name: &str, at: u32, step: u32, column: SlotColumn| Span {
+            tensor: format!("{prefix}{name}"),
+            at,
+            step,
+            row: (chip.rows > 1).then_some(column as u32),
+        };
+    let mut out = vec![];
+    // `width` elements per partition and layer, as many again for each row of `together` rows that
+    // share a partition.
+    let mut copy = |name: &str, layers: u32, planes: u32, width: u32, column, grouped: bool| {
+        for i in 0..layers * planes {
+            let of = |chip: &Chip, prefix: &str| {
+                let (together, groups) = match grouped {
+                    true => (chip.shape.group, chip.rows / chip.shape.group),
+                    false => (chip.rows, 1),
+                };
+                // Planes of a layer interleave within a partition.
+                let row = together * width;
+                let layer = groups * BLOCK * row * planes;
+                let at = i / planes * layer + i % planes * row;
+                span(chip, prefix, name, at, row * planes, column)
+            };
+            out.push(Op::CopySlot {
+                from: of(from, FROM),
+                to: of(to, ""),
+                count: BLOCK,
+                width,
+            });
         }
     };
-    out.push(table(
-        "position",
-        Fp32,
-        &[p, tables::position_columns(s)],
+    let s = &to.shape;
+    let (key, pair) = (s.sliding_head * BLOCK, 2 * s.global_head * BLOCK);
+    let (ring, blocks) = (s.ring_blocks, s.global_blocks);
+    let (sliding, global) = (s.sliding_layers, s.global_layers);
+    copy(
+        "sliding_kv",
+        sliding,
         1,
-    ));
-    out.push(table("cache_row", Uint32, &[1, 4], 1));
-    out.push(table("seal_row", Int32, &[1, 4], BLOCK));
+        2 * ring * key,
+        SlotColumn::Kv,
+        true,
+    );
+    copy("sliding_open", sliding, 1, key, SlotColumn::Open, true);
+    copy(
+        "sliding_k_scale",
+        sliding,
+        1,
+        ring,
+        SlotColumn::Scale,
+        false,
+    );
+    copy(
+        "sliding_v_scale",
+        sliding,
+        1,
+        ring,
+        SlotColumn::Scale,
+        false,
+    );
+    copy(
+        "global_kv",
+        global,
+        1,
+        blocks * pair,
+        SlotColumn::Global,
+        false,
+    );
+    copy(
+        "global_open",
+        global,
+        1,
+        pair,
+        SlotColumn::GlobalOpen,
+        false,
+    );
+    copy("global_scale", global, 3, blocks, SlotColumn::Global, false);
+    out.push(Op::CopySlot {
+        from: span(from, FROM, "token", 0, 1, SlotColumn::Slot),
+        to: span(to, "", "token", 0, 1, SlotColumn::Slot),
+        count: 1,
+        width: 1,
+    });
     out
-}
-
-const DECODE_WRITES: [&str; 5] = [
-    "sliding_kv",
-    "sliding_open",
-    "sliding_v_scale",
-    "global_open",
-    "token",
-];
-const SEAL_WRITES: [&str; 4] = ["sliding_kv", "sliding_k_scale", "global_kv", "global_scale"];
-const SEAL_READS: [&str; 3] = ["sliding_open", "global_open", "seal_row"];
-
-fn bytes(a: &Arg) -> u64 {
-    a.shape.iter().map(|d| u64::from(*d)).product::<u64>() * bytes_of(a.dtype)
 }
 
 impl NeuronStep {
     pub(super) fn new(
         level: IsaLevel,
         cfg: Cfg,
-        chip: Chip,
-        spec: &StepSpec,
-        decode: Vec<StepOp>,
-        seal: Vec<StepOp>,
+        rungs: Vec<Chip>,
+        context: u32,
+        steps: Vec<Vec<Vec<StepOp>>>,
         pack: Packing,
     ) -> Result<NeuronStep, String> {
         let isa = level.neuron().ok_or("not a NeuronCore")?;
-        let uses = uses(&cfg, &chip, &pack);
-        let mut tensors = vec![];
-        // (argument, core) -> tensor
-        let mut held = HashMap::new();
-        for u in &uses {
-            let holders = match u.share {
-                Share::Core => chip.cores,
-                Share::Stack => chip.stacks(),
+        let mut b = Builder {
+            level,
+            cfg: &cfg,
+            pack: &pack,
+            context,
+            tensors: vec![],
+            index: HashMap::new(),
+            plans: vec![],
+            programs: vec![],
+        };
+        for (chip, stages) in rungs.iter().zip(steps) {
+            let (s, n) = (&chip.shape, chip.rows);
+            let program = |role, name: &str, rows, stages| Spec {
+                role,
+                name: format!("{name}_r{n}"),
+                chip,
+                from: None,
+                rows,
+                stages,
             };
-            let first = tensors.len() as u32;
-            for i in 0..holders {
-                let (name, home) = match u.share {
-                    Share::Core => (format!("{}.c{i}", u.arg.name), i),
-                    Share::Stack => (format!("{}.s{i}", u.arg.name), i * chip.cores_per_stack),
-                };
-                tensors.push(PlacedTensor {
-                    name,
-                    dtype: u.arg.dtype,
-                    shape: u.arg.shape.iter().map(|d| u64::from(*d)).collect(),
-                    home,
-                    kind: (u.kind)(i),
-                });
-            }
-            for core in 0..chip.cores {
-                let holder = match u.share {
-                    Share::Core => core,
-                    Share::Stack => chip.stack(core),
-                };
-                held.insert((u.arg.name.clone(), core), first + holder);
+            b.program(program(Role::Decode, "decode", n, stages))?;
+            let seal = slots(s.sliding_layers, |slot| Op::SealSliding { slot })
+                .chain(slots(s.global_layers, |slot| Op::SealGlobal { slot }));
+            b.program(program(
+                Role::Seal { block: BLOCK },
+                "seal",
+                1,
+                unfused(seal),
+            ))?;
+            let cut = slots(s.global_layers, |slot| Op::Truncate { slot });
+            let role = Role::Truncate { block: BLOCK };
+            b.program(program(role, "truncate", 1, unfused(cut)))?;
+        }
+        // The narrow rung keeps its own caches, so a sequence moves when the rung changes.
+        if let [narrow, wide] = &rungs[..] {
+            for (from, to) in [(narrow, wide), (wide, narrow)] {
+                let (a, z) = (from.rows, to.rows);
+                b.program(Spec {
+                    role: Role::Move { from: a, to: z },
+                    name: format!("move_r{a}_r{z}"),
+                    chip: to,
+                    from: Some(from),
+                    rows: 1,
+                    stages: unfused(moved(from, to)),
+                })?;
             }
         }
-        let sampled = tensors.len() as u32;
-        tensors.extend((0..chip.cores).map(|c| PlacedTensor {
-            name: format!("sampled.c{c}"),
-            dtype: Uint32,
-            shape: vec![1, 1],
-            home: c,
-            kind: Kind::Sampled,
-        }));
-
-        let args = |writes: &[&str], reads: &dyn Fn(&str) -> bool| -> Vec<Arg> {
-            let all = uses.iter().map(|u| Arg {
-                in_place: writes.contains(&u.arg.name.as_str()),
-                ..u.arg.clone()
-            });
-            all.filter(|a| a.in_place || reads(&a.name)).collect()
-        };
-        let of_decode = args(&DECODE_WRITES, &|name| name != "seal_row");
-        let decode = step_plan(level, &chip, spec, "decode", of_decode, decode);
-        let of_seal = args(&SEAL_WRITES, &|name| SEAL_READS.contains(&name));
-        let seal = step_plan(level, &chip, spec, "seal", of_seal, seal);
-
-        let program = |role: Role, plan: &StepPlan, collective: bool| {
-            let bind = |core: u32| {
-                let mut out = vec![];
-                for a in &plan.args {
-                    let bind = |arg: String, io: Io| Binding {
-                        arg,
-                        io,
-                        tensor: held[&(a.name.clone(), core)],
-                        offset: 0,
-                        bytes: bytes(a),
-                    };
-                    if a.in_place {
-                        out.push(bind(format!("{}{IN_PLACE}", a.name), Io::In));
-                        out.push(bind(a.name.clone(), Io::Out));
-                    } else {
-                        out.push(bind(a.name.clone(), Io::In));
-                    }
-                }
-                if role == Role::Decode {
-                    out.push(Binding {
-                        arg: SAMPLED.into(),
-                        io: Io::Out,
-                        tensor: sampled + core,
-                        offset: 0,
-                        bytes: u64::from(spec.rows) * 4,
-                    });
-                }
-                out
-            };
-            Program {
-                role,
-                rows: spec.rows,
-                slots: spec.rows,
-                context: spec.context,
-                stages: vec![Stage {
-                    neff: format!("{}.neff", plan.name),
-                    collective,
-                    cores: (0..chip.cores).map(bind).collect(),
-                }],
-            }
-        };
+        let Builder {
+            tensors,
+            plans,
+            programs,
+            ..
+        } = b;
         let packet = NeuronPacket {
             version: VERSION,
             target: level.arch_flag().into(),
-            cores: chip.cores,
-            programs: vec![
-                program(Role::Decode, &decode, true),
-                program(Role::Seal { block: BLOCK }, &seal, false),
-            ],
+            cores: rungs[0].cores,
+            programs,
             tensors,
         };
         packet.check(isa)?;
         let step = NeuronStep {
-            decode,
-            seal,
+            plans,
             packet,
             cfg,
-            chip,
+            rungs,
+            context,
             pack,
         };
         step.check_placement(isa)?;
@@ -347,7 +649,7 @@ impl NeuronStep {
     }
 
     /// No core reads a weight outside its own stack.
-    fn check_placement(&self, isa: &hwspec::aws::isa::NeuronIsa) -> Result<(), String> {
+    fn check_placement(&self, isa: &NeuronIsa) -> Result<(), String> {
         for s in self.packet.programs.iter().flat_map(|p| &p.stages) {
             for core in 0..self.packet.cores {
                 match self.packet.near_bytes(isa, s, core) {
@@ -359,19 +661,29 @@ impl NeuronStep {
         Ok(())
     }
 
+    /// Bytes each HBM stack holds.
+    pub fn stack_bytes(&self) -> Vec<u64> {
+        let chip = &self.rungs[0];
+        let mut out = vec![0; chip.stacks() as usize];
+        for t in &self.packet.tensors {
+            out[chip.stack(t.home) as usize] += t.bytes().unwrap_or(0);
+        }
+        out
+    }
+
     /// `<executable>.plan.json`.
     pub fn plan_file(plan: &StepPlan) -> String {
         format!("{}.plan.json", plan.name)
     }
 
-    /// Write both plans, `packet.json` and every file it names except the executables.
+    /// Write the plans, `packet.json` and every file it names except the executables.
     pub fn write(&self, checkpoint: &Path, dir: &Path) -> Result<(), String> {
         let json = |name: String, value: serde_json::Result<Vec<u8>>| {
             let path = dir.join(name);
             let value = value.map_err(|e| format!("{}: {e}", path.display()))?;
             std::fs::write(&path, value).map_err(|e| format!("{}: {e}", path.display()))
         };
-        for plan in [&self.decode, &self.seal] {
+        for plan in &self.plans {
             json(Self::plan_file(plan), serde_json::to_vec_pretty(plan))?;
         }
         let files = Files {
@@ -387,10 +699,9 @@ impl NeuronStep {
     }
 
     fn file_bytes(&self) -> HashMap<String, u64> {
-        let context = self.packet.programs[0].context;
         let size = |t: &PlacedTensor| {
             let bytes = match &t.kind {
-                Kind::ByPosition(table) => table.file_bytes(context),
+                Kind::ByPosition(table) => table.file_bytes(self.context),
                 _ => t.bytes()?,
             };
             Some((t.kind.file()?.to_string(), bytes))
@@ -398,46 +709,80 @@ impl NeuronStep {
         self.packet.tensors.iter().filter_map(size).collect()
     }
 
-    fn write_tables(&self, files: &Files) -> Result<(), String> {
-        let (chip, context) = (&self.chip, self.packet.programs[0].context);
-        let ints = |v: &[i32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-        let put = |name: String, bytes: Vec<u8>| {
-            files.put(&name, |out| {
-                out.write_all(&bytes).map_err(|e| e.to_string())
-            })
-        };
-        for c in 0..chip.cores {
-            let position = |p| le_bytes(&tables::position(&self.cfg, chip, c, p));
-            put(
-                format!("position.c{c}.bin"),
-                (0..context).flat_map(position).collect(),
-            )?;
-            let row = |p| tables::cache_row(&chip.shape, p).map(|v| v as i32);
-            put(
-                format!("cache_row.c{c}.bin"),
-                ints(&(0..context).flat_map(row).collect::<Vec<_>>()),
-            )?;
-            let row = |b| tables::seal_row(chip, c, b);
-            put(
-                format!("seal_row.c{c}.bin"),
-                ints(&(0..context / BLOCK).flat_map(row).collect::<Vec<_>>()),
-            )?;
-            put(format!("rank.c{c}.bin"), ints(&tables::rank(chip, c)))?;
-            put(format!("core.c{c}.bin"), le_bytes(&tables::core(chip, c)))?;
+    /// Files of the packet that no checkpoint tensor is behind.
+    fn tables(&self) -> BTreeMap<String, Vec<u8>> {
+        let (chip, context) = (&self.rungs[0], self.context);
+        fn ints<const N: usize>(rows: impl Iterator<Item = [u32; N]>) -> Vec<u8> {
+            rows.flatten().flat_map(|v| v.to_le_bytes()).collect()
         }
-        // Key scale, ln(value scale) and 1 / value scale of each block, per layer and partition.
-        let blocks = chip.shape.global_blocks as usize;
-        let rows = (chip.shape.global_layers * PARTITIONS) as usize;
-        let empty = [0.0, tables::EMPTY_BLOCK, 0.0];
-        let row: Vec<f32> = empty.iter().flat_map(|v| vec![*v; blocks]).collect();
-        put("global_scale.bin".into(), le_bytes(&row.repeat(rows)))
+        let mut out = BTreeMap::new();
+        let position = |p| le_bytes(&tables::position(&self.cfg, &chip.shape, p));
+        out.insert(
+            "position.bin".into(),
+            (0..context).flat_map(position).collect(),
+        );
+        for c in 0..chip.cores {
+            out.insert(format!("core.c{c}.bin"), le_bytes(&tables::core(chip, c)));
+        }
+        for h in 0..chip.cores_per_stack {
+            let select = tables::expert_select(chip, h);
+            out.insert(format!("expert_select.h{h}.bin"), select);
+        }
+        for g in 0..chip.cores_per_half {
+            let keep = |cut| le_bytes(&tables::keep(chip, g, cut));
+            let all = (0..context / BLOCK).flat_map(keep).collect();
+            out.insert(format!("keep.g{g}.bin"), all);
+        }
+        for chip in &self.rungs {
+            let n = chip.rows;
+            for c in 0..chip.cores {
+                let rank = tables::rank(chip, c);
+                let bytes = rank.iter().flat_map(|v| v.to_le_bytes()).collect();
+                out.insert(format!("rank.r{n}.c{c}.bin"), bytes);
+            }
+            for g in 0..chip.cores_per_half {
+                let rows = |p| (0..n).map(move |slot| tables::cache_row(chip, g, slot, p));
+                out.insert(
+                    format!("cache_row.r{n}.g{g}.bin"),
+                    ints((0..context).flat_map(rows)),
+                );
+                let rows = |b| (0..n).map(move |slot| tables::seal_row(chip, g, slot, b));
+                out.insert(
+                    format!("seal_row.r{n}.g{g}.bin"),
+                    ints((0..context / BLOCK).flat_map(rows)),
+                );
+                let rows = (0..n).map(|slot| tables::slot_row(chip, g, slot));
+                out.insert(format!("slot_row.r{n}.g{g}.bin"), ints(rows));
+            }
+            // Key scale, ln(value scale) and 1 / value scale of each block, per layer, partition and row.
+            let blocks = (n * chip.shape.global_blocks) as usize;
+            let rows = (chip.shape.global_layers * PARTITIONS) as usize;
+            let empty = [0.0, tables::MASKED_BLOCK, 0.0];
+            let row: Vec<f32> = empty.iter().flat_map(|v| vec![*v; blocks]).collect();
+            out.insert(
+                format!("global_scale.r{n}.bin"),
+                le_bytes(&row.repeat(rows)),
+            );
+        }
+        out
+    }
+
+    fn write_tables(&self, files: &Files) -> Result<(), String> {
+        for (name, bytes) in self.tables() {
+            if files.expect.contains_key(&name) {
+                files.put(&name, |out| {
+                    out.write_all(&bytes).map_err(|e| e.to_string())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn write_weights(&self, checkpoint: &Path, files: &Files) -> Result<(), String> {
         let checkpoint = TensorReader::open(checkpoint)?;
         let packer = Packer {
             checkpoint: &checkpoint,
-            chip: &self.chip,
+            chip: &self.rungs[0],
             prefix: &self.cfg.prefix,
             layers: self.cfg.layers,
             halved: halved(),
@@ -456,12 +801,12 @@ impl NeuronStep {
         let (packer, layers) = (&packer, self.cfg.layers);
         std::thread::scope(|s| {
             let mut jobs = vec![];
-            for c in 0..self.chip.cores {
+            for c in 0..self.rungs[0].cores {
                 jobs.push(s.spawn(move || {
                     files.put(&format!("head.c{c}.bin"), |out| packer.head(c, out))
                 }));
             }
-            for q in 0..self.chip.stacks() {
+            for q in 0..self.rungs[0].stacks() {
                 jobs.push(s.spawn(move || {
                     let name = format!("expert_scale.s{q}.bin");
                     files.put(&name, |out| packer.expert_scale(q, out))
@@ -470,7 +815,7 @@ impl NeuronStep {
                     jobs.push(s.spawn(move || {
                         let first = g * EXPERT_LAYERS;
                         let of = first..layers.min(first + EXPERT_LAYERS);
-                        let names = ["in", "out"].map(|d| format!("experts_{d}.g{g}.s{q}.bin"));
+                        let names = ["in", "out"].map(|d| format!("experts_{d}_{g}.s{q}.bin"));
                         files.put_all(&[&names[0], &names[1]], |out| {
                             let (into, back) = out.split_at_mut(1);
                             packer.experts(q, of, &mut into[0], &mut back[0])
@@ -485,8 +830,9 @@ impl NeuronStep {
 
     /// Checkpoint weights behind the fused ops, by rewrite node.
     pub fn fused_sites(&self) -> BTreeSet<(&str, &str)> {
-        let sites = self.decode.ops.iter().flat_map(|o| &o.fused);
+        let sites = self.plans.iter().flat_map(|p| &p.ops);
         sites
+            .flat_map(|o| &o.fused)
             .map(|s| (s.node.as_str(), s.weight.as_str()))
             .collect()
     }

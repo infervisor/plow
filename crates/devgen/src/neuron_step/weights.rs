@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use hwspec::aws::isa::{Dtype, PARTITIONS};
-use plow_asset::step_plan::{Columns, Tiles};
+use plow_asset::step_plan::{Columns, LayerExperts, Tiles};
 use plow_asset::tile_program::bytes_of;
 
 use super::{Chip, CHUNK};
@@ -14,6 +14,14 @@ use crate::checkpoint::TensorReader;
 
 /// Layers in one tensor of experts: a DMA offset into it stays below 2^31 elements.
 pub(super) const EXPERT_LAYERS: u32 = 10;
+
+pub(super) fn experts_of(chip: &Chip, layer: u32) -> LayerExperts {
+    LayerExperts {
+        tensor: layer / EXPERT_LAYERS,
+        at: layer % EXPERT_LAYERS * chip.shape.experts,
+        of_model: layer * chip.shape.experts,
+    }
+}
 
 /// Per core, the `(first, count)` runs of features it holds. Each run fills whole tiles of 128.
 pub(super) type Split = Vec<Vec<(u32, u32)>>;

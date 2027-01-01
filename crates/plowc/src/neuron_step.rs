@@ -1,4 +1,4 @@
-//! `plowc --gpu trn2 --arch trn2 --emit devblob[+cubin]`: a decode step for a Trainium2 chip.
+//! `plowc --gpu trn2 --arch trn2 --emit devblob[+cubin]`: the decode steps of a Trainium2 chip.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ pub fn target(gpu: &str, arch: &str) -> std::result::Result<Option<IsaLevel>, St
         (Some(IsaLevel::Trn2), Some(chip)) if chip.name == "Trainium2" => Ok(Some(IsaLevel::Trn2)),
         _ => Err(format!(
             "no Trainium code generator for --gpu {gpu} --arch {arch}: only --gpu trn2 --arch trn2 \
-             exists, for the one-row decode step of Gemma 4 26B-A4B in FP8"
+             exists, for the decode steps of Gemma 4 26B-A4B in FP8"
         )),
     }
 }
@@ -37,27 +37,33 @@ pub fn target(gpu: &str, arch: &str) -> std::result::Result<Option<IsaLevel>, St
 /// Write the plans, the packed weights and `packet.json` to `out`, and with `neuron_python` the
 /// executables too.
 pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
-    let &[rows] = r.batch else {
-        return Err(format!("one row count per emit: pass --batch 1, not {:?}", r.batch).into());
-    };
     if !r.rewrite {
         return Err("PLOW_EMIT_REWRITE=0: the Trainium emitter has no hand fusions".into());
     }
     let text = std::fs::read_to_string(r.checkpoint.join("config.json"))?;
     let sites = rewrite::fused_sites_for_config(&text)?;
     let spec = StepSpec {
-        rows: rows.try_into()?,
+        rows: r
+            .batch
+            .iter()
+            .map(|n| u32::try_from(*n))
+            .collect::<std::result::Result<_, _>>()?,
         context: r.context,
     };
     let step = lower(level, &serde_json::from_str(&text)?, &sites, &spec)?;
     for (node, n) in count_sites(&step) {
         tracing::info!(node, sites = n, "fused sites lowered");
     }
+    for p in &step.packet.programs {
+        tracing::info!(role = ?p.role, rows = p.rows, slots = p.slots, executables = p.stages.len());
+    }
+    tracing::info!(bytes = ?step.stack_bytes(), "HBM per stack");
     std::fs::create_dir_all(&r.out)?;
     let out = r.out.canonicalize()?;
     step.write(r.checkpoint, &out)?;
     if let Some(python) = r.neuron_python {
-        let plans = [&step.decode, &step.seal].map(|p| out.join(NeuronStep::plan_file(p)));
+        let plans = step.plans.iter().map(NeuronStep::plan_file);
+        let plans: Vec<_> = plans.map(|p| out.join(p)).collect();
         crate::neuron_op::build_neffs(&plans, &std::path::absolute(python)?)?;
     }
     Ok(out)
@@ -94,19 +100,16 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_ladder_and_hand_fusions_are_refused() {
-        let request = |batch, rewrite| {
-            let r = Request {
-                checkpoint: Path::new("/nonexistent"),
-                out: PathBuf::from("/nonexistent"),
-                batch,
-                context: 2048,
-                rewrite,
-                neuron_python: None,
-            };
-            run(IsaLevel::Trn2, &r).unwrap_err().to_string()
+    fn hand_fusions_are_refused() {
+        let r = Request {
+            checkpoint: Path::new("/nonexistent"),
+            out: PathBuf::from("/nonexistent"),
+            batch: &[1],
+            context: 2048,
+            rewrite: false,
+            neuron_python: None,
         };
-        assert!(request(&[1, 4, 8], true).contains("--batch 1"));
-        assert!(request(&[1], false).contains("no hand fusions"));
+        let e = run(IsaLevel::Trn2, &r).unwrap_err().to_string();
+        assert!(e.contains("no hand fusions"), "{e}");
     }
 }

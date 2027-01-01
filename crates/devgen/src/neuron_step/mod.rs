@@ -1,9 +1,10 @@
-//! Trainium decode step of Gemma 4 26B-A4B: the checkpoint's config and the rewrite's fused sites lowered
-//! to one [`StepPlan`], the packed tensors its cores bind, and the packet that places them.
+//! Trainium decode steps of Gemma 4 26B-A4B: the checkpoint's config and the rewrite's fused sites lowered
+//! to [`StepPlan`]s, one rung per row count, over one copy of the packed weights, and the packet that
+//! places them.
 //!
 //! The split follows the measured placement rules (docs/bringup/isa/trn2.md §1, §4): every core reads
-//! weights from its own HBM stack only, and an expert is cut across the four stacks, so each stack's two
-//! cores run half of the routed experts on a quarter of the hidden features.
+//! weights from its own HBM stack only, and an expert is cut across the four stacks. For one row each
+//! stack's two cores run half of the routed experts; for more, half of all experts.
 
 mod packet;
 mod tables;
@@ -31,16 +32,27 @@ const BLOCK: u32 = PARTITIONS;
 /// Ids of a vocabulary chunk: one PSUM bank.
 const CHUNK: u32 = 512;
 const ACT: &str = "gelu_tanh";
+/// Above about this many, neuronx-cc 2.29 builds a coarse dependency graph and the 32-row step takes
+/// half as long again.
+const MAX_INSTRUCTIONS: u32 = 300_000;
+/// Rows whose sliding caches fill one load.
+const GROUP: u32 = 4;
+/// The most rows and positions a step was compiled and run for.
+const MAX_ROWS: u32 = 32;
+const MAX_CONTEXT: u32 = 16384;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct StepSpec {
-    pub rows: u32,
+    /// One rung per entry. They share the weights and keep their own caches.
+    pub rows: Vec<u32>,
+    /// Positions a global layer holds per row.
     pub context: u32,
 }
 
 /// The checks every later index relies on, and the sizes they justify.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Chip {
+    pub(crate) rows: u32,
     pub(crate) cores: u32,
     pub(crate) cores_per_stack: u32,
     pub(crate) cores_per_half: u32,
@@ -48,7 +60,7 @@ pub(crate) struct Chip {
 }
 
 impl Chip {
-    fn new(level: IsaLevel, cfg: &Cfg, spec: &StepSpec) -> Result<Chip, String> {
+    fn new(level: IsaLevel, cfg: &Cfg, rows: u32, context: u32) -> Result<Chip, String> {
         let target = level.arch_flag();
         let map = level.neuron().and_then(|isa| isa.hbm);
         let map = map.ok_or_else(|| format!("{target} has no measured HBM map to place by"))?;
@@ -66,10 +78,13 @@ impl Chip {
             cfg.ple == 0 && cfg.kv_shared == 0 && cfg.mlp_act == 0,
             "per-layer inputs, shared caches or another activation",
         )?;
-        need(spec.rows == 1, "more than one row yet")?;
         need(
-            spec.context > 0 && spec.context % (BLOCK * map.cores_per_half) == 0,
-            "a context that is not a multiple of 512",
+            rows == 1 || (rows % GROUP == 0 && (GROUP..=MAX_ROWS).contains(&rows)),
+            "a row count other than 1 or a multiple of 4 up to 32",
+        )?;
+        need(
+            (1..=MAX_CONTEXT).contains(&context) && context % (BLOCK * map.cores_per_half) == 0,
+            "a context that is not a multiple of 512 up to 16384",
         )?;
         let tiles = |features: u32| features / PARTITIONS;
         need(
@@ -102,6 +117,7 @@ impl Chip {
         need(cfg.vocab % (cores * CHUNK) == 0, "this vocabulary")?;
         let global_layers = cfg.is_full.iter().filter(|g| **g).count() as u32;
         Ok(Chip {
+            rows,
             cores,
             cores_per_stack: map.cores_per_stack,
             cores_per_half: map.cores_per_half,
@@ -111,7 +127,9 @@ impl Chip {
                 sliding_head: tiles(cfg.hd_slide),
                 global_head: tiles(cfg.hd_full),
                 ring_blocks: cfg.window / BLOCK + 1,
-                global_blocks: spec.context / BLOCK / map.cores_per_half,
+                global_blocks: context / BLOCK / map.cores_per_half,
+                group: rows.min(GROUP),
+                open_rows: rows.div_ceil(map.cores_per_half),
                 mlp: (cfg.inter / cores).div_ceil(PARTITIONS),
                 experts: cfg.n_exp,
                 routed: cfg.top_k / map.cores_per_stack,
@@ -130,6 +148,11 @@ impl Chip {
 
     pub(crate) fn stack(&self, core: u32) -> u32 {
         core / self.cores_per_stack
+    }
+
+    /// Experts a core runs when it runs a fixed set.
+    pub(crate) fn fixed_experts(&self) -> u32 {
+        self.shape.experts / self.cores_per_stack
     }
 
     /// The core's place in its half.
@@ -191,7 +214,9 @@ impl Layer {
 
 struct Plan<'a> {
     sites: &'a RewriteSites,
-    ops: Vec<StepOp>,
+    chip: &'a Chip,
+    /// The ops of each NEFF.
+    stages: Vec<Vec<StepOp>>,
 }
 
 impl Plan<'_> {
@@ -209,7 +234,8 @@ impl Plan<'_> {
             })
         };
         let fused = fusions.iter().map(site).collect::<Result<_, String>>()?;
-        self.ops.push(StepOp { layer, fused, op });
+        let stage = self.stages.last_mut().ok_or("no stage")?;
+        stage.push(StepOp { layer, fused, op });
         Ok(())
     }
 }
@@ -341,11 +367,12 @@ impl Plan<'_> {
         self.push(at, linear("attended", l.o, c.o_scale, "attention"), &[])?;
         self.push(at, append, &[])?;
 
-        let exchange = |x: &str, out: &str| Op::Exchange {
+        let exchange = |x: &str, parts: u32, out: &str| Op::Exchange {
             x: x.into(),
+            parts,
             out: out.into(),
         };
-        self.push(at, exchange("attention", "attention_sum"), &[])?;
+        self.push(at, exchange("attention", 1, "attention_sum"), &[])?;
         let seam = Op::NormResidualNorm {
             x: "attention_sum".into(),
             post_gain: c.post_attention,
@@ -366,10 +393,14 @@ impl Plan<'_> {
         self.push(at, seam, &seam_sites)?;
         let route = Op::Router {
             x: "router_in".into(),
-            layer: l.index,
             expert_scale: c.expert_scale,
         };
         self.push(at, route, &[])?;
+        let one_row = self.chip.rows == 1;
+        let experts = weights::experts_of(self.chip, l.index);
+        if one_row {
+            self.push(at, Op::FetchExperts { experts }, &[])?;
+        }
 
         // Both branches land in one value, so one exchange sums them.
         let glu = Op::GatedLinear {
@@ -381,16 +412,32 @@ impl Plan<'_> {
         };
         let gated = [&gate, &up].map(|w| (Lowering::GatedMlp, w.as_str()));
         self.push(at, glu, &gated)?;
-        self.push(next.index, next.inputs.clone(), &[])?;
         let down = linear("mlp_hidden", l.down, c.down_scale, "branches.mlp");
-        self.push(at, down, &[])?;
-        let experts = Op::Experts {
-            x: "experts_in".into(),
-            act: ACT.into(),
-            out: "branches.experts".into(),
-        };
-        self.push(at, experts, &[])?;
-        self.push(at, exchange("branches", "branch_sums"), &[])?;
+        let (x, act, out) = (
+            "experts_in".into(),
+            ACT.into(),
+            "branches.experts".to_string(),
+        );
+        // The next layer's inputs load while the last long op of this one runs.
+        if one_row {
+            self.push(next.index, next.inputs.clone(), &[])?;
+            self.push(at, down, &[])?;
+            self.push(at, Op::RoutedExperts { x, act, out }, &[])?;
+        } else {
+            self.push(at, down, &[])?;
+            self.push(next.index, next.inputs.clone(), &[])?;
+            let fixed = Op::FixedExperts {
+                experts,
+                count: self.chip.fixed_experts(),
+                x,
+                act,
+                out,
+            };
+            self.push(at, fixed, &[])?;
+        }
+        // A wide batch fills two collectives.
+        let parts = if one_row { 1 } else { 2 };
+        self.push(at, exchange("branches", parts, "branch_sums"), &[])?;
 
         let (post_mlp, post_experts) = (
             w("post_feedforward_layernorm_1"),
@@ -421,7 +468,7 @@ impl Plan<'_> {
     }
 }
 
-/// What a layer's last op feeds: the next layer, or the head.
+/// What a layer's last op feeds: the next layer, the next stage, or the head.
 struct NextLayer {
     index: Option<u32>,
     norm: String,
@@ -430,7 +477,8 @@ struct NextLayer {
 }
 
 impl NextLayer {
-    fn of(l: &Layer) -> NextLayer {
+    fn of(l: &Layer, chip: &Chip) -> NextLayer {
+        let one_row = chip.rows == 1;
         NextLayer {
             index: Some(l.index),
             norm: l.weight("input_layernorm"),
@@ -439,12 +487,147 @@ impl NextLayer {
                 columns: l.columns.all,
                 router: l.index,
                 cache: l.cache,
+                open: one_row,
+                expert_scales: if one_row { 0 } else { chip.fixed_experts() },
             },
+        }
+    }
+
+    /// The same layer seen from the stage before it, which only runs its first norm.
+    fn in_next_stage(l: &Layer, chip: &Chip) -> NextLayer {
+        NextLayer {
+            inputs: Op::NormInputs {
+                columns: l.columns.input,
+            },
+            ..NextLayer::of(l, chip)
         }
     }
 }
 
-/// Lower the decode step and the program that seals its caches. `sites` are
+/// Products of an op, about nine tenths of its instructions.
+fn products(chip: &Chip, op: &Op) -> u32 {
+    let (s, rows) = (&chip.shape, chip.rows);
+    let expert = 6 * s.hidden + 1;
+    match op {
+        Op::Linear { weight, .. } | Op::GatedLinear { weight, .. } => {
+            weight.outputs * weight.inputs
+        }
+        Op::AttentionSliding { .. } => rows * s.sliding_head * (2 * s.ring_blocks + 1),
+        Op::AttentionGlobal { .. } => {
+            (rows * s.global_blocks + s.open_rows) * (2 * s.global_head + 1)
+        }
+        Op::RoutedExperts { .. } => s.routed * expert,
+        Op::FixedExperts { count, .. } => count * expert,
+        Op::Head { .. } => s.vocab_chunks * s.hidden,
+        _ => 0,
+    }
+}
+
+/// The first layer of every stage but the first: the fewest stages below `MAX_INSTRUCTIONS`, with the
+/// longest as short as it can be.
+fn cuts(chip: &Chip, step: &[StepOp]) -> Vec<u32> {
+    let mut layers: Vec<u32> = vec![];
+    for o in step {
+        let l = o.layer.unwrap_or(layers.len().saturating_sub(1) as u32) as usize;
+        layers.resize(layers.len().max(l + 1), 0);
+        layers[l] += products(chip, &o.op) * 10 / 9;
+    }
+    // First layers of stages no longer than `most`, filled in order.
+    let fill = |most: u32| {
+        let (mut first, mut used) = (vec![], 0);
+        for (l, n) in (0..).zip(&layers) {
+            if used + n > most && used > 0 {
+                first.push(l);
+                used = 0;
+            }
+            used += n;
+        }
+        first
+    };
+    let stages = fill(MAX_INSTRUCTIONS).len();
+    let (mut low, mut high) = (layers.iter().copied().max().unwrap_or(0), MAX_INSTRUCTIONS);
+    while low < high {
+        let most = low + (high - low) / 2;
+        match fill(most).len() > stages {
+            true => low = most + 1,
+            false => high = most,
+        }
+    }
+    fill(low)
+}
+
+/// The ops of a rung's decode step, by stage. `cuts` are the first layers of the later stages.
+fn decode(
+    sites: &RewriteSites,
+    cfg: &Cfg,
+    chip: &Chip,
+    layers: &[Layer],
+    head: &NextLayer,
+    cuts: &[u32],
+) -> Result<Vec<Vec<StepOp>>, String> {
+    let mut plan = Plan {
+        sites,
+        chip,
+        stages: vec![vec![]],
+    };
+    let first = layers.first().ok_or("no layers")?;
+    plan.push(None, Op::StepInputs, &[])?;
+    let table = format!("{}embed_tokens.weight", cfg.prefix);
+    let embedding = Op::Embedding {
+        scale: cfg.emb_scale,
+    };
+    plan.push(
+        None,
+        embedding,
+        &[(Lowering::EmbeddingScale, table.as_str())],
+    )?;
+    let start = NextLayer::of(first, chip);
+    plan.push(start.index, start.inputs.clone(), &[])?;
+    let norm = Op::Norm {
+        reader: reader(start.gain, "normed"),
+    };
+    let first_reads = ["q_proj", "k_proj", "v_proj"]
+        .iter()
+        .take(if cfg.is_full[0] { 2 } else { 3 })
+        .map(|p| first.weight(&format!("self_attn.{p}")))
+        .chain([start.norm.clone()])
+        .collect::<Vec<_>>();
+    let first_sites = first_reads
+        .iter()
+        .map(|w| (Lowering::NormLinear, w.as_str()))
+        .collect::<Vec<_>>();
+    plan.push(start.index, norm, &first_sites)?;
+    for (i, l) in layers.iter().enumerate() {
+        let next = layers.get(i + 1);
+        let cut = next.filter(|n| cuts.contains(&n.index));
+        let feeds = match (next, cut) {
+            (None, _) => None,
+            (Some(next), None) => Some(NextLayer::of(next, chip)),
+            (Some(next), Some(_)) => Some(NextLayer::in_next_stage(next, chip)),
+        };
+        plan.layer(l, feeds.as_ref().unwrap_or(head))?;
+        if let Some(next) = cut {
+            let values: Vec<String> = ["hidden", "normed"].map(String::from).into();
+            let inputs = NextLayer::of(next, chip).inputs;
+            plan.push(
+                None,
+                Op::Send {
+                    values: values.clone(),
+                },
+                &[],
+            )?;
+            plan.stages.push(vec![]);
+            plan.push(None, Op::StepInputs, &[])?;
+            plan.push(Some(next.index), inputs, &[])?;
+            plan.push(Some(next.index), Op::Receive { values }, &[])?;
+        }
+    }
+    plan.push(None, Op::Head { x: "normed".into() }, &[])?;
+    plan.push(None, Op::NextToken, &[])?;
+    Ok(plan.stages)
+}
+
+/// Lower one decode step per entry of `spec.rows`, and the programs that keep their caches. `sites` are
 /// `rewrite::fused_sites_for_config` of the same config: an op without its site is an error.
 pub fn lower(
     level: IsaLevel,
@@ -453,7 +636,21 @@ pub fn lower(
     spec: &StepSpec,
 ) -> Result<NeuronStep, String> {
     let cfg = config::gemma4(config)?;
-    let chip = Chip::new(level, &cfg, spec)?;
+    let rungs = spec
+        .rows
+        .iter()
+        .map(|rows| Chip::new(level, &cfg, *rows, spec.context))
+        .collect::<Result<Vec<_>, _>>()?;
+    let chip = match rungs[..] {
+        [chip] => chip,
+        [one, more] if one.rows == 1 && more.rows > 1 => one,
+        _ => {
+            return Err(format!(
+                "one rung, or 1 row and a wider one: {:?}",
+                spec.rows
+            ))
+        }
+    };
     let mut pack = Packing::default();
     let (mut sliding, mut global) = (0, 0);
     let layers: Vec<Layer> = (0..cfg.layers)
@@ -476,69 +673,31 @@ pub fn lower(
             columns: final_gain,
         },
     };
-    let first = layers.first().ok_or("no layers")?;
-
-    let mut plan = Plan { sites, ops: vec![] };
-    plan.push(None, Op::StepInputs, &[])?;
-    let table = format!("{}embed_tokens.weight", cfg.prefix);
-    let embedding = Op::Embedding {
-        scale: cfg.emb_scale,
-    };
-    plan.push(
-        None,
-        embedding,
-        &[(Lowering::EmbeddingScale, table.as_str())],
-    )?;
-    let start = NextLayer::of(first);
-    plan.push(start.index, start.inputs.clone(), &[])?;
-    let norm = Op::Norm {
-        reader: reader(start.gain, "normed"),
-    };
-    let first_reads = ["q_proj", "k_proj", "v_proj"]
-        .iter()
-        .take(if cfg.is_full[0] { 2 } else { 3 })
-        .map(|p| first.weight(&format!("self_attn.{p}")))
-        .chain([start.norm.clone()])
-        .collect::<Vec<_>>();
-    let first_sites = first_reads
-        .iter()
-        .map(|w| (Lowering::NormLinear, w.as_str()))
-        .collect::<Vec<_>>();
-    plan.push(start.index, norm, &first_sites)?;
-    for (i, l) in layers.iter().enumerate() {
-        let next = layers.get(i + 1).map(NextLayer::of);
-        plan.layer(l, next.as_ref().unwrap_or(&head))?;
+    let mut steps = vec![];
+    for chip in &rungs {
+        let stages = |cuts: &[u32]| decode(sites, &cfg, chip, &layers, &head, cuts);
+        let whole = stages(&[])?.concat();
+        steps.push(stages(&cuts(chip, &whole))?);
     }
-    plan.push(None, Op::Head { x: "normed".into() }, &[])?;
-    plan.push(None, Op::NextToken, &[])?;
-
-    let seal = (0..sliding)
-        .map(|slot| Op::SealSliding { slot })
-        .chain((0..global).map(|slot| Op::SealGlobal { slot }))
-        .map(|op| StepOp {
-            layer: None,
-            fused: vec![],
-            op,
-        })
-        .collect();
-    NeuronStep::new(level, cfg, chip, spec, plan.ops, seal, pack)
+    NeuronStep::new(level, cfg, rungs, spec.context, steps, pack)
 }
 
 fn step_plan(
     level: IsaLevel,
     chip: &Chip,
-    spec: &StepSpec,
-    name: &str,
+    context: u32,
+    name: String,
     args: Vec<plow_asset::step_plan::Arg>,
     ops: Vec<StepOp>,
 ) -> StepPlan {
     StepPlan {
         version: VERSION,
-        name: format!("{name}_r{}_c{}", spec.rows, spec.context),
+        name,
         target: level.arch_flag().into(),
         cores: chip.cores,
-        rows: spec.rows,
-        context: spec.context,
+        rows: chip.rows,
+        context,
+        max_instructions: MAX_INSTRUCTIONS,
         loads: LOADS,
         load_tiles: LOAD_TILES,
         shape: chip.shape,

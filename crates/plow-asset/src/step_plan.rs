@@ -1,13 +1,14 @@
 //! Trainium step plan: a whole program of one chip as the ordered list of its fused ops. `devgen` decides
 //! the list, every shape and every checkpoint weight behind it; `runtime/aws/step_program.py` spells each
-//! op in NKI and compiles one NEFF. All cores run it, each on its own slices of the tensors.
+//! op in NKI and compiles one NEFF. All cores run it, each on its own slices of the tensors. A step too
+//! long for one NEFF is several plans that hand their values on in HBM.
 
 use hwspec::aws::isa::Dtype;
 use serde::{Deserialize, Serialize};
 
 use crate::tile_program::dtype_name;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,9 +18,12 @@ pub struct StepPlan {
     /// `IsaLevel::arch_flag()`.
     pub target: String,
     pub cores: u32,
+    /// Sequences the step runs, and its caches hold.
     pub rows: u32,
     /// Positions the caches hold per row.
     pub context: u32,
+    /// The compiler schedules a longer program badly; `step_program.py` refuses to build one.
+    pub max_instructions: u32,
     /// Weight loads that run ahead of the compute reading them, one buffer each.
     pub loads: u32,
     /// Most 128 x 128 FP8 tiles in one load.
@@ -43,10 +47,14 @@ pub struct ModelShape {
     pub ring_blocks: u32,
     /// Sealed blocks of 128 positions a core holds of a global layer, per row.
     pub global_blocks: u32,
+    /// Rows whose sliding caches lie together and load at once.
+    pub group: u32,
+    /// Rows whose open global block a core attends over, from the row `rank` names.
+    pub open_rows: u32,
     /// Hidden tiles of the dense MLP.
     pub mlp: u32,
     pub experts: u32,
-    /// Routed experts a core runs, of the `2 x` its HBM stack runs.
+    /// Of a row's best experts, those a core runs in a one-row step.
     pub routed: u32,
     /// Hidden features of an expert on one HBM stack.
     pub expert_hidden: u32,
@@ -111,25 +119,54 @@ pub struct Reader {
     pub out: String,
 }
 
+/// Columns of `rank` before the places of the core's routed experts: its first column in the half's
+/// exchanged queries, the same in its key tiles, and its first open row.
+pub const RANK_COLUMNS: u32 = 3;
+
+/// Elements of a cache one sequence owns in each of `count` partitions: `width` of them from element
+/// `at`, `step` apart. `row` is the column of `slot_row` with the sequence's row; without it there is one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    pub tensor: String,
+    pub at: u32,
+    pub step: u32,
+    pub row: Option<u32>,
+}
+
 /// An op on named SBUF values, `[128, tiles, rows]` unless said otherwise. `hidden` is the residual
 /// stream; `branches` holds the dense MLP's output, then the experts'.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// Load what the host wrote for this position: `position`, `cache_row`, `rank`, `core`.
+    /// Load what the host wrote for these positions, `position` and `cache_row`, and `rank`.
     StepInputs,
+    /// Values of the stage before, and for the one after.
+    Receive {
+        values: Vec<String>,
+    },
+    Send {
+        values: Vec<String>,
+    },
     /// `hidden = embedding[token] * scale`.
     Embedding {
         scale: f32,
     },
     /// Load a layer's small tensors ahead of their use: its `columns` of `constants`, the router matrix,
-    /// and the scales and open block of its cache.
+    /// the scales of its cache and, where `open`, its open block. `expert_scales`: also the scales of that
+    /// many experts.
     LayerInputs {
         columns: Columns,
         router: u32,
         cache: Cache,
+        open: bool,
+        expert_scales: u32,
     },
-    /// The same for the head: the final norm's gain and the first chunks of the vocabulary.
+    /// The constants of the norm that ends a stage.
+    NormInputs {
+        columns: Columns,
+    },
+    /// The same for the head, with `core` and the first chunks of the vocabulary.
     HeadInputs {
         columns: Columns,
     },
@@ -179,9 +216,10 @@ pub enum Op {
     AppendGlobal {
         slot: u32,
     },
-    /// Sum `x` over all cores.
+    /// Sum `x` over all cores, as `parts` collectives.
     Exchange {
         x: String,
+        parts: u32,
         out: String,
     },
     /// `hidden += rmsnorm(x) * post_gain`, then each reader's `rmsnorm(hidden) * gain`.
@@ -190,14 +228,25 @@ pub enum Op {
         post_gain: Columns,
         readers: Vec<Reader>,
     },
-    /// Score the experts, keep the best `2 x routed`, and start loading those this core runs.
+    /// Each row's weight of every expert: zero below its best eight.
     Router {
         x: String,
-        layer: u32,
         expert_scale: Columns,
     },
-    /// This core's routed experts, each on its HBM stack's share of the hidden features, added to `out`.
-    Experts {
+    /// Start loading the routed experts this core runs, by run-time ids. One row only.
+    FetchExperts {
+        experts: LayerExperts,
+    },
+    /// Those experts, each on its HBM stack's share of the hidden features, added to `out`.
+    RoutedExperts {
+        x: String,
+        act: String,
+        out: String,
+    },
+    /// The same for `count` fixed experts, half of a stack's, whichever rows chose them.
+    FixedExperts {
+        experts: LayerExperts,
+        count: u32,
         x: String,
         act: String,
         out: String,
@@ -223,14 +272,36 @@ pub enum Op {
     },
     /// The best id over all cores, for the host and for the next step.
     NextToken,
-    /// Quantize a full open block of keys and zero the scale of the block the ring opens next.
+    /// Quantize a sequence's full open block of keys and zero the scale of the block the ring opens next.
     SealSliding {
         slot: u32,
     },
-    /// Quantize a full open block of keys and values.
+    /// Quantize a sequence's full open block of keys and values.
     SealGlobal {
         slot: u32,
     },
+    /// Forget the sealed global blocks of a sequence from a position on: `keep` has a factor and a new
+    /// `ln(value scale)` per block.
+    Truncate {
+        slot: u32,
+    },
+    /// Copy a sequence's part of a cache between caches of different numbers of rows.
+    CopySlot {
+        from: Span,
+        to: Span,
+        count: u32,
+        width: u32,
+    },
+}
+
+/// Where a layer's experts start: in `experts_in_{tensor}` and `experts_out_{tensor}`, and among the
+/// model's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerExperts {
+    pub tensor: u32,
+    pub at: u32,
+    pub of_model: u32,
 }
 
 /// The cache of a layer, by its index among the layers of its kind.
