@@ -101,6 +101,7 @@ pub mod modular;
 mod mtp;
 mod mxfp4_moe_role;
 pub mod neuron_gemm;
+pub mod neuron_step;
 mod object_requirements;
 pub mod pipeline;
 mod projection_rewrite;

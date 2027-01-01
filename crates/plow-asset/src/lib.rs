@@ -749,6 +749,7 @@ pub mod packed_prefill;
 pub mod spec_context;
 pub mod spec_draft;
 pub mod speech_flag_layout;
+pub mod step_plan;
 
 pub mod fish_depth;
 pub mod kv_ring;

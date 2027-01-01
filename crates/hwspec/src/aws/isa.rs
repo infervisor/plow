@@ -48,6 +48,7 @@ pub enum Dtype {
     Int8,
     Int16,
     Int32,
+    Uint32,
 }
 
 impl Dtype {

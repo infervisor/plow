@@ -156,7 +156,7 @@ pub fn bytes_of(dtype: Dtype) -> u64 {
     match dtype {
         Dtype::Fp8E4m3 | Dtype::Fp8E4m3fn | Dtype::Fp8E5m2 | Dtype::Int8 => 1,
         Dtype::Bf16 | Dtype::Fp16 | Dtype::Int16 => 2,
-        Dtype::Tf32 | Dtype::Fp32 | Dtype::Int32 => 4,
+        Dtype::Tf32 | Dtype::Fp32 | Dtype::Int32 | Dtype::Uint32 => 4,
         Dtype::MxFp8E4m3fn | Dtype::MxFp8E5m2 => 4,
         Dtype::MxFp4E2m1fn => 2,
     }
@@ -428,13 +428,14 @@ pub(crate) mod dtype_name {
     use super::Dtype;
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
-    const NAMES: [(Dtype, &str); 6] = [
+    const NAMES: [(Dtype, &str); 7] = [
         (Dtype::Fp8E4m3, "float8_e4m3"),
         (Dtype::Fp8E5m2, "float8_e5m2"),
         (Dtype::Bf16, "bfloat16"),
         (Dtype::Fp16, "float16"),
         (Dtype::Fp32, "float32"),
         (Dtype::Int32, "int32"),
+        (Dtype::Uint32, "uint32"),
     ];
 
     pub fn serialize<S: Serializer>(d: &Dtype, s: S) -> Result<S::Ok, S::Error> {

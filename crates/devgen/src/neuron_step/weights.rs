@@ -1,0 +1,432 @@
+//! Packed weights: every checkpoint tensor in the SBUF layout its kernel reads, so a load is one
+//! contiguous copy per partition.
+
+use std::collections::HashMap;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use hwspec::aws::isa::{Dtype, PARTITIONS};
+use plow_asset::step_plan::{Columns, Tiles};
+use plow_asset::tile_program::bytes_of;
+
+use super::{Chip, CHUNK};
+use crate::checkpoint::TensorReader;
+
+/// Layers in one tensor of experts: a DMA offset into it stays below 2^31 elements.
+pub(super) const EXPERT_LAYERS: u32 = 10;
+
+/// Per core, the `(first, count)` runs of features it holds. Each run fills whole tiles of 128.
+pub(super) type Split = Vec<Vec<(u32, u32)>>;
+
+enum Fill {
+    /// One value per partition and feature of `split`, times `times`.
+    Features { split: Split, times: f32 },
+    /// Value `j` in every partition of column `j`.
+    Repeated,
+}
+
+struct Constant {
+    tensor: String,
+    at: Columns,
+    fill: Fill,
+}
+
+struct Block {
+    weight: String,
+    at: Tiles,
+    outputs: Split,
+    inputs: Split,
+}
+
+/// The `constants` and `dense` tensors under construction.
+#[derive(Default)]
+pub(super) struct Packing {
+    constants: Vec<Constant>,
+    blocks: Vec<Block>,
+    pub(super) columns: u32,
+    pub(super) tiles: u32,
+}
+
+fn tiles_of(runs: &[(u32, u32)]) -> u32 {
+    runs.iter().map(|(_, n)| n.div_ceil(PARTITIONS)).sum()
+}
+
+/// `[feature] -> (tile, partition)` of a core's runs.
+fn places(runs: &[(u32, u32)]) -> Vec<(u32, u32, u32)> {
+    let mut first = 0;
+    let mut out = vec![];
+    for &(at, n) in runs {
+        out.extend((0..n).map(|i| (at + i, first + i / PARTITIONS, i % PARTITIONS)));
+        first += n.div_ceil(PARTITIONS);
+    }
+    out
+}
+
+impl Packing {
+    fn constant(&mut self, tensor: String, n: u32, fill: Fill) -> Columns {
+        let at = Columns {
+            at: self.columns,
+            n,
+        };
+        self.columns += n;
+        self.constants.push(Constant { tensor, at, fill });
+        at
+    }
+
+    pub(super) fn features(&mut self, tensor: &str, split: &Split, times: f32) -> Columns {
+        let fill = Fill::Features {
+            split: split.clone(),
+            times,
+        };
+        self.constant(tensor.into(), tiles_of(&split[0]), fill)
+    }
+
+    pub(super) fn repeated(&mut self, tensor: &str, values: u32) -> Columns {
+        self.constant(tensor.into(), values, Fill::Repeated)
+    }
+
+    /// The output scales of FP8 matrices, in order. Halving the codes doubles them (see [`halved`]).
+    pub(super) fn scales(&mut self, modules: &[(String, Split)]) -> Columns {
+        let at = self.columns;
+        for (module, outputs) in modules {
+            self.features(&format!("{module}.weight_scale"), outputs, 2.0);
+        }
+        Columns {
+            at,
+            n: self.columns - at,
+        }
+    }
+
+    /// The FP8 tiles of matrices that read the same inputs, in order.
+    pub(super) fn tiles(&mut self, modules: &[(String, Split)], inputs: &Split) -> Tiles {
+        let first = self.tiles;
+        let n = tiles_of(&inputs[0]);
+        for (module, outputs) in modules {
+            let at = Tiles {
+                at: self.tiles,
+                outputs: tiles_of(&outputs[0]),
+                inputs: n,
+            };
+            self.tiles += at.outputs * n;
+            self.blocks.push(Block {
+                weight: format!("{module}.weight"),
+                at,
+                outputs: outputs.clone(),
+                inputs: inputs.clone(),
+            });
+        }
+        Tiles {
+            at: first,
+            outputs: (self.tiles - first) / n,
+            inputs: n,
+        }
+    }
+}
+
+/// trn2's `float8_e4m3` code of half a checkpoint `float8_e4m3fn` value. The two share their exponent
+/// bias, but e4m3 keeps the top exponent for infinities, so values above 240 exist only after halving.
+pub(super) fn halved() -> [u8; 256] {
+    let mut map = [0; 256];
+    for code in 0..=255u8 {
+        let (sign, exponent, mantissa) = (code & 0x80, code >> 3 & 15, code & 7);
+        map[code as usize] = match exponent {
+            15 if mantissa == 7 => 0x7f | sign,
+            0 => {
+                // Halving a subnormal rounds to even.
+                let half = (mantissa >> 1) + u8::from(mantissa & 3 == 3);
+                sign | half
+            }
+            1 => {
+                let full = 8 + mantissa;
+                sign | ((full >> 1) + u8::from(full & 3 == 3))
+            }
+            _ => sign | (exponent - 1) << 3 | mantissa,
+        };
+    }
+    map
+}
+
+pub(super) struct Packer<'a> {
+    pub(super) checkpoint: &'a TensorReader,
+    pub(super) chip: &'a Chip,
+    pub(super) prefix: &'a str,
+    pub(super) layers: u32,
+    pub(super) halved: [u8; 256],
+}
+
+type Packed<T> = Result<T, String>;
+
+impl Packer<'_> {
+    fn float(&self, name: &str) -> Packed<Vec<f32>> {
+        let (dtype, bytes) = self.checkpoint.read(name)?;
+        match dtype {
+            "F32" => Ok(bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()),
+            "BF16" => Ok(bytes
+                .chunks_exact(2)
+                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+                .collect()),
+            other => Err(format!("{name}: {other} is not a float weight")),
+        }
+    }
+
+    fn bytes(&self, name: &str, dtype: &str, bytes: u64) -> Packed<Vec<u8>> {
+        let (got, data) = self.checkpoint.read(name)?;
+        if got != dtype || data.len() as u64 != bytes {
+            let n = data.len();
+            return Err(format!(
+                "{name}: {n} bytes of {got}, not {bytes} of {dtype}"
+            ));
+        }
+        Ok(data)
+    }
+
+    /// `constants [128, columns]` of every core.
+    pub(super) fn constants(&self, pack: &Packing) -> Packed<Vec<Vec<f32>>> {
+        let wide = pack.columns as usize;
+        let mut out = vec![vec![0f32; PARTITIONS as usize * wide]; self.chip.cores as usize];
+        for c in &pack.constants {
+            let values = self.float(&c.tensor)?;
+            let value = |i: u32| {
+                let missing = || format!("{} has {} values", c.tensor, values.len());
+                values.get(i as usize).copied().ok_or_else(missing)
+            };
+            for (core, tensor) in out.iter_mut().enumerate() {
+                let at = |p: u32, column: u32| (p as usize) * wide + (c.at.at + column) as usize;
+                match &c.fill {
+                    Fill::Features { split, times } => {
+                        for (feature, tile, p) in places(&split[core]) {
+                            tensor[at(p, tile)] = value(feature)? * times;
+                        }
+                    }
+                    Fill::Repeated => {
+                        for column in 0..c.at.n {
+                            let v = value(column)?;
+                            (0..PARTITIONS).for_each(|p| tensor[at(p, column)] = v);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `dense [128, tiles x 128]` of every core.
+    pub(super) fn dense(&self, pack: &Packing) -> Packed<Vec<Vec<u8>>> {
+        let tile = PARTITIONS as usize;
+        let wide = pack.tiles as usize * tile;
+        let mut out = vec![vec![0u8; tile * wide]; self.chip.cores as usize];
+        for b in &pack.blocks {
+            let (dtype, codes) = self.checkpoint.read(&b.weight)?;
+            let extent = |split: &Split| split.iter().flatten().map(|(at, n)| at + n).max();
+            let (rows, cols) = (
+                extent(&b.outputs).unwrap_or(0),
+                extent(&b.inputs).unwrap_or(0),
+            );
+            if dtype != "F8_E4M3" || codes.len() != rows as usize * cols as usize {
+                return Err(format!("{}: not {rows} x {cols} of FP8", b.weight));
+            }
+            std::thread::scope(|s| {
+                for (core, tensor) in out.iter_mut().enumerate() {
+                    let (codes, halved) = (&codes, &self.halved);
+                    s.spawn(move || {
+                        let inputs = places(&b.inputs[core]);
+                        for (row, j, m) in places(&b.outputs[core]) {
+                            let row = &codes[(row * cols) as usize..][..cols as usize];
+                            for &(col, i, p) in &inputs {
+                                let t = (b.at.at + j * b.at.inputs + i) as usize;
+                                tensor[p as usize * wide + t * tile + m as usize] =
+                                    halved[row[col as usize] as usize];
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        Ok(out)
+    }
+
+    fn layer(&self, l: u32, name: &str) -> String {
+        format!("{}layers.{l}.{name}", self.prefix)
+    }
+
+    /// `[layers, 128, hidden tiles, experts]` BF16: the router matrix, hidden features on partitions.
+    pub(super) fn router(&self, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.chip.shape;
+        let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
+        for l in 0..self.layers {
+            let name = self.layer(l, "router.proj.weight");
+            let w = self.bytes(&name, "BF16", (e * k * p * 2) as u64)?;
+            let mut packed = Vec::with_capacity(w.len());
+            for part in 0..p {
+                for tile in 0..k {
+                    for expert in 0..e {
+                        let at = ((expert * k + tile) * p + part) * 2;
+                        packed.extend_from_slice(&w[at..at + 2]);
+                    }
+                }
+            }
+            write(out, &packed)?;
+        }
+        Ok(())
+    }
+
+    /// `[chunks, 128, hidden tiles, 512]` BF16: a core's share of the tied head.
+    pub(super) fn head(&self, core: u32, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.chip.shape;
+        let (k, p, ids) = (s.hidden as usize, PARTITIONS as usize, CHUNK as usize);
+        let row = k * p * 2;
+        let name = format!("{}embed_tokens.weight", self.prefix);
+        for c in 0..s.vocab_chunks {
+            let first = ((core * s.vocab_chunks + c) as usize) * ids * row;
+            let (dtype, w) = self
+                .checkpoint
+                .read_range(&name, first..first + ids * row)?;
+            if dtype != "BF16" {
+                return Err(format!("{name}: {dtype}"));
+            }
+            let mut packed = Vec::with_capacity(w.len());
+            for part in 0..p {
+                for tile in 0..k {
+                    for id in 0..ids {
+                        let at = id * row + (tile * p + part) * 2;
+                        packed.extend_from_slice(&w[at..at + 2]);
+                    }
+                }
+            }
+            write(out, &packed)?;
+        }
+        Ok(())
+    }
+
+    /// Share `stack` of the experts of `layers`: `experts_in [layers x experts, 128, 2 x tiles x w]`
+    /// holds gate then up, input features on partitions and output features packed `w` wide;
+    /// `experts_out [layers x experts, w, tiles x 128]` holds down, hidden features on partitions.
+    pub(super) fn experts(
+        &self,
+        stack: u32,
+        layers: std::ops::Range<u32>,
+        into: &mut dyn Write,
+        back: &mut dyn Write,
+    ) -> Packed<()> {
+        let s = &self.chip.shape;
+        let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
+        let (w, h) = (s.expert_hidden as usize, k * p);
+        let inner = w * self.chip.stacks() as usize;
+        let first = stack as usize * w;
+        for l in layers {
+            let gate_up = self.layer(l, "experts.gate_up_proj");
+            let gate_up = self.bytes(&gate_up, "F8_E4M3", (e * 2 * inner * h) as u64)?;
+            let down = self.layer(l, "experts.down_proj");
+            let down = self.bytes(&down, "F8_E4M3", (e * h * inner) as u64)?;
+            let mut packed = vec![0u8; 2 * w * h];
+            for x in 0..e {
+                let of = &gate_up[x * 2 * inner * h..][..2 * inner * h];
+                for (half, row) in (0..2 * w).map(|i| (i / w, i % w)) {
+                    let from = &of[(half * inner + first + row) * h..][..h];
+                    for (col, code) in from.iter().enumerate() {
+                        let (tile, part) = (col / p, col % p);
+                        packed[part * 2 * k * w + (half * k + tile) * w + row] =
+                            self.halved[*code as usize];
+                    }
+                }
+                write(into, &packed)?;
+                let of = &down[x * h * inner..][..h * inner];
+                let codes = (0..w * h).map(|i| of[(i % h) * inner + first + i / h]);
+                let codes: Vec<u8> = codes.map(|c| self.halved[c as usize]).collect();
+                write(back, &codes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `expert_scale [layers, 128, experts x (4 + tiles)]`: gate, up (two tiles each), then down.
+    pub(super) fn expert_scale(&self, stack: u32, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.chip.shape;
+        let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
+        let (w, columns) = (s.expert_hidden as usize, 4 + k);
+        let (inner, first) = (w * self.chip.stacks() as usize, stack as usize * w);
+        for l in 0..self.layers {
+            let gate_up = self.float(&self.layer(l, "experts.gate_up_proj.weight_scale"))?;
+            let down = self.float(&self.layer(l, "experts.down_proj.weight_scale"))?;
+            if gate_up.len() != e * 2 * inner || down.len() != e * k * p {
+                return Err(format!("layer {l}: expert scales of another shape"));
+            }
+            let mut packed = vec![0f32; p * e * columns];
+            for x in 0..e {
+                let mut put = |column: usize, part: usize, v: f32| {
+                    packed[(part * e + x) * columns + column] = 2.0 * v;
+                };
+                for (half, i) in (0..2 * w).map(|i| (i / w, i % w)) {
+                    let v = gate_up[(x * 2 + half) * inner + first + i];
+                    put(half * 2 + i / p, i % p, v);
+                }
+                (0..k * p).for_each(|i| put(4 + i / p, i % p, down[x * k * p + i]));
+            }
+            write(out, &le_bytes(&packed))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn embedding(&self, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.chip.shape;
+        let ids = u64::from(s.vocab_chunks * CHUNK * self.chip.cores);
+        let name = format!("{}embed_tokens.weight", self.prefix);
+        let bytes = ids * u64::from(s.hidden * PARTITIONS) * bytes_of(Dtype::Bf16);
+        write(out, &self.bytes(&name, "BF16", bytes)?)
+    }
+}
+
+fn write(out: &mut dyn Write, bytes: &[u8]) -> Packed<()> {
+    out.write_all(bytes).map_err(|e| e.to_string())
+}
+
+pub(super) fn le_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Files written whole: another process never sees a partial one.
+pub(super) struct Files<'a> {
+    pub(super) dir: &'a Path,
+    pub(super) expect: HashMap<String, u64>,
+}
+
+impl Files<'_> {
+    pub(super) fn put(
+        &self,
+        name: &str,
+        fill: impl FnOnce(&mut dyn Write) -> Packed<()>,
+    ) -> Packed<()> {
+        self.put_all(&[name], |out| fill(&mut out[0]))
+    }
+
+    pub(super) fn put_all(
+        &self,
+        names: &[&str],
+        fill: impl FnOnce(&mut [BufWriter<std::fs::File>]) -> Packed<()>,
+    ) -> Packed<()> {
+        let io = |name: &str| {
+            let path = self.dir.join(name).display().to_string();
+            move |e: std::io::Error| format!("{path}: {e}")
+        };
+        let want = |name: &str| self.expect.get(name).copied();
+        let part = |name: &str| self.dir.join(format!("{name}.part"));
+        let mut out = names
+            .iter()
+            .map(|n| std::fs::File::create(part(n)).map_err(io(n)))
+            .map(|f| f.map(|f| BufWriter::with_capacity(1 << 22, f)))
+            .collect::<Packed<Vec<_>>>()?;
+        fill(&mut out)?;
+        for (name, file) in names.iter().zip(out) {
+            let file = file.into_inner().map_err(|e| io(name)(e.into_error()))?;
+            let bytes = file.metadata().map_err(io(name))?.len();
+            if Some(bytes) != want(name) {
+                return Err(format!("{name}: wrote {bytes} bytes, not {:?}", want(name)));
+            }
+            std::fs::rename(part(name), self.dir.join(name)).map_err(io(name))?;
+        }
+        Ok(())
+    }
+}
