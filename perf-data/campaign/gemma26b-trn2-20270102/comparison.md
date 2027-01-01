@@ -6,10 +6,33 @@ kernels: plow does not emit them yet.
 
 Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Datasheet: 2900.
 
+## Against plow on one H100
+
+The baseline for this work is plow's own FP8 recipe on one H100 SXM5 (`sm90a-h100-tp1-fp8`): same checkpoint, FP8 KV, raw
+decode steps with no server on either side. H100 figures are `step_bench --spread` at a 1,024-token context, from
+[gemma26b-h100-20261023](../gemma26b-h100-20261023/comparison.md) up to 16 rows and from commit `5f129e2f0` above.
+
+| Rows | H100 ms | Trainium2 ms | Trainium2 speed vs H100 |
+|---|---|---|---|
+| 1 | 4.32 | **3.74** | 1.16x |
+| 4 | 5.68 | not measured | |
+| 8 | 6.63 | not measured | |
+| 16 | 8.58 | not measured | |
+| 32 | **11.12** | 16.74 / 17.68 | 0.66x / 0.63x |
+| 64 | 14.91 | not measured | |
+| 128 | 20.66 | not measured | |
+
+Limits of this table: the Trainium2 programs hold 2,048 positions in the global cache, and read all of them. The H100 numbers
+come from `plowrt`, the Trainium2 ones from a host script with prototype kernels. Neither uses speculative decoding,
+which the H100 recipe serves with. The H100 packet passed the recipe's FP32 gates; Trainium2 has only the token agreement below.
+
+Prefill on the H100 takes 14.2 ms for 128 tokens, 25.5 for 1,024 and 76.2 for 4,096. There is no whole-model prefill on
+Trainium2 to set against it yet.
+
 ## Whole model on one chip
 
 All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script (not
-plowrt yet). Real prompts of 24 to 1841 tokens, steps queued back to back, host clock, first launch excluded:
+plowrt yet). Real prompts of 24 to 1841 tokens, 2,048-position global cache, steps queued back to back, host clock, first launch excluded:
 
 | Rows | Experts split by | ms per step | tokens/s |
 |---|---|---|---|
@@ -46,11 +69,15 @@ split by half.
 The 32-row program is two executables of 15 layers. As one it takes 25.8 ms: between 296000 and 356000 instructions the
 compiler switches to a coarser dependency graph.
 
-### Peer
+### vLLM-Neuron, for reference
 
 vLLM-Neuron 0.32 on one chip of the same node, 1024-token prompts, 1 request at a time: 13.1 to 14.1 ms per output token.
 It serves the original model with **BF16 weights and BF16 KV**, twice the bytes of FP8, and its figure comes through a
 server. It is a reference point, not a like-for-like comparison.
+
+The Gemma 4 support we ran (pull request 306) lists FP8 weights as not implemented and refuses an FP8 KV cache with
+prefix caching, so BF16 is the only precision it offers for this model. A later comparison through one client stays FP8
+against BF16.
 
 ## Where the data sits
 
