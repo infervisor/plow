@@ -75,12 +75,8 @@ pub fn flash_candidates(
         vec![mma_m, mma_m * 2]
     };
     // BKV: the larger half of the MMA-n family, clamped to seq_kv.
-    let max_n = mma::max_n(arch);
-    let mut bkv_opts: Vec<i64> = mma::shapes_for(arch)
-        .iter()
-        .map(|s| s.n as i64)
-        .filter(|&n| n >= max_n / 2 && n <= a.seq_kv)
-        .collect();
+    let mut bkv_opts = mma::n_options(arch);
+    bkv_opts.retain(|&n| n <= a.seq_kv);
     if bkv_opts.is_empty() {
         bkv_opts.push(a.seq_kv.max(1));
     }
@@ -88,6 +84,9 @@ pub fn flash_candidates(
     let mut out = Vec::new();
     for &bq in &bq_opts {
         for &bkv in &bkv_opts {
+            if !mma::accumulator_fits(arch, bq, bkv) {
+                continue;
+            }
             let tile = FlashTile { bq, bkv };
             let ws = sram.pages(tile.working_set_bytes(a.head_dim, elem_bytes, buffering));
             if policy == SramPolicy::Filter && ws > sram.pages_per_sm.max(1) {

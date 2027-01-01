@@ -6,6 +6,9 @@ use crate::units::Bytes;
 
 /// SBUF and PSUM partitions, and Tensor Engine rows and columns.
 pub const PARTITIONS: u32 = 128;
+/// Bytes at the start of every SBUF partition that no kernel may allocate (`nl.tile_size`
+/// subtracts them from `sbuf_fmax_bytes`).
+pub const SBUF_RESERVED_PER_PARTITION: u64 = 16 * 1024 + 8;
 /// 32-bit scalar registers private to one engine sequencer.
 pub const REGISTERS_PER_SEQUENCER: u32 = 64;
 /// Tensor, Vector, Scalar, GpSimd and Sync each fetch and issue their own instruction stream.
@@ -127,7 +130,8 @@ pub enum Generation {
 #[derive(Clone, Copy, Debug)]
 pub struct NeuronIsa {
     pub generation: Generation,
-    /// State buffer: operand memory of every engine, [`PARTITIONS`] equal partitions.
+    /// State buffer: operand memory of every engine, [`PARTITIONS`] equal partitions. Kernels get
+    /// [`NeuronIsa::sbuf_usable`] of it.
     pub sbuf: Bytes,
     /// Partial-sum buffer: the only Tensor Engine destination. GpSimd cannot reach it.
     pub psum: Bytes,
@@ -149,6 +153,11 @@ pub struct NeuronIsa {
 impl NeuronIsa {
     /// Largest free dimension of the stationary operand.
     pub const STATIONARY_FMAX: u32 = 128;
+
+    /// SBUF a kernel can allocate: the capacity less every partition's reserved bytes.
+    pub const fn sbuf_usable(&self) -> Bytes {
+        Bytes(self.sbuf.0 - SBUF_RESERVED_PER_PARTITION * PARTITIONS as u64)
+    }
 
     /// The fastest mode that multiplies `a` by `b`, or `None` where the Tensor Engine rejects the
     /// pair. FP8 beside a 16-bit type is legal and runs at the 16-bit rate.
@@ -439,6 +448,14 @@ mod tests {
         for (n, i) in INSTRUCTIONS.iter().enumerate() {
             assert!(!i.v4.is_empty(), "{}", i.name);
             assert!(!INSTRUCTIONS[..n].iter().any(|j| j.name == i.name));
+        }
+    }
+
+    /// `nl.tile_size.sbuf_fmax_bytes` of NKI 0.8.1, per partition.
+    #[test]
+    fn usable_sbuf_matches_the_sdk_tile_limit() {
+        for (isa, per_partition) in [(&NEURONCORE_V3, 212_984), (&NEURONCORE_V4, 245_752)] {
+            assert_eq!(isa.sbuf_usable().0, per_partition * u64::from(PARTITIONS));
         }
     }
 

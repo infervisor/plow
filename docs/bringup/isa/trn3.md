@@ -227,7 +227,7 @@ Per chip, documented peaks, **not calibrated**.
 | HBM | 4.9 TB/s | chip page |
 | DMA | 4.9 TB/s (chip page); 16 x 33 B/ns x 8 cores = 4.2 TB/s (DMA bandwidth guide) | the documents disagree |
 | MXFP8, MXFP4 | 2517 TFLOPS | chip page |
-| FP8 `double_row` | no chip figure; 1258 from width and clock | derived (UNVERIFIED) |
+| FP8 `double_row` | no chip figure; 1258 from width and clock | an estimate, labelled as one by `costmodel` and `roofline.py`, and refused for certification |
 | BF16 | 671 TFLOPS | chip page |
 | FP32 | 183 TFLOPS | chip page |
 | ridge, BF16 / FP8 / MXFP8 | 137 / 257 / 514 FLOP per byte | derived |

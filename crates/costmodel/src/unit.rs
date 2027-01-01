@@ -102,7 +102,7 @@ impl<'a> Soc<'a> {
     /// A unified-memory SoC with per-unit throughput weights — the rung-3 shape of
     /// plans/apple-silicon-backend.md. `units` are `(kind, weight)`; a zero weight is dropped, so
     /// `[(Gpu, 1.0), (Cpu, 0.0), (Ane, 0.0)]` degenerates to [`Soc::single`]. Every unit shares
-    /// the GPU spec's cost model: the partition granularity (`mma::max_n`) is per arch, and on
+    /// the GPU spec's cost model: the partition granularity (`mma::n_granularity`) is per arch, and on
     /// Apple parts it is the same 8 for the GPU's `simdgroup_matrix` as for the NEON/ANE tiles.
     pub fn heterogeneous(
         spec: &'a GpuSpec,
@@ -165,7 +165,7 @@ impl<'a> Soc<'a> {
         let mut start = 0i64;
         let last = self.units.len() - 1;
         for (i, u) in self.units.iter().enumerate() {
-            let gran = mma::max_n(u.cm.spec.arch).max(1);
+            let gran = mma::n_granularity(u.cm.spec.arch).max(1);
             let len = if i == last {
                 // Round up to MMA-N granularity so the last region stays tile-legal
                 // (the kernel masks padded output columns, same as M-remainder).

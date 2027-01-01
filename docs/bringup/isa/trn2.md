@@ -4,7 +4,7 @@
 |---|---|
 | `IsaLevel` | `IsaLevel::Trn2` (`crates/hwspec/src/isa.rs`), arch flag `trn2`, `compute_cap (3, 0)`, `nki.isa.nc_version.gen3`. `caps()` has no GPU instruction family; matrix dtypes fp16/bf16/fp8 |
 | ISA table | `IsaLevel::Trn2.neuron()` = `NEURONCORE_V3` in `crates/hwspec/src/aws/isa.rs`: `matmul(a, b)` (is the pair legal, in which mode), `engines("<nki.isa name>")`, engine clocks and widths, tile limits |
-| `GpuSpec` | `TRAINIUM2` in `crates/hwspec/src/aws/trn2.rs` (`--gpu trn2`) |
+| `GpuSpec` | `TRAINIUM2` in `crates/hwspec/src/aws/trn2.rs` (`--gpu trn2`). `shared_mem` is the usable SBUF, `l1_shared_total` the whole of it |
 | Instances | trn2.3xlarge (1 chip), trn2.48xlarge and trn2u.48xlarge (16), UltraServer (64) |
 | SKUs plow ships | none. No kernels, recipes, tuning records or runtime backend. `plowc` refuses to emit for `trn2` |
 
@@ -420,7 +420,8 @@ efficiency figure ([target.md](../target.md) §3).
 
 8 x the per-core figures in §2 gives 632 and 1264. The chip page is 3 to 6% higher and states no
 clock that explains it; hwspec derives its rate from width and clock. `costmodel` and
-`scripts/campaign/roofline.py` carry the chip-page peaks.
+`scripts/campaign/roofline.py` carry the chip-page peaks and reject precisions the Tensor Engine does
+not multiply (INT8, and MX or FP4 on trn2).
 
 Calibrate before sizing anything, one core and then all eight: HBM read with 4 KiB per partition; a
 back-to-back full-tile matmul per mode; the FP8 byte map and overflow byte; the runtime-loop back

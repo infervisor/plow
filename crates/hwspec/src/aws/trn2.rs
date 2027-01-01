@@ -9,7 +9,7 @@ use crate::units::{Bytes, GBps, Hertz};
 
 const NEURONCORE_V3: SmSpec = SmSpec {
     warp_lanes: isa::PARTITIONS,
-    shared_mem: isa::NEURONCORE_V3.sbuf,
+    shared_mem: isa::NEURONCORE_V3.sbuf_usable(),
     l1_shared_total: isa::NEURONCORE_V3.sbuf,
     regs_32bit: isa::SEQUENCERS * isa::REGISTERS_PER_SEQUENCER,
     max_threads: 1,

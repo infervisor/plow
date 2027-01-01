@@ -27,6 +27,49 @@ impl BoundKind {
     }
 }
 
+/// Where a compute peak comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeakSource {
+    /// A published or measured figure for this part and precision.
+    Reported,
+    /// Derived from width x clock: nobody published or measured it.
+    Estimated,
+}
+
+/// Dense matrix compute ceiling of one part at one precision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComputePeak {
+    pub tflops: f64,
+    pub source: PeakSource,
+}
+
+/// Why a compute ceiling cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CeilingError {
+    /// The matrix engine does not multiply this precision.
+    Unsupported { gpu: &'static str, dtype: MmaDtype },
+    /// The only ceiling is an estimate, which cannot certify a kernel.
+    Estimated { gpu: &'static str, dtype: MmaDtype },
+}
+
+impl std::fmt::Display for CeilingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CeilingError::Unsupported { gpu, dtype } => {
+                write!(f, "{gpu} has no {dtype:?} matrix multiply")
+            }
+            CeilingError::Estimated { gpu, dtype } => {
+                write!(
+                    f,
+                    "{gpu} {dtype:?} compute peak is an estimate; measure it first"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CeilingError {}
+
 /// Specifications of a transformer model architecture for roofline analysis.
 #[derive(Clone, Debug)]
 pub struct ModelSpec {
@@ -146,6 +189,8 @@ pub struct DecodeRoofline {
     pub arithmetic_intensity: f64,
     pub memory_roof_ms: f64,
     pub compute_roof_ms: f64,
+    /// `compute_roof_ms` rests on an estimate when this is [`PeakSource::Estimated`].
+    pub compute_source: PeakSource,
     pub roofline_ms: f64,
     pub bound: BoundKind,
 }
@@ -191,6 +236,8 @@ pub struct PrefillRoofline {
     pub ridge_point: f64,
     pub memory_roof_ms: f64,
     pub compute_roof_ms: f64,
+    /// `compute_roof_ms` rests on an estimate when this is [`PeakSource::Estimated`].
+    pub compute_source: PeakSource,
     pub roofline_ms: f64,
     pub bound: BoundKind,
 }
@@ -234,8 +281,8 @@ impl<'a> RooflineModel<'a> {
     }
 
     /// Peak theoretical matrix compute in TFLOP/s (dense).
-    pub fn peak_compute_tflops(&self, dtype: MmaDtype) -> f64 {
-        peak_compute_tflops(self.gpu, dtype)
+    pub fn compute_peak(&self, dtype: MmaDtype) -> Result<ComputePeak, CeilingError> {
+        compute_peak(self.gpu, dtype)
     }
 
     /// Sustained / bound memory bandwidth in GB/s.
@@ -244,18 +291,15 @@ impl<'a> RooflineModel<'a> {
     }
 
     /// Arithmetic intensity ridge point (FLOP/byte) where compute bound meets memory bound.
-    pub fn ridge_point(&self, dtype: MmaDtype) -> f64 {
-        let compute = self.peak_compute_tflops(dtype) * 1e12;
+    pub fn ridge_point(&self, dtype: MmaDtype) -> Result<f64, CeilingError> {
+        let compute = self.compute_peak(dtype)?.tflops * 1e12;
         let bw = self.memory_bandwidth_gbps() * 1e9;
-        if bw > 0.0 {
-            compute / bw
-        } else {
-            0.0
-        }
+        Ok(if bw > 0.0 { compute / bw } else { 0.0 })
     }
 
     /// Compute roofline metrics for a decode step.
-    pub fn decode(&self, batch_size: u32, ctx_len: u32) -> DecodeRoofline {
+    pub fn decode(&self, batch_size: u32, ctx_len: u32) -> Result<DecodeRoofline, CeilingError> {
+        let peak = self.compute_peak(self.model.weight_dtype)?;
         let weight_bytes = self.model.weight_bytes();
         let kv_bytes = self.model.kv_bytes_per_token() * batch_size as u64 * ctx_len as u64;
         let total_bytes = weight_bytes + kv_bytes;
@@ -275,12 +319,7 @@ impl<'a> RooflineModel<'a> {
             0.0
         };
 
-        let compute_flops_s = self.peak_compute_tflops(self.model.weight_dtype) * 1e12;
-        let compute_roof_ms = if compute_flops_s > 0.0 {
-            (flops as f64 / compute_flops_s) * 1e3
-        } else {
-            0.0
-        };
+        let compute_roof_ms = (flops as f64 / (peak.tflops * 1e12)) * 1e3;
 
         let roofline_ms = memory_roof_ms.max(compute_roof_ms);
         let bound = if memory_roof_ms >= compute_roof_ms {
@@ -289,7 +328,7 @@ impl<'a> RooflineModel<'a> {
             BoundKind::Compute
         };
 
-        DecodeRoofline {
+        Ok(DecodeRoofline {
             batch_size,
             ctx_len,
             weight_bytes,
@@ -299,13 +338,15 @@ impl<'a> RooflineModel<'a> {
             arithmetic_intensity,
             memory_roof_ms,
             compute_roof_ms,
+            compute_source: peak.source,
             roofline_ms,
             bound,
-        }
+        })
     }
 
     /// Compute roofline metrics for prefill.
-    pub fn prefill(&self, prompt_tokens: u32) -> PrefillRoofline {
+    pub fn prefill(&self, prompt_tokens: u32) -> Result<PrefillRoofline, CeilingError> {
+        let peak = self.compute_peak(self.model.weight_dtype)?;
         let gemm_flops = 2 * self.model.active_params * prompt_tokens as u64;
         // Causal attention FLOPs: 4 * layers * heads * head_dim * tokens^2 / 2 = 2 * layers * heads * head_dim * tokens^2
         let attn_flops = 2
@@ -330,7 +371,7 @@ impl<'a> RooflineModel<'a> {
         } else {
             0.0
         };
-        let ridge_point = self.ridge_point(self.model.weight_dtype);
+        let ridge_point = self.ridge_point(self.model.weight_dtype)?;
 
         let bw_bytes_s = self.memory_bandwidth_gbps() * 1e9;
         let memory_roof_ms = if bw_bytes_s > 0.0 {
@@ -339,12 +380,7 @@ impl<'a> RooflineModel<'a> {
             0.0
         };
 
-        let compute_flops_s = self.peak_compute_tflops(self.model.weight_dtype) * 1e12;
-        let compute_roof_ms = if compute_flops_s > 0.0 {
-            (total_flops as f64 / compute_flops_s) * 1e3
-        } else {
-            0.0
-        };
+        let compute_roof_ms = (total_flops as f64 / (peak.tflops * 1e12)) * 1e3;
 
         let roofline_ms = memory_roof_ms.max(compute_roof_ms);
         let bound = if arithmetic_intensity < ridge_point {
@@ -353,7 +389,7 @@ impl<'a> RooflineModel<'a> {
             BoundKind::Compute
         };
 
-        PrefillRoofline {
+        Ok(PrefillRoofline {
             prompt_tokens,
             gemm_flops,
             attn_flops,
@@ -365,17 +401,24 @@ impl<'a> RooflineModel<'a> {
             ridge_point,
             memory_roof_ms,
             compute_roof_ms,
+            compute_source: peak.source,
             roofline_ms,
             bound,
-        }
+        })
     }
 }
 
-/// Compute peak theoretical dense TFLOP/s for a known GPU and precision.
-pub fn peak_compute_tflops(gpu: &GpuSpec, dtype: MmaDtype) -> f64 {
+/// Peak dense matrix compute of `gpu` at `dtype`, or an error where the part cannot multiply it: a
+/// zero would read as free compute.
+pub fn compute_peak(gpu: &GpuSpec, dtype: MmaDtype) -> Result<ComputePeak, CeilingError> {
     let name = gpu.name.to_uppercase();
+    let unsupported = CeilingError::Unsupported {
+        gpu: gpu.name,
+        dtype,
+    };
+    let mut source = PeakSource::Reported;
     // Calibrated datasheet peak TFLOP/s (dense tensor core / matrix engine):
-    if name.contains("H100") || name.contains("H200") {
+    let tflops = if name.contains("H100") || name.contains("H200") {
         match dtype {
             MmaDtype::Fp16 | MmaDtype::Bf16 => 989.0,
             MmaDtype::Fp8 | MmaDtype::Int8 => 1979.0,
@@ -410,24 +453,30 @@ pub fn peak_compute_tflops(gpu: &GpuSpec, dtype: MmaDtype) -> f64 {
         match dtype {
             MmaDtype::Fp16 | MmaDtype::Bf16 => 667.0,
             MmaDtype::Fp8 => 1299.0,
-            MmaDtype::Fp4 | MmaDtype::Int8 => 0.0,
+            MmaDtype::Fp4 | MmaDtype::Int8 => return Err(unsupported),
         }
     } else if name.contains("TRAINIUM3") {
         match dtype {
             MmaDtype::Fp16 | MmaDtype::Bf16 => 671.0,
-            // No datasheet figure: width x clock. MXFP8 is 2517.
-            MmaDtype::Fp8 => 1258.0,
+            // Plain FP8. AWS states neither its width nor its rate: this assumes Trainium2's width.
+            MmaDtype::Fp8 => {
+                source = PeakSource::Estimated;
+                1258.0
+            }
+            // MXFP4, and MXFP8 at the same rate.
             MmaDtype::Fp4 => 2517.0,
-            MmaDtype::Int8 => 0.0,
+            MmaDtype::Int8 => return Err(unsupported),
         }
     } else {
         // Analytical fallback from hardware spec
+        source = PeakSource::Estimated;
         let cores = gpu.sm_count as f64 * gpu.sm.tensor_cores as f64;
         let macs_core = gpu.sm.mma.of(dtype).unwrap_or(256) as f64;
         let clock_hz = gpu.clock_boost.0 as f64;
         // 2 FLOPs per MAC
         (cores * macs_core * 2.0 * clock_hz) / 1e12
-    }
+    };
+    Ok(ComputePeak { tflops, source })
 }
 
 #[cfg(test)]
@@ -449,38 +498,84 @@ mod tests {
         let rf = RooflineModel::new(gpu, model);
 
         assert_eq!(rf.memory_bandwidth_gbps(), 3352.0);
-        assert_eq!(rf.peak_compute_tflops(MmaDtype::Bf16), 989.0);
-        assert!((rf.ridge_point(MmaDtype::Bf16) - (989.0e12 / 3352.0e9)).abs() < 1.0);
+        assert_eq!(rf.compute_peak(MmaDtype::Bf16).unwrap().tflops, 989.0);
+        assert!((rf.ridge_point(MmaDtype::Bf16).unwrap() - (989.0e12 / 3352.0e9)).abs() < 1.0);
 
         // Single-token decode (B=1, ctx=1024)
-        let dec = rf.decode(1, 1024);
+        let dec = rf.decode(1, 1024).unwrap();
         assert_eq!(dec.bound, BoundKind::Memory);
         // Weight is 24 GB, 24 GB / 3352 GB/s ≈ 7.16 ms
         assert!((dec.memory_roof_ms - 7.16).abs() < 0.2);
         assert!(dec.roofline_ms > 7.0 && dec.roofline_ms < 7.5);
 
         // Prefill at 4096 tokens
-        let pf = rf.prefill(4096);
+        let pf = rf.prefill(4096).unwrap();
         assert_eq!(pf.bound, BoundKind::Compute);
-        assert!(pf.arithmetic_intensity > rf.ridge_point(MmaDtype::Bf16));
+        assert!(pf.arithmetic_intensity > rf.ridge_point(MmaDtype::Bf16).unwrap());
         assert!(pf.roofline_ms > 50.0);
     }
 
-    /// The chip page's peaks and hwspec's width x clock describe one array; the page is 3 to 7% higher.
+    fn trn(name: &str) -> &'static GpuSpec {
+        hwspec::registry::lookup(name).unwrap()
+    }
+
+    /// AWS's published peaks and hwspec's width x clock describe one array; the page is up to 6% higher.
     #[test]
-    fn trainium_datasheet_peaks_agree_with_width_times_clock() {
-        for (name, fp4) in [("trn2", None), ("trn3", Some(MmaDtype::Fp4))] {
-            let gpu = hwspec::registry::lookup(name).unwrap();
-            for dtype in [MmaDtype::Bf16, MmaDtype::Fp8].into_iter().chain(fp4) {
-                let macs = f64::from(gpu.sm.mma.of(dtype).unwrap() * gpu.sm_count);
-                let derived = 2.0 * macs * gpu.clock_boost.0 as f64 / 1e12;
-                let ratio = peak_compute_tflops(gpu, dtype) / derived;
-                assert!(
-                    (0.99..1.07).contains(&ratio),
-                    "{name} {dtype:?}: {ratio:.3}"
-                );
-            }
-            assert_eq!(peak_compute_tflops(gpu, MmaDtype::Int8), 0.0);
+    fn published_trainium_peaks_agree_with_width_times_clock() {
+        for (name, dtype) in [
+            ("trn2", MmaDtype::Bf16),
+            ("trn2", MmaDtype::Fp8),
+            ("trn3", MmaDtype::Bf16),
+            ("trn3", MmaDtype::Fp4),
+        ] {
+            let gpu = trn(name);
+            let macs = f64::from(gpu.sm.mma.of(dtype).unwrap() * gpu.sm_count);
+            let peak = compute_peak(gpu, dtype).unwrap();
+            assert_eq!(peak.source, PeakSource::Reported, "{name} {dtype:?}");
+            let ratio = peak.tflops / (2.0 * macs * gpu.clock_boost.0 as f64 / 1e12);
+            assert!(
+                (0.99..1.07).contains(&ratio),
+                "{name} {dtype:?}: {ratio:.3}"
+            );
+        }
+    }
+
+    /// Plain FP8 on Trainium3 has no published rate, and every result built on it says so.
+    #[test]
+    fn trainium3_fp8_is_labelled_an_estimate() {
+        let rf = RooflineModel::new(trn("trn3"), ModelSpec::gemma4_26b(MmaDtype::Fp8));
+        assert_eq!(
+            rf.prefill(4096).unwrap().compute_source,
+            PeakSource::Estimated
+        );
+        assert_eq!(
+            rf.decode(1, 1024).unwrap().compute_source,
+            PeakSource::Estimated
+        );
+        let trn2 = RooflineModel::new(trn("trn2"), ModelSpec::gemma4_26b(MmaDtype::Fp8));
+        assert_eq!(
+            trn2.prefill(4096).unwrap().compute_source,
+            PeakSource::Reported
+        );
+    }
+
+    #[test]
+    fn unsupported_trainium_precisions_are_rejected_not_free() {
+        for (name, dtype) in [
+            ("trn2", MmaDtype::Int8),
+            ("trn2", MmaDtype::Fp4),
+            ("trn3", MmaDtype::Int8),
+        ] {
+            let gpu = trn(name);
+            let error = CeilingError::Unsupported {
+                gpu: gpu.name,
+                dtype,
+            };
+            assert!(gpu.sm.mma.of(dtype).is_none());
+            let rf = RooflineModel::new(gpu, ModelSpec::gemma4_26b(dtype));
+            assert_eq!(rf.ridge_point(dtype).unwrap_err(), error);
+            assert_eq!(rf.decode(1, 1024).unwrap_err(), error);
+            assert_eq!(rf.prefill(4096).unwrap_err(), error);
         }
     }
 
@@ -492,9 +587,9 @@ mod tests {
 
         // MI300X measured read bandwidth is ~4091.9 GB/s, not datasheet 5325.0
         assert_eq!(rf.memory_bandwidth_gbps(), 4091.9);
-        assert_eq!(rf.peak_compute_tflops(MmaDtype::Bf16), 1307.0);
+        assert_eq!(rf.compute_peak(MmaDtype::Bf16).unwrap().tflops, 1307.0);
 
-        let dec = rf.decode(1, 1024);
+        let dec = rf.decode(1, 1024).unwrap();
         assert_eq!(dec.bound, BoundKind::Memory);
         // 24 GB / 4091.9 GB/s ≈ 5.86 ms
         assert!((dec.roofline_ms - 5.86).abs() < 0.2);
@@ -506,17 +601,17 @@ mod tests {
         let model = ModelSpec::gemma4_12b(MmaDtype::Bf16);
         let rf = RooflineModel::new(gpu, model);
 
-        let dec = rf.decode(1, 1024);
+        let dec = rf.decode(1, 1024).unwrap();
         // Suppose measured TPOT is 10.0 ms
         let (achieved_bw, pct_bw) = dec.attained_bandwidth(10.0, rf.memory_bandwidth_gbps());
         assert!(achieved_bw > 2300.0 && achieved_bw < 2500.0);
         assert!(pct_bw > 70.0 && pct_bw < 75.0);
         assert!((dec.headroom(10.0) - (10.0 / dec.roofline_ms)).abs() < 1e-4);
 
-        let pf = rf.prefill(4096);
+        let pf = rf.prefill(4096).unwrap();
         // Suppose measured TTFT is 150.0 ms
         let (achieved_tf, pct_tf) =
-            pf.attained_compute(150.0, rf.peak_compute_tflops(MmaDtype::Bf16));
+            pf.attained_compute(150.0, rf.compute_peak(MmaDtype::Bf16).unwrap().tflops);
         assert!(achieved_tf > 600.0 && achieved_tf < 800.0);
         assert!(pct_tf > 60.0 && pct_tf < 80.0);
     }

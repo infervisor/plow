@@ -1,4 +1,4 @@
-//! AWS Trainium descriptors. One "SM" is one NeuronCore, `shared_mem` is its SBUF, and the matrix
+//! AWS Trainium descriptors. One "SM" is one NeuronCore, `shared_mem` is its usable SBUF, and the matrix
 //! engine is the Tensor Engine. PSUM and the per-engine figures have no GPU field; they are in
 //! [`isa::NeuronIsa`], reached through [`crate::IsaLevel::neuron`].
 //!

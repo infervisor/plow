@@ -259,7 +259,8 @@ mod tests {
         ] {
             let s = lookup(alias).unwrap();
             assert_eq!(IsaLevel::from_spec(s), Some(isa));
-            assert_eq!(s.sm.shared_mem, Bytes::mib(sbuf_mib));
+            assert_eq!(s.sm.l1_shared_total, Bytes::mib(sbuf_mib));
+            assert_eq!(s.sm.shared_mem, isa.neuron().unwrap().sbuf_usable());
             assert_eq!(s.mem.capacity, Bytes::gib(hbm_gib));
             assert_eq!(from_probe(isa, 8, s.mem.capacity.0).unwrap().name, s.name);
         }
