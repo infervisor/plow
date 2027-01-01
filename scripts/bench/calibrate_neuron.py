@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a Trainium2 chip: FP8 decoding and overflow, matmul and HBM rates, loop cost.
+"""Measure a Trainium2 chip: FP8 decoding and overflow, matmul and HBM rates, loop and interpreter cost.
 
   calibrate_neuron.py --out core.json          one NeuronCore: dtypes, rates, HBM read, loop cost
   calibrate_neuron.py --chip --out chip.json   the 8 cores of one chip at once: HBM read only
@@ -53,7 +53,7 @@ def k_narrow(x, e5=False):
 
 # P3/P4: matmul, any legal dtype pair; double=True is the K=256 FP8 mode. y = a.T @ b.
 # reps/unroll > 1 is the rate measurement: each pass loads, runs `unroll` matmuls and evicts, because
-# neuronx-cc rejects tiles that stay live across a run-time loop.
+# neuronx-cc rejects a PSUM tile that stays live across a run-time loop (SBUF tiles may).
 def k_mm(a, b, double=False, reps=1, unroll=1):
     out = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.shared_hbm)
     sh = ((128, 2, 128), (128, 2, 512)) if double else ((128, 128), (128, 512))
@@ -297,6 +297,96 @@ CASES = {
 REPS, UNROLL = 2000, (32, 96)
 
 
+# P10: a resident interpreter. One compiled kernel walks an instruction table [op, dst, a, b] read from HBM;
+# operands are pages of one SBUF tile that outlive an instruction, and op 4 takes its row count from `b`.
+NOP, GEMM, ADD, LOAD, GEMM_ROWS, STORE = range(6)
+PAGE = 64  # columns
+
+
+def k_interp(n_inst, prog, w, x, pages=4):
+    hbm = nl.ndarray((pages, 128, PAGE), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    sram = nl.ndarray((128, pages * PAGE), dtype=nl.bfloat16, buffer=nl.sbuf)
+    tw = nl.ndarray((128, 128), dtype=nl.bfloat16, buffer=nl.sbuf)
+    cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.memset(sram, 0.0)
+    for s in range(pages):
+        nisa.dma_copy(dst=hbm[s], src=x)
+    nisa.dma_copy(dst=tw, src=w)
+    nisa.dma_copy(dst=cnt, src=n_inst)
+
+    def page(s, cols=PAGE):
+        return sram.ap([[pages * PAGE, 128], [1, cols]], scalar_offset=s * PAGE, indirect_dim=1)
+
+    def far(s):
+        return hbm.ap([[PAGE, 128], [1, PAGE]], scalar_offset=s, indirect_dim=0)
+
+    def gemm(d, a, cols):
+        ps = nl.ndarray((128, PAGE), dtype=nl.float32, buffer=nl.psum)
+        part = ps.ap([[PAGE, 128], [1, cols]])
+        nisa.nc_matmul(dst=part, stationary=tw, moving=page(a, cols))
+        nisa.tensor_copy(dst=page(d, cols), src=part)
+
+    def body(pc):
+        ins = nl.ndarray((1, 4), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=ins, src=prog.ap([[4, 1], [1, 4]], scalar_offset=pc, indirect_dim=0))
+        op, d, a, b = (nisa.scalar_load(ins[0:1, j : j + 1]) for j in range(4))
+        for code, arm in (
+            (GEMM, lambda: gemm(d, a, PAGE)),
+            (ADD, lambda: nisa.tensor_tensor(page(d), page(a), page(b), nl.add)),
+            (LOAD, lambda: nisa.dma_copy(dst=page(d), src=far(a))),
+            (GEMM_ROWS, lambda: gemm(d, a, b)),
+            (STORE, lambda: nisa.dma_copy(dst=far(d), src=page(a))),
+        ):
+            nl.if_else(op == code, lambda arm=arm: (arm(), None)[1])
+
+    nl.fori_loop(0, nisa.scalar_load(cnt), body, unroll=False)
+    return hbm
+
+
+def interp_in(rows, cap=4096):
+    prog = np.zeros((cap, 4), np.int32)
+    prog[: len(rows)] = rows
+    return np.array([[len(rows)]], np.int32), prog, rnd(BF, (128, 128), 0.08), rnd(BF, (128, PAGE), 1)
+
+
+def interp():
+    """Two different instruction lists through the same kernel, against FP64."""
+    worst = 0.0
+    for rows in (
+        [(LOAD, 0, 0, 0), (GEMM, 1, 0, 0), (ADD, 2, 1, 0), (STORE, 3, 2, 0)],
+        [(LOAD, 1, 0, 0), (GEMM_ROWS, 2, 1, 7), (NOP, 0, 0, 0), (GEMM, 3, 2, 0), (ADD, 0, 3, 1), (STORE, 2, 0, 0)],
+    ):
+        args = interp_in(rows)
+        got = np.asarray(run(k_interp)(*args)).astype(np.float64)
+        w, x = (v.astype(np.float64) for v in args[2:])
+        ref, page = np.stack([x] * 4), np.zeros((4, 128, PAGE))
+        for op, d, a, b in rows:
+            if op == LOAD:
+                page[d] = ref[a]
+            elif op == STORE:
+                ref[d] = page[a]
+            elif op == ADD:
+                page[d] = page[a] + page[b]
+            elif op in (GEMM, GEMM_ROWS):
+                cols = b if op == GEMM_ROWS else PAGE
+                page[d][:, :cols] = (w.T @ page[a])[:, :cols]
+        worst = max(worst, np.abs(got - ref).max() / np.abs(ref).max())
+    assert worst < 0.02, f"wrong result, max rel err {worst:.2e}"
+    return f"two programs, one kernel: max rel err {worst:.1e}"
+
+
+def interp_rate():
+    """Cost of one dispatched instruction, from the difference of two program lengths."""
+    res = {}
+    for name, row in (("nop", (NOP, 0, 0, 0)), ("gemm 64 cols", (GEMM, 1, 0, 0)), ("add 64 cols", (ADD, 1, 0, 0))):
+        t = []
+        for n in (1000, 4000):
+            ck, inp = build(k_interp, *interp_in([row] * n))
+            t.append(ck.benchmark(warmup=2, iterations=5, **ck.prepare_inputs(inp)).latency_min)
+        res[name] = f"{(t[1] - t[0]) / 3000 * 1e6:.2f} us"
+    return json.dumps(res)
+
+
 def compile_only():
     r = []
     for nm, (dbl, mk, _) in CASES.items():
@@ -307,6 +397,8 @@ def compile_only():
         c2, _i = build(k_read, *read_in(b, READ[b][1]), reps=100, tiles=READ[b][1])
         r.append(f"HBM read {b} B: NEFF {os.path.getsize(c2.neff_path)} B")
     r.append(f"runtime loop: NEFF {os.path.getsize(ck.neff_path)} B")
+    ck, _i = build(k_interp, *interp_in([(NOP, 0, 0, 0)]))
+    r.append(f"interpreter: NEFF {os.path.getsize(ck.neff_path)} B")
     return "; ".join(r)
 
 
@@ -360,10 +452,12 @@ def p5():
 
 
 step("P5 runtime loop", p5)
+step("P10 interpreter", interp)
 if "--compile" in sys.argv:
     step("compile to NEFF", compile_only)
 if not SIM:
     step("P6 rate (one NeuronCore)", rate)
     step("P7 HBM read (one NeuronCore)", hbm_all)
     step("P8 loop pass", edge)
+    step("P10 interpreter dispatch", interp_rate)
 finish()
