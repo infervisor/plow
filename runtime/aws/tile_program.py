@@ -10,6 +10,7 @@ only spells them in `nki.isa`. In the NEFF, inputs keep their program names and 
 import argparse
 import inspect
 import json
+import math
 import os
 import shutil
 import sys
@@ -17,7 +18,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 
 
 def trace(program):
@@ -46,21 +47,29 @@ def trace(program):
         for i in program["insts"]:
             if i["inst"] == "load":
                 nisa.dma_copy(dst=tiles[i["tile"]], src=at(i["tensor"], i["at"]))
+            elif i["inst"] == "load_blocks":
+                # The tensor is block-major and the tile partition-major.
+                rest = math.prod(tensors[i["tensor"]]["shape"][2:])
+                parts, n = program["tiles"][i["tile"]]["shape"][0], i["blocks"]
+                src = mem[i["tensor"]].ap([[rest, parts], [parts * rest, n], [1, rest]],
+                                          offset=i["first"] * parts * rest)
+                nisa.dma_copy(dst=tiles[i["tile"]][:, :n].reshape((parts, n, rest)), src=src)
             elif i["inst"] == "store":
                 nisa.dma_copy(dst=at(i["tensor"], i["at"]), src=tiles[i["tile"]])
             elif i["inst"] == "matmul":
                 k = slice(i["k"], i["k"] + 2) if i["double_row"] else i["k"]
                 mode = nisa.matmul_perf_mode
                 nisa.nc_matmul(
-                    dst=tiles[i["psum"]], stationary=tiles[i["stationary"]][:, k, :],
+                    dst=tiles[i["psum"]], stationary=tiles[i["stationary"]][:, i["block"], k, :],
                     moving=tiles[i["moving"]][:, k, :], accumulate=i["accumulate"],
                     perf_mode=mode.double_row if i["double_row"] else mode.none)
             elif i["inst"] == "evict":
+                dst = tiles[i["tile"]][:, i["block"]]
                 if i["scale"] is None:
-                    nisa.tensor_copy(dst=tiles[i["tile"]], src=tiles[i["psum"]])
+                    nisa.tensor_copy(dst=dst, src=tiles[i["psum"]])
                 else:
                     tile, column = i["scale"]
-                    nisa.activation(dst=tiles[i["tile"]], op=nl.copy, data=tiles[i["psum"]],
+                    nisa.activation(dst=dst, op=nl.copy, data=tiles[i["psum"]],
                                     scale=tiles[tile][:, column:column + 1])
             else:
                 raise ValueError(f"instruction {i['inst']}")
@@ -123,10 +132,10 @@ def reference(program, inputs):
         raise ValueError(f"no reference for {program['op']}")
     wide = {k: v.astype(np.float64) for k, v in inputs.items()}
     w, x = wide["w"], wide["x"]
-    y = np.einsum("jpim,pin->jmn", w, x, optimize=True)
-    size = np.einsum("jpim,pin->jmn", abs(w), abs(x), optimize=True)
+    y = np.einsum("jpim,pin->mjn", w, x, optimize=True)
+    size = np.einsum("jpim,pin->mjn", abs(w), abs(x), optimize=True)
     if "s" in wide:
-        s = wide["s"].T[:, :, None]
+        s = wide["s"][:, :, None]
         y, size = y * s, size * abs(s)
     return y, size
 

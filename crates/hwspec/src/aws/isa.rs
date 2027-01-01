@@ -2,7 +2,7 @@
 //! each instruction, which operand types the Tensor Engine multiplies and at what rate, and the
 //! tile limits. Written from the public documentation (`docs/bringup/isa/trn2.md`, `trn3.md`).
 
-use crate::units::Bytes;
+use crate::units::{Bytes, GBps};
 
 /// SBUF and PSUM partitions, and Tensor Engine rows and columns.
 pub const PARTITIONS: u32 = 128;
@@ -148,6 +148,31 @@ pub struct NeuronIsa {
     pub moving_fmax: u32,
     /// Compute instructions gather and scatter through an index tile.
     pub tensor_indirection: bool,
+    /// `None` where no chip was measured.
+    pub hbm: Option<HbmMap>,
+}
+
+/// Where HBM sits relative to the cores. Memory belongs to the stack of the core it was allocated
+/// for, and a core addresses only the stacks of its own half of the chip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HbmMap {
+    pub cores_per_stack: u32,
+    pub cores_per_half: u32,
+    /// Per core with every core streaming, from its own stack and from the other stack of its half.
+    /// The cores of a stack share the link to the other one, so a core alone gets twice `near`.
+    pub own: GBps,
+    pub near: GBps,
+}
+
+impl HbmMap {
+    /// Read bandwidth of `core` from memory allocated for core `home`; `None` if it cannot address it.
+    pub fn bandwidth(&self, core: u32, home: u32) -> Option<GBps> {
+        if core / self.cores_per_stack == home / self.cores_per_stack {
+            Some(self.own)
+        } else {
+            (core / self.cores_per_half == home / self.cores_per_half).then_some(self.near)
+        }
+    }
 }
 
 impl NeuronIsa {
@@ -237,6 +262,13 @@ pub const NEURONCORE_V3: NeuronIsa = NeuronIsa {
     matmul_results: &[Dtype::Fp32],
     moving_fmax: 512,
     tensor_indirection: false,
+    // All 64 reader and owner pairs on one chip, then all 8 cores at once (docs/bringup/isa/trn2.md §1).
+    hbm: Some(HbmMap {
+        cores_per_stack: 2,
+        cores_per_half: 4,
+        own: GBps(352.0),
+        near: GBps(108.0),
+    }),
 };
 
 /// Trainium3.
@@ -279,6 +311,7 @@ pub const NEURONCORE_V4: NeuronIsa = NeuronIsa {
     matmul_results: &[Dtype::Fp32, Dtype::Bf16],
     moving_fmax: 4096,
     tensor_indirection: true,
+    hbm: None,
 };
 
 const TENSOR: &[Engine] = &[Engine::Tensor];
@@ -381,6 +414,18 @@ mod tests {
 
     fn tflops(isa: &NeuronIsa, mode: MatmulMode) -> f64 {
         2.0 * f64::from(mode.macs_per_clock()) * f64::from(isa.tensor_mhz) * 1e6 / 1e12
+    }
+
+    #[test]
+    fn a_core_addresses_only_its_half_of_the_hbm() {
+        let map = NEURONCORE_V3.hbm.unwrap();
+        for core in 0..8 {
+            let rates: Vec<_> = (0..8).map(|home| map.bandwidth(core, home)).collect();
+            assert_eq!(rates.iter().filter(|r| **r == Some(map.own)).count(), 2);
+            assert_eq!(rates.iter().filter(|r| **r == Some(map.near)).count(), 2);
+            assert_eq!(rates.iter().filter(|r| r.is_none()).count(), 4);
+            assert_eq!(rates[core as usize], Some(map.own));
+        }
     }
 
     /// Width and clock must give the per-core TFLOPS the same documentation states.

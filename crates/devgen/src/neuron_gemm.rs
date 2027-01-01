@@ -7,8 +7,12 @@ use hwspec::aws::isa::{Dtype, MatmulMode, NeuronIsa, PARTITIONS};
 use hwspec::IsaLevel;
 use plow_asset::tile_program::{bytes_of, Inst, Io, Op, Space, Tensor, Tile, TileProgram, VERSION};
 
-/// Matmul results and weight tiles in flight: one filling while the other drains.
-const BUFFERS: u32 = 2;
+/// Weight tiles per DMA and DMAs in flight. A load has a fixed cost near 0.7 us, so single tiles do not
+/// keep up with the Tensor Engine (docs/bringup/isa/trn2.md §4).
+const LOAD_TILES: u32 = 4;
+const LOADS: u32 = 3;
+/// PSUM banks in turn, so a result drains while the next accumulates.
+const RESULTS: u32 = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct GemmSpec {
@@ -21,7 +25,8 @@ pub struct GemmSpec {
 }
 
 /// Inputs `x [128, I, rows]` and `w [J, 128, I, 128]` (`I`, `J` = features / 128, rounded up), plus
-/// `s [128, J]` for an FP8 weight; output `y [J, 128, rows]` BF16. Padding features are zero.
+/// `s [128, J]` for an FP8 weight; output `y [128, J, rows]` BF16, laid out like `x`. Padding features
+/// are zero.
 pub fn lower(level: IsaLevel, spec: &GemmSpec) -> Result<TileProgram, String> {
     let isa = level
         .neuron()
@@ -60,31 +65,31 @@ pub fn lower(level: IsaLevel, spec: &GemmSpec) -> Result<TileProgram, String> {
     tensors.push(tensor(
         "y",
         Dtype::Bf16,
-        &[out_blocks, PARTITIONS, spec.rows],
+        &[PARTITIONS, out_blocks, spec.rows],
         Io::Out,
     ));
 
     let mut tiles = Placer::new(isa);
     let x = tiles.sbuf("x", spec.act, &[PARTITIONS, k_blocks, spec.rows]);
     let s = scaled.then(|| tiles.sbuf("s", Dtype::Fp32, &[PARTITIONS, out_blocks]));
-    let buffers = BUFFERS.min(out_blocks);
-    let w: Vec<u16> = (0..buffers)
+    let load_tiles = LOAD_TILES.min(out_blocks);
+    let chunks = out_blocks.div_ceil(load_tiles);
+    let w: Vec<u16> = (0..LOADS.min(chunks))
         .map(|b| {
-            let shape = [PARTITIONS, k_blocks, PARTITIONS];
+            let shape = [PARTITIONS, load_tiles, k_blocks, PARTITIONS];
             tiles.sbuf(&format!("w{b}"), spec.weight, &shape)
         })
         .collect();
-    let out: Vec<u16> = (0..buffers)
-        .map(|b| tiles.sbuf(&format!("y{b}"), Dtype::Bf16, &[PARTITIONS, spec.rows]))
-        .collect();
-    let psum: Vec<u16> = (0..buffers)
+    let out = tiles.sbuf("y", Dtype::Bf16, &[PARTITIONS, out_blocks, spec.rows]);
+    let psum: Vec<u16> = (0..RESULTS.min(out_blocks))
         .map(|b| tiles.psum_bank(b, &[PARTITIONS, spec.rows]))
         .collect();
 
-    let load_w = |j: u32| Inst::Load {
-        tile: w[(j % buffers) as usize],
+    let load_w = |c: u32| Inst::LoadBlocks {
+        tile: w[c as usize % w.len()],
         tensor: 1,
-        at: vec![j],
+        first: c * load_tiles,
+        blocks: load_tiles.min(out_blocks - c * load_tiles),
     };
     let mut insts = vec![Inst::Load {
         tile: x,
@@ -98,17 +103,15 @@ pub fn lower(level: IsaLevel, spec: &GemmSpec) -> Result<TileProgram, String> {
             at: vec![],
         });
     }
-    insts.push(load_w(0));
+    insts.extend((0..w.len() as u32).map(load_w));
     for j in 0..out_blocks {
-        let b = (j % buffers) as usize;
-        // With two buffers the next weights arrive under this block's matmuls.
-        if j + 1 < out_blocks {
-            insts.push(load_w(j + 1));
-        }
+        let (c, block) = (j / load_tiles, j % load_tiles);
+        let p = psum[j as usize % psum.len()];
         for k in (0..k_blocks).step_by(k_step as usize) {
             insts.push(Inst::Matmul {
-                psum: psum[b],
-                stationary: w[b],
+                psum: p,
+                stationary: w[c as usize % w.len()],
+                block,
                 moving: x,
                 k,
                 double_row,
@@ -116,16 +119,21 @@ pub fn lower(level: IsaLevel, spec: &GemmSpec) -> Result<TileProgram, String> {
             });
         }
         insts.push(Inst::Evict {
-            tile: out[b],
-            psum: psum[b],
+            tile: out,
+            block: j,
+            psum: p,
             scale: s.map(|s| (s, j)),
         });
-        insts.push(Inst::Store {
-            tensor: y,
-            at: vec![j],
-            tile: out[b],
-        });
+        let next = c + w.len() as u32;
+        if block + 1 == load_tiles && next < chunks {
+            insts.push(load_w(next));
+        }
     }
+    insts.push(Inst::Store {
+        tensor: y,
+        at: vec![],
+        tile: out,
+    });
     let program = TileProgram {
         version: VERSION,
         name: format!(
@@ -134,6 +142,7 @@ pub fn lower(level: IsaLevel, spec: &GemmSpec) -> Result<TileProgram, String> {
         )
         .to_lowercase(),
         target: level.arch_flag().into(),
+        core: 0,
         op: Op::Gemm,
         tensors,
         tiles: tiles.tiles,
@@ -149,6 +158,7 @@ fn tensor(name: &str, dtype: Dtype, shape: &[u32], io: Io) -> Tensor {
         dtype,
         shape: shape.to_vec(),
         io,
+        home: 0,
     }
 }
 
@@ -226,7 +236,8 @@ mod tests {
     fn a_full_tile_gemm_issues_only_the_matmuls_its_shape_needs() {
         let bf16 = lower(IsaLevel::Trn2, &gemma_mlp(Dtype::Bf16, Dtype::Bf16)).unwrap();
         assert_eq!(matmuls(&bf16), 22 * 17);
-        assert_eq!(bf16.floor().tensor_clocks, 22 * 17 * 512);
+        let isa = IsaLevel::Trn2.neuron().unwrap();
+        assert_eq!(bf16.floor(isa).unwrap().tensor_clocks, 22 * 17 * 512);
         let fp8 = lower(IsaLevel::Trn2, &gemma_mlp(Dtype::Fp8E4m3, Dtype::Fp8E4m3)).unwrap();
         assert_eq!(matmuls(&fp8), 11 * 17);
     }
@@ -303,6 +314,50 @@ mod tests {
             *accumulate = true;
         }
         assert!(stale.check(isa).unwrap_err().contains("before a write"));
+    }
+
+    /// 17 blocks: four loads of four, then one of one, whose buffer still holds older weights.
+    #[test]
+    fn check_rejects_a_block_the_last_load_did_not_bring() {
+        let isa = IsaLevel::Trn2.neuron().unwrap();
+        let mut p = lower(IsaLevel::Trn2, &gemma_mlp(Dtype::Fp8E4m3, Dtype::Bf16)).unwrap();
+        let loads: Vec<(u32, u32)> = p
+            .insts
+            .iter()
+            .filter_map(|i| match i {
+                Inst::LoadBlocks { first, blocks, .. } => Some((*first, *blocks)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, [(0, 4), (4, 4), (8, 4), (12, 4), (16, 1)]);
+        let last = p.insts.iter_mut().rev().find_map(|i| match i {
+            Inst::Matmul { block, .. } => Some(block),
+            _ => None,
+        });
+        *last.unwrap() = 1;
+        assert!(p.check(isa).unwrap_err().contains("before a write"));
+    }
+
+    #[test]
+    fn a_tensor_counts_against_the_stack_that_holds_it_and_must_be_addressable() {
+        let isa = IsaLevel::Trn2.neuron().unwrap();
+        let mut p = lower(IsaLevel::Trn2, &gemma_mlp(Dtype::Fp8E4m3, Dtype::Bf16)).unwrap();
+        p.core = 3;
+        for t in &mut p.tensors {
+            t.home = 3;
+        }
+        let weights = p.tensors[1].bytes();
+        let local = p.floor(isa).unwrap();
+        assert_eq!(local.near_bytes, 0);
+        p.tensors[1].home = 2;
+        assert_eq!(p.floor(isa).unwrap(), local);
+        p.tensors[1].home = 0;
+        p.check(isa).unwrap();
+        let near = p.floor(isa).unwrap();
+        assert_eq!(near.near_bytes, weights);
+        assert_eq!(near.own_bytes + weights, local.own_bytes);
+        p.tensors[1].home = 4;
+        assert!(p.check(isa).unwrap_err().contains("cannot address w"));
     }
 
     #[test]

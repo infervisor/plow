@@ -10,12 +10,13 @@
 
 trn3 shares this programming model: read this file first, then [trn3.md](trn3.md) for what changes.
 
-**Nothing here is measured in plow on hardware.** Every figure carries its kind of evidence:
+Every figure carries its kind of evidence:
 
 | tag | meaning |
 |---|---|
 | `[vendor documented: …]` | AWS documentation, named in §11 |
 | `[AWS measured: …]` | a device timing AWS recorded in its open kernel library (`aws-neuron/nki-library`). One kernel, one compiler version: a planning hint, not a ceiling |
+| `[plow measured]` | timed on a trn2.48xlarge with neuronx-cc 2.29 |
 | `[compiled in plow]` | compiled to a trn2 NEFF with neuronx-cc 2.29.40821, or run in the NKI CPU simulator. No device |
 | `derived` | arithmetic on the rows above |
 | `(v2)` | documented for NeuronCore-v2 only; later guides list just their differences |
@@ -43,6 +44,20 @@ compiler turns it into one instruction stream per engine.
 | LNC | `LNC=2` pairs two cores that share an HBM stack into one logical core: two programs (`nl.program_id()`) in one NEFF. 1 and 2 are the only values | [vendor documented: LNC page] |
 | chip to chip | NeuronLink-v3, 1280 GB/s per chip (chip page). EC2 table: 1024 GiB/s in the instance (4x4 torus) and 256 GiB/s across an UltraServer | the documents disagree on GB or GiB |
 | HBM generation, bus width | not stated. hwspec: `MemKind::Hbm`, 4 x 1024 bits from the stack count | |
+
+**HBM is NUMA.** Memory belongs to the stack of the core it was allocated for. Cores 0-1, 2-3, 4-5 and
+6-7 each share a stack, and a core addresses only the two stacks of its half of the chip (cores 0-3 or
+4-7). GB/s per core [plow measured: all 64 reader and owner pairs, then all 8 cores at once]:
+
+| read from | one core alone | all 8 cores |
+|---|---|---|
+| own stack | 413 | 300 to 352 |
+| other stack of the half | 214 | 108 |
+| the other half | `NRT_INVALID` | |
+
+The two cores of a stack share the link to the other one, so a chip reading only near memory gets 861
+GB/s against 2473 in the same probe. Which core of the pair a tensor was allocated for does not matter.
+`TileProgram::check` refuses a tensor its core cannot address.
 
 Engines (elements per clock):
 
@@ -115,7 +130,12 @@ Operand rules [vendor documented: `nc_matmul`]:
 | LS | `M / 4` Tensor clocks, in the background of the previous MM | same (v2) |
 | full tile (N = 512) | 512 clocks = 213 ns | derived |
 | small tile | passes under about 96 moving columns ran at half rate | [AWS measured: `grouped_conv2d_kernels.py`] |
+| narrow `stationary` | M = 128 takes 27 ns at N = 1 or 32; **M = 88 takes 73 ns**, 64 takes 54. No difference at N = 128 (58 ns) | [plow measured] |
 | FP32 against BF16 | 4x slower | documented, and [AWS measured: same file] |
+
+Always issue M = 128. When a weight slice is narrower, pack the slices back to back and read each through
+a 128-wide view at its own byte offset: 88-wide slices at an 88-byte step run at 27 ns, unaligned, and
+the surplus result columns are ignored. K below 128 is not slower up to N = 32 [plow measured].
 
 Two balances decide most kernels:
 
@@ -235,6 +255,9 @@ the datasheet share [AWS measured: GLM-5.3 `moe_expert.py`]. plow's kernels do b
 3 or 4 buffers and 8 to 12 KiB per partition in each load: per core with all 8 running, 352 GB/s for BF16
 weights and 316 for FP8 [plow measured].
 
+A load must fill all 128 partitions to reach the full rate: one core streams 427 GB/s into 128
+partitions, 238 into 96, 218 into 88 and 202 into 64, at any length from 5 KiB [plow measured].
+
 Each load has a fixed cost near 0.7 us, so small ones do not reach these rates. Bytes that are not
 contiguous in a partition are far slower: a column of 1-byte elements reads at under 1 GB/s. An
 address that comes from a register costs about 2% [plow measured].
@@ -261,7 +284,9 @@ address that comes from a register costs about 2% [plow measured].
 
 * Up to 4 free axes, each with a 16-bit stride; sizes up to 64K elements in SBUF, 4K in PSUM (v2). No
   partition stride.
-* Start partition: 0 for more than 64 partitions, 0 or 64 for 33 to 64, a multiple of 32 up to 32.
+* Start partition: 0 for more than 64 partitions, 0 or 64 for 33 to 64, a multiple of 32 up to 32. All
+  operands of a Vector instruction need the same one (`NCC_IBIR297`), and the compiler may place a tile
+  of up to 64 partitions at 64: allocate 128 partitions and use a slice [plow measured].
 * Inner stride above 16 bytes halves the port bandwidth [vendor documented: base guide] (v2).
 * Cover several sequences with one Vector or Scalar instruction. A softmax over one sequence at a time
   spent most of its time waiting on dependent short instructions; 4 to 8 at a time was 2.3x faster

@@ -3,32 +3,29 @@
 //! `neuron_op_check PROGRAM.json.. [--iters N] [--hbm-gbps G]`, each with its `.neff` beside it.
 //! Prints one JSON line per program: the worst error over its rounding bound, the median time of one
 //! `nrt_execute`, the time each run adds to a queue of them, and that time's distance from the
-//! roofline floor (Tensor Engine clocks, or HBM bytes at G GB/s). Exits non-zero when a result is
+//! roofline floor (Tensor Engine clocks, or HBM bytes at G GB/s from the core's own stack). Exits non-zero when a result is
 //! outside the bound. `NEURON_RT_VISIBLE_CORES` picks the core.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use hwspec::aws::isa::{Dtype, PARTITIONS};
-use plow_asset::tile_program::{Io, Op, TileProgram};
+use plow_asset::tile_program::{Inst, Io, Op, TileProgram};
 use plowrt::device::neuron::{Nrt, Tensor};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// One core's share of the documented 2.9 TB/s.
-const HBM_GBPS_PER_CORE: f64 = 362.0;
 
 /// Queued runs per sample. The queue holds 8.
 const REPEATS: u16 = 64;
 
 fn main() -> Result<()> {
-    let (mut programs, mut iters, mut gbps) = (Vec::new(), 200usize, HBM_GBPS_PER_CORE);
+    let (mut programs, mut iters, mut gbps) = (Vec::new(), 200usize, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--iters" => iters = value()?.parse::<usize>()?.max(1),
-            "--hbm-gbps" => gbps = value()?.parse()?,
+            "--hbm-gbps" => gbps = Some(value()?.parse()?),
             _ => programs.push(std::path::PathBuf::from(arg)),
         }
     }
@@ -55,18 +52,18 @@ fn run(
     program: &TileProgram,
     neff: &[u8],
     iters: usize,
-    gbps: f64,
+    gbps: Option<f64>,
 ) -> Result<serde_json::Value> {
     let isa = hwspec::IsaLevel::from_arch_flag(&program.target)
         .and_then(|l| l.neuron())
         .ok_or("program target is not a NeuronCore")?;
     program.check(isa)?;
-    let loaded = nrt.load(0, neff)?;
+    let loaded = nrt.load(program.core, neff)?;
 
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let (mut inputs, mut outputs, mut host) = (Vec::new(), Vec::new(), Vec::new());
     for t in &program.tensors {
-        let device = Arc::new(nrt.alloc(0, &t.name, t.bytes() as usize)?);
+        let device = Arc::new(nrt.alloc(t.home, &t.name, t.bytes() as usize)?);
         match t.io {
             Io::In => {
                 let bytes = random(&mut rng, t.dtype, t.bytes())?;
@@ -119,9 +116,10 @@ fn run(
         ),
     };
 
-    let floor = program.floor();
+    let floor = program.floor(isa)?;
+    let map = isa.hbm.ok_or("no HBM map for this target")?;
     let tensor_us = floor.tensor_clocks as f64 / f64::from(isa.tensor_mhz);
-    let hbm_us = floor.hbm_bytes as f64 / (gbps * 1e3);
+    let hbm_us = floor.hbm_us(gbps.unwrap_or(map.own.0), map.near.0);
     let floor_us = tensor_us.max(hbm_us);
     Ok(serde_json::json!({
         "program": program.name,
@@ -135,8 +133,12 @@ fn run(
     }))
 }
 
-/// Worst `|got - want|` over one BF16 rounding plus the FP32 accumulation bound; NaN counts as
-/// infinite. Layouts are those of `devgen::neuron_gemm::lower`.
+/// Worst `|got - want|` over one BF16 rounding plus the accumulation bound; NaN counts as infinite.
+/// Layouts are those of `devgen::neuron_gemm::lower`.
+///
+/// A standard matmul accumulates like FP32. A `double_row` one rounds against the largest of its 256
+/// products per result: on trn2 the error is unbiased, at most 0.2 x 2^-9 of that product in RMS and
+/// independent between instructions, so 2^-8 of their root sum square is ten standard deviations.
 fn gemm_error(program: &TileProgram, x: &[f32], w: &[f32], s: Option<&[f32]>, got: &[f32]) -> f64 {
     let p = PARTITIONS as usize;
     let [blocks, _, k_blocks, _] = program.tensors[1].shape[..] else {
@@ -144,30 +146,57 @@ fn gemm_error(program: &TileProgram, x: &[f32], w: &[f32], s: Option<&[f32]>, go
     };
     let (blocks, k_blocks) = (blocks as usize, k_blocks as usize);
     let rows = program.tensors[0].shape[2] as usize;
+    let double_row = |i: &Inst| {
+        matches!(
+            i,
+            Inst::Matmul {
+                double_row: true,
+                ..
+            }
+        )
+    };
+    let step = if program.insts.iter().any(double_row) {
+        2
+    } else {
+        1
+    };
     let mut worst = 0f64;
     for j in 0..blocks {
         let (mut sum, mut size) = (vec![0f64; p * rows], vec![0f64; p * rows]);
-        for q in 0..p {
-            for i in 0..k_blocks {
+        let mut squares = vec![0f64; p * rows];
+        for first in (0..k_blocks).step_by(step) {
+            let mut largest = vec![0f64; p * rows];
+            for (q, i) in (0..p).flat_map(|q| (first..first + step).map(move |i| (q, i))) {
                 let wi = &w[((j * p + q) * k_blocks + i) * p..][..p];
                 let xi = &x[(q * k_blocks + i) * rows..][..rows];
                 for (m, &wv) in wi.iter().enumerate() {
-                    let (sum, size) = (&mut sum[m * rows..][..rows], &mut size[m * rows..][..rows]);
+                    let at = m * rows..(m + 1) * rows;
+                    let (sum, size) = (&mut sum[at.clone()], &mut size[at.clone()]);
+                    let largest = &mut largest[at];
                     for (n, &xv) in xi.iter().enumerate() {
                         let product = f64::from(wv) * f64::from(xv);
                         sum[n] += product;
                         size[n] += product.abs();
+                        largest[n] = largest[n].max(product.abs());
                     }
                 }
+            }
+            for (square, l) in squares.iter_mut().zip(&largest) {
+                *square += l * l;
             }
         }
         for m in 0..p {
             let scale = s.map_or(1.0, |s| f64::from(s[m * blocks + j]));
             for n in 0..rows {
-                let want = sum[m * rows + n] * scale;
-                let bound =
-                    want.abs() * 2f64.powi(-8) + size[m * rows + n] * scale.abs() * 2f64.powi(-18);
-                let error = (f64::from(got[(j * p + m) * rows + n]) - want).abs() / bound;
+                let at = m * rows + n;
+                let want = sum[at] * scale;
+                let sum_error = if step == 2 {
+                    squares[at].sqrt() * 2f64.powi(-8)
+                } else {
+                    size[at] * 2f64.powi(-18)
+                };
+                let bound = want.abs() * 2f64.powi(-8) + sum_error * scale.abs();
+                let error = (f64::from(got[(m * blocks + j) * rows + n]) - want).abs() / bound;
                 worst = if error.is_nan() {
                     f64::INFINITY
                 } else {
