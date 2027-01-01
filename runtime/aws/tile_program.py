@@ -84,6 +84,11 @@ def trace(program):
 
 
 def compile_neff(program, out):
+    compile_kernel(trace(program), example_inputs(program, 0), out)
+
+
+def compile_kernel(function, inputs, out):
+    """`function` compiled for arguments shaped like `inputs`, written to `out` whole."""
     # NKI publishes execute() but no compile-only call, so this repeats its internal steps.
     from nki._standalone.execute import _resolve_framework_and_get_kernel_frontend
     from nki.compiler.driver import _compile_bir_to_neff, _tensor_inputs
@@ -91,9 +96,8 @@ def compile_neff(program, out):
     from nki.framework.kernel import _set_active_top_level_kernel
     import nki
 
-    inputs = example_inputs(program, 0)
     kernel, frontend = _resolve_framework_and_get_kernel_frontend(
-        nki.jit(trace(program)), sys._getframe(0), **inputs)
+        nki.jit(function), sys._getframe(0), **inputs)
     bound = kernel._bind_args((), inputs)
     with tempfile.TemporaryDirectory(prefix="plow_neff_") as work:
         opts = replace(kernel._compile_opts(), artifacts_dir=work)
@@ -154,6 +158,14 @@ def simulate(program):
     print(f"{program['name']}: simulated, error {worst:.2f} x the rounding bound")
 
 
+def set_environment(target):
+    os.environ["NEURON_PLATFORM_TARGET_OVERRIDE"] = target
+    os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
+    os.environ.setdefault("NKI_LNC1_SHARED_HBM", "1")
+    # NKI runs `neuronx-cc` by name; it is installed beside this interpreter.
+    os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("program", type=Path)
@@ -163,11 +175,7 @@ def main():
     program = json.loads(args.program.read_text())
     if program["version"] != VERSION:
         raise SystemExit(f"{args.program}: version {program['version']}, want {VERSION}")
-    os.environ["NEURON_PLATFORM_TARGET_OVERRIDE"] = program["target"]
-    os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
-    os.environ.setdefault("NKI_LNC1_SHARED_HBM", "1")
-    # NKI runs `neuronx-cc` by name; it is installed beside this interpreter.
-    os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
+    set_environment(program["target"])
     if args.simulate:
         simulate(program)
     if args.neff:

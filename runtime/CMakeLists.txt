@@ -2325,21 +2325,27 @@ if(PLOW_ROCM)
 endif()
 
 # --- Trainium executables ------------------------------------------------------
-set(PLOW_NEFF_PROGRAMS "" CACHE STRING "Tile programs (plowc neuron-op) to compile to .neff beside them")
+set(PLOW_NEFF_PROGRAMS "" CACHE STRING "Tile programs and step plans (*.plan.json) to compile to .neff beside them")
 set(PLOW_NEURON_PYTHON "" CACHE FILEPATH "Python of an environment with the Neuron SDK's nki and neuronx-cc")
 if(PLOW_NEFF_PROGRAMS)
     if(NOT PLOW_NEURON_PYTHON)
         message(FATAL_ERROR "PLOW_NEFF_PROGRAMS needs PLOW_NEURON_PYTHON")
     endif()
-    set(_neff_tool ${CMAKE_CURRENT_SOURCE_DIR}/aws/tile_program.py)
     set(_neffs)
     foreach(_program ${PLOW_NEFF_PROGRAMS})
         get_filename_component(_dir ${_program} DIRECTORY)
         get_filename_component(_stem ${_program} NAME_WLE)
+        set(_neff_tool ${CMAKE_CURRENT_SOURCE_DIR}/aws/tile_program.py)
+        set(_neff_kernels)
+        if(_stem MATCHES "\\.plan$")
+            string(REGEX REPLACE "\\.plan$" "" _stem ${_stem})
+            set(_neff_kernels ${_neff_tool} ${CMAKE_CURRENT_SOURCE_DIR}/aws/neuron_ops.py)
+            set(_neff_tool ${CMAKE_CURRENT_SOURCE_DIR}/aws/step_program.py)
+        endif()
         add_custom_command(
             OUTPUT ${_dir}/${_stem}.neff
             COMMAND ${PLOW_NEURON_PYTHON} ${_neff_tool} ${_program} --neff ${_dir}/${_stem}.neff
-            DEPENDS ${_program} ${_neff_tool}
+            DEPENDS ${_program} ${_neff_tool} ${_neff_kernels}
             VERBATIM)
         list(APPEND _neffs ${_dir}/${_stem}.neff)
     endforeach()
