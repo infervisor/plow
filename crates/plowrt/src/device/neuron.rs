@@ -3,7 +3,8 @@
 //!
 //! A NEFF is a whole compiled program, so this is not a [`super::Backend`]: there are no kernel
 //! launches or packet streams, only tensors bound by name and programs run on them, blocking or
-//! queued ([`Program::submit`]).
+//! queued ([`Program::submit`]). A program that runs across cores is loaded and launched once per
+//! core ([`Nrt::load_ranked`]).
 //!
 //! Every `unsafe` call here goes through a symbol resolved once in [`Nrt::open`] against the
 //! signature in the SDK's `nrt.h`, with handles the runtime returned and live out-parameters, and
@@ -14,11 +15,18 @@ use std::marker::PhantomData;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
+use plow_asset::neuron_packet::IN_PLACE;
+
 use crate::{Result, RuntimeError};
 
 const NRT_FRAMEWORK_TYPE_NO_FW: i32 = 1;
 const NRT_QUEUE_FULL: i32 = 7;
 const NRT_TENSOR_PLACEMENT_DEVICE: i32 = 0;
+/// libnrt stores a write of up to this many bytes straight into device memory (about 1 us); above it,
+/// each write sets up a DMA (about 50 us).
+const DIRECT_WRITE: usize = 4096;
+/// Up to this size, direct pieces beat one DMA.
+const PIECEWISE_WRITE: usize = 64 << 10;
 const SONAMES: [&str; 2] = ["libnrt.so.1", "/opt/aws/neuron/lib/libnrt.so.1"];
 
 /// The `NRT_STATUS` name for `rc` (`nrt_status.h`).
@@ -74,6 +82,7 @@ nrt_api! {
     nrt_close: fn();
     nrt_get_visible_vnc_count: fn(*mut u32) -> i32;
     nrt_load: fn(*const c_void, usize, i32, i32, *mut *mut c_void) -> i32;
+    nrt_load_collectives: fn(*const c_void, usize, i32, i32, u32, u32, *mut *mut c_void) -> i32;
     nrt_unload: fn(*mut c_void) -> i32;
     nrt_execute: fn(*mut c_void, *const c_void, *mut c_void) -> i32;
     nrta_execute_schedule: fn(*mut c_void, *const c_void, *mut c_void, i32, *mut i32, *mut u64) -> i32;
@@ -82,9 +91,12 @@ nrt_api! {
     nrt_destroy_tensor_set: fn(*mut *mut c_void);
     nrt_add_tensor_to_tensor_set: fn(*mut c_void, *const c_char, *mut c_void) -> i32;
     nrt_tensor_allocate: fn(i32, i32, usize, *const c_char, *mut *mut c_void) -> i32;
+    nrt_tensor_allocate_slice: fn(*const c_void, usize, usize, *const c_char, *mut *mut c_void) -> i32;
     nrt_tensor_free: fn(*mut *mut c_void);
+    nrt_tensor_memset: fn(*mut c_void, u64, i32, usize) -> i32;
     nrt_tensor_read: fn(*const c_void, *mut c_void, usize, usize) -> i32;
     nrt_tensor_write: fn(*mut c_void, *const c_void, usize, usize) -> i32;
+    nrta_tensor_read: fn(*mut c_void, *mut c_void, u64, u64, i32, i32, *mut i32, *mut u64) -> i32;
 }
 
 fn check(call: &str, rc: i32) -> Result<()> {
@@ -101,6 +113,38 @@ fn c_name(name: &str) -> Result<CString> {
     CString::new(name).map_err(|_| RuntimeError::Device(format!("NUL in tensor name {name:?}")))
 }
 
+/// Settings libnrt reads in `nrt_init`, unless the environment already has them. By default every
+/// launch of a program that runs across cores waits on the host for the other cores' launches, so one
+/// thread could not launch them all. The cores' first meeting needs an address of its own per process.
+fn set_runtime_env() -> Result<()> {
+    let set = |key: &str, value: String| {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
+        }
+    };
+    set("NEURON_RT_DISABLE_EXECUTION_BARRIER", "1".into());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
+    let port = port.map_err(|e| RuntimeError::Device(format!("no local port: {e}")))?;
+    set("NEURON_RT_ROOT_COMM_ID", port.to_string());
+    Ok(())
+}
+
+/// An input named `<x>.must_alias_input` and the output `x` are one tensor the program updates in
+/// place. libnrt accepts two different ones and then writes only the output.
+fn check_in_place(inputs: &[(&str, usize)], outputs: &[(&str, usize)]) -> Result<()> {
+    for (name, tensor) in inputs {
+        let Some(name) = name.strip_suffix(IN_PLACE) else {
+            continue;
+        };
+        if !outputs.contains(&(name, *tensor)) {
+            return Err(RuntimeError::Device(format!(
+                "{name} is updated in place but bound to two tensors"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The process's connection to the Neuron runtime. `NEURON_RT_VISIBLE_CORES` picks its cores.
 pub struct Nrt {
     api: Api,
@@ -108,7 +152,9 @@ pub struct Nrt {
 }
 
 impl Nrt {
+    /// Call once, before threads that read the environment start.
     pub fn open() -> Result<Arc<Self>> {
+        set_runtime_env()?;
         let mut last = String::new();
         for name in SONAMES {
             // SAFETY: loading runs the library's initializers; libnrt is the vendor's own runtime.
@@ -156,6 +202,35 @@ impl Nrt {
             nrt: self.clone(),
             handle,
             bytes,
+            core,
+            _whole: None,
+        })
+    }
+
+    /// `bytes` of `tensor` from `offset`, as a tensor of its own over the same memory.
+    pub fn slice(
+        self: &Arc<Self>,
+        tensor: &Arc<Tensor>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Tensor> {
+        tensor.range(offset, bytes)?;
+        let mut handle = null_mut();
+        check("nrt_tensor_allocate_slice", unsafe {
+            (self.api.nrt_tensor_allocate_slice)(
+                tensor.handle,
+                offset,
+                bytes,
+                c"slice".as_ptr(),
+                &mut handle,
+            )
+        })?;
+        Ok(Tensor {
+            nrt: self.clone(),
+            handle,
+            bytes,
+            core: tensor.core,
+            _whole: Some(tensor.clone()),
         })
     }
 
@@ -174,6 +249,50 @@ impl Nrt {
         Ok(Program {
             nrt: self.clone(),
             handle,
+        })
+    }
+
+    /// Load `rank`'s copy of a NEFF that runs on `world` cores together. Load and first launch wait
+    /// for the other ranks, so each rank needs its own thread for both; later launches do not.
+    pub fn load_ranked(
+        self: &Arc<Self>,
+        core: u32,
+        rank: u32,
+        world: u32,
+        neff: &[u8],
+    ) -> Result<Program> {
+        let mut handle = null_mut();
+        check("nrt_load_collectives", unsafe {
+            (self.api.nrt_load_collectives)(
+                neff.as_ptr().cast(),
+                neff.len(),
+                core as i32,
+                -1, // deprecated argument
+                rank,
+                world,
+                &mut handle,
+            )
+        })?;
+        Ok(Program {
+            nrt: self.clone(),
+            handle,
+        })
+    }
+
+    /// Bind a program's inputs and outputs, with every in-place tensor on both sides.
+    pub fn bind_io(
+        self: &Arc<Self>,
+        inputs: Vec<(String, Arc<Tensor>)>,
+        outputs: Vec<(String, Arc<Tensor>)>,
+    ) -> Result<Bound> {
+        fn named(v: &[(String, Arc<Tensor>)]) -> Vec<(&str, usize)> {
+            let tensor = |t: &Arc<Tensor>| t.handle as usize;
+            v.iter().map(|(n, t)| (n.as_str(), tensor(t))).collect()
+        }
+        check_in_place(&named(&inputs), &named(&outputs))?;
+        Ok(Bound {
+            inputs: self.bind(inputs)?,
+            outputs: self.bind(outputs)?,
         })
     }
 
@@ -221,6 +340,9 @@ pub struct Tensor {
     nrt: Arc<Nrt>,
     handle: *mut c_void,
     bytes: usize,
+    core: u32,
+    /// The tensor whose memory a slice shares.
+    _whole: Option<Arc<Tensor>>,
 }
 
 impl Tensor {
@@ -240,9 +362,17 @@ impl Tensor {
 
     pub fn write(&self, offset: usize, data: &[u8]) -> Result<()> {
         self.range(offset, data.len())?;
-        check("nrt_tensor_write", unsafe {
-            (self.nrt.api.nrt_tensor_write)(self.handle, data.as_ptr().cast(), offset, data.len())
-        })
+        let piece = match data.len() {
+            0..=PIECEWISE_WRITE => DIRECT_WRITE,
+            len => len,
+        };
+        for (i, part) in data.chunks(piece).enumerate() {
+            let at = offset + i * piece;
+            check("nrt_tensor_write", unsafe {
+                (self.nrt.api.nrt_tensor_write)(self.handle, part.as_ptr().cast(), at, part.len())
+            })?;
+        }
+        Ok(())
     }
 
     pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<()> {
@@ -251,6 +381,52 @@ impl Tensor {
             (self.nrt.api.nrt_tensor_read)(self.handle, out.as_mut_ptr().cast(), offset, out.len())
         })
     }
+
+    pub fn zero(&self) -> Result<()> {
+        check("nrt_tensor_memset", unsafe {
+            (self.nrt.api.nrt_tensor_memset)(self.handle, 0, 0, self.bytes)
+        })
+    }
+
+    /// Queue a read of the whole tensor. It has its own queue: it does not wait for queued programs,
+    /// where [`Self::read`] can stall while one runs, and it is not ordered after them.
+    pub fn read_queued(&self) -> Result<Reading<'_>> {
+        let mut out = vec![0u8; self.bytes].into_boxed_slice();
+        let run = Queued::post(&self.nrt, "nrta_tensor_read", |status, sequence| unsafe {
+            // SAFETY: `Reading` keeps the buffer until completion.
+            (self.nrt.api.nrta_tensor_read)(
+                out.as_mut_ptr().cast(),
+                self.handle,
+                0,
+                self.bytes as u64,
+                self.core as i32,
+                0,
+                status,
+                sequence,
+            )
+        })?;
+        Ok(Reading { run, out })
+    }
+}
+
+/// A queued read. Dropping it waits for the read to end.
+pub struct Reading<'a> {
+    // Dropped first, which waits, so the runtime never writes a freed buffer.
+    run: Queued<'a>,
+    out: Box<[u8]>,
+}
+
+impl Reading<'_> {
+    pub fn wait(self) -> Result<Box<[u8]>> {
+        self.run.wait()?;
+        Ok(self.out)
+    }
+}
+
+/// The tensors of one launch.
+pub struct Bound {
+    pub inputs: TensorSet,
+    pub outputs: TensorSet,
 }
 
 impl Drop for Tensor {
@@ -287,33 +463,26 @@ impl Program {
 
     /// Queue a run behind the core's earlier ones and return at once; the core starts it without
     /// the host. Waits only while the queue is full (`NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS`).
-    pub fn submit<'a>(&'a self, inputs: &'a TensorSet, outputs: &'a TensorSet) -> Result<Queued<'a>> {
-        let mut status = Box::new(0);
-        let mut sequence = 0;
-        loop {
-            // SAFETY: `Queued` keeps the program, both sets and the boxed status until completion.
-            let rc = unsafe {
+    pub fn submit<'a>(
+        &'a self,
+        inputs: &'a TensorSet,
+        outputs: &'a TensorSet,
+    ) -> Result<Queued<'a>> {
+        // SAFETY: `Queued` keeps the program, both sets and the boxed status until completion.
+        Queued::post(
+            &self.nrt,
+            "nrta_execute_schedule",
+            |status, sequence| unsafe {
                 (self.nrt.api.nrta_execute_schedule)(
                     self.handle,
                     inputs.handle,
                     outputs.handle,
                     0,
-                    &mut *status,
-                    &mut sequence,
+                    status,
+                    sequence,
                 )
-            };
-            if rc != NRT_QUEUE_FULL {
-                check("nrta_execute_schedule", rc)?;
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        Ok(Queued {
-            nrt: &self.nrt,
-            sequence,
-            status,
-            _borrows: PhantomData,
-        })
+            },
+        )
     }
 }
 
@@ -326,7 +495,30 @@ pub struct Queued<'a> {
     _borrows: PhantomData<&'a TensorSet>,
 }
 
-impl Queued<'_> {
+impl<'a> Queued<'a> {
+    fn post(
+        nrt: &'a Nrt,
+        call: &str,
+        mut schedule: impl FnMut(*mut i32, *mut u64) -> i32,
+    ) -> Result<Self> {
+        let mut status = Box::new(0);
+        let mut sequence = 0;
+        loop {
+            let rc = schedule(&mut *status, &mut sequence);
+            if rc != NRT_QUEUE_FULL {
+                check(call, rc)?;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        Ok(Queued {
+            nrt,
+            sequence,
+            status,
+            _borrows: PhantomData,
+        })
+    }
+
     pub fn is_done(&self) -> Result<bool> {
         let mut done = false;
         check("nrta_is_completed", unsafe {
@@ -340,7 +532,9 @@ impl Queued<'_> {
             std::hint::spin_loop();
         }
         // SAFETY: complete, so the runtime has finished writing it.
-        check("queued run", unsafe { std::ptr::read_volatile(&*self.status) })
+        check("queued run", unsafe {
+            std::ptr::read_volatile(&*self.status)
+        })
     }
 }
 
@@ -366,10 +560,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_in_place_tensor_must_be_the_same_on_both_sides() {
+        let inputs = [("w", 1), ("kv.must_alias_input", 2)];
+        check_in_place(&inputs, &[("kv", 2), ("out", 3)]).unwrap();
+        for outputs in [&[("kv", 3)][..], &[("out", 2)], &[]] {
+            let e = check_in_place(&inputs, outputs).unwrap_err();
+            assert!(e.to_string().contains("kv is updated in place"), "{e}");
+        }
+    }
+
+    #[test]
     fn a_machine_without_the_runtime_reports_it() {
         if SONAMES
             .iter()
-            .any(|n| unsafe { libloading::Library::new(n) }.is_ok())
+            // libnrt crashes when it is unloaded without `nrt_init`.
+            .any(|n| {
+                unsafe { libloading::Library::new(n) }
+                    .map(std::mem::forget)
+                    .is_ok()
+            })
         {
             return;
         }
