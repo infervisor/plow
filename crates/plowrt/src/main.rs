@@ -1091,6 +1091,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before the runtime starts threads and before the CLI reads the environment.
     let asset_defaults = apply_asset_env_defaults();
     pin_group_rank0();
+    #[cfg(feature = "neuron")]
+    plowrt::device::neuron::set_runtime_env()?;
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -4151,6 +4153,17 @@ struct PendingGroups {
 #[cfg(any(feature = "cuda", feature = "hsa"))]
 type MixRank = (u32, usize, Arc<plowrt::obs::Metrics>, Vec<usize>);
 
+/// Whether `dir` holds a compiled model for one of the slot engines.
+fn slot_packet(dir: &std::path::Path) -> plowrt::Result<bool> {
+    #[cfg(feature = "cpu")]
+    return Ok(plowrt::serve::portable::find_packet(dir)?.is_some());
+    #[cfg(not(feature = "cpu"))]
+    {
+        let _ = dir;
+        Ok(false)
+    }
+}
+
 async fn bringup_runtime(
     assets: Vec<PathBuf>,
     asset_slugs: Vec<Option<String>>,
@@ -4346,11 +4359,8 @@ async fn bringup_runtime(
             && (target_vendor == vendor || (mixed && target_vendor == Some(hwspec::Vendor::Amd)))
         {
             tracing::info!(dir = %dir.display(), %target, "loaded model bundle");
-        } else if cfg!(feature = "cpu")
-            && vendor.is_none()
-            && plowrt::asset::devblob::DevBlob::find_in_dir(dir)?.is_some()
-        {
-            tracing::info!(dir = %dir.display(), %target, "loaded model bundle for CPU engine");
+        } else if slot_packet(dir)? && vendor.is_none() {
+            tracing::info!(dir = %dir.display(), %target, "loaded model bundle for a slot engine");
         } else {
             // A DEVICE BLOB WITH NO DEVICE IS A REFUSAL, NOT A WARNING.
             //
@@ -4367,7 +4377,8 @@ async fn bringup_runtime(
             let has_blob = plowrt::asset::devblob::DevBlob::find_in_dir(dir)
                 .ok()
                 .flatten()
-                .is_some();
+                .is_some()
+                || dir.join(plow_asset::neuron_packet::BUNDLE_PATH).is_file();
             if has_blob {
                 return Err(format!(
                     "{}: this bundle carries a compiled device blob for {target}, but no \
@@ -5445,12 +5456,12 @@ async fn bringup_runtime(
         let slugs: Vec<String> = state.registry.slugs();
         for slug in slugs {
             let bundle = state.registry.get(&slug)?;
-            let Some(blob) = plowrt::asset::devblob::DevBlob::find_in_dir(&bundle.dir)? else {
+            let Some(blob) = plowrt::serve::portable::find_packet(&bundle.dir)? else {
                 continue;
             };
             if bundle.tokenizer().is_byte_fallback() {
                 return Err(format!(
-                    "{slug}: the CPU engine requires a real tokenizer.json in {}",
+                    "{slug}: a slot engine requires a real tokenizer.json in {}",
                     bundle.dir.display()
                 )
                 .into());

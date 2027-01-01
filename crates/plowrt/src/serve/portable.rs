@@ -1,4 +1,4 @@
-//! Explicit residency control for native CPU and Metal slot engines.
+//! Explicit residency control for the slot engines: CPU, Metal and Trainium.
 use super::{
     admin::{err, LoadRequest, LoadResponse, UnloadRequest},
     engine::CpuServe,
@@ -107,7 +107,7 @@ impl PortableManager {
                     if bundle.tokenizer().is_byte_fallback() {
                         return Err("a real tokenizer is required".into());
                     }
-                    let blob = crate::asset::devblob::DevBlob::find_in_dir(&dir)
+                    let blob = find_packet(&dir)
                         .map_err(|e| e.to_string())?
                         .ok_or("no compiled model packet")?;
                     let cfg = st
@@ -191,7 +191,30 @@ impl PortableManager {
     }
 }
 
+/// The compiled model a slot engine serves from `dir`: a device blob, or a Trainium packet.
+pub fn find_packet(dir: &Path) -> crate::Result<Option<PathBuf>> {
+    let trainium = dir.join(plow_asset::neuron_packet::BUNDLE_PATH);
+    if trainium.is_file() {
+        return Ok(Some(trainium));
+    }
+    crate::asset::devblob::DevBlob::find_in_dir(dir)
+}
+
 pub fn load_engine(blob: &Path, checkpoint: &Path) -> crate::Result<CpuServe> {
+    if blob.ends_with(plow_asset::neuron_packet::BUNDLE_PATH) {
+        #[cfg(feature = "neuron")]
+        {
+            let nrt = crate::device::neuron::Nrt::open()?;
+            let dir = blob.parent().expect("the packet is in a directory");
+            let engine = crate::exec::neuron::NeuronEngine::load(&nrt, dir)?;
+            return CpuServe::from_engine(Box::new(engine), checkpoint);
+        }
+        #[cfg(not(feature = "neuron"))]
+        return Err(crate::RuntimeError::Device(format!(
+            "{}: a Trainium packet needs a plowrt built with the neuron feature",
+            blob.display()
+        )));
+    }
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if crate::config::RuntimeConfig::get().apple.backend.as_deref() != Some("cpu") {
         let engine = crate::exec::apple::MetalEngine::load(blob, checkpoint)?;
