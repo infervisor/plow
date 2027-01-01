@@ -11,7 +11,6 @@
 //! checks the returned status.
 
 use std::ffi::{c_char, c_void, CString};
-use std::marker::PhantomData;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
@@ -113,10 +112,11 @@ fn c_name(name: &str) -> Result<CString> {
     CString::new(name).map_err(|_| RuntimeError::Device(format!("NUL in tensor name {name:?}")))
 }
 
-/// Settings libnrt reads in `nrt_init`, unless the environment already has them. By default every
+/// Settings libnrt reads in `nrt_init`, unless the environment already has them. Call before threads
+/// that read the environment start; [`Nrt::open`] does it for programs that have none. By default every
 /// launch of a program that runs across cores waits on the host for the other cores' launches, so one
 /// thread could not launch them all. The cores' first meeting needs an address of its own per process.
-fn set_runtime_env() -> Result<()> {
+pub fn set_runtime_env() -> Result<()> {
     let set = |key: &str, value: String| {
         if std::env::var_os(key).is_none() {
             std::env::set_var(key, value);
@@ -152,7 +152,6 @@ pub struct Nrt {
 }
 
 impl Nrt {
-    /// Call once, before threads that read the environment start.
     pub fn open() -> Result<Arc<Self>> {
         set_runtime_env()?;
         let mut last = String::new();
@@ -330,11 +329,13 @@ impl Drop for Nrt {
 
 // SAFETY: `nrt.h` handles are process-wide and not bound to the creating thread. Methods that
 // change a tensor's contents through `&self` leave ordering against `execute` to the caller, as
-// with any device pointer.
+// with any device pointer. A program and a bound set are only read by a launch.
 unsafe impl Send for Tensor {}
 unsafe impl Sync for Tensor {}
 unsafe impl Send for TensorSet {}
+unsafe impl Sync for TensorSet {}
 unsafe impl Send for Program {}
+unsafe impl Sync for Program {}
 
 pub struct Tensor {
     nrt: Arc<Nrt>,
@@ -390,10 +391,10 @@ impl Tensor {
 
     /// Queue a read of the whole tensor. It has its own queue: it does not wait for queued programs,
     /// where [`Self::read`] can stall while one runs, and it is not ordered after them.
-    pub fn read_queued(&self) -> Result<Reading<'_>> {
+    pub fn read_queued(self: &Arc<Self>) -> Result<Reading> {
         let mut out = vec![0u8; self.bytes].into_boxed_slice();
-        let run = Queued::post(&self.nrt, "nrta_tensor_read", |status, sequence| unsafe {
-            // SAFETY: `Reading` keeps the buffer until completion.
+        // SAFETY: `Reading` keeps the buffer, and `Queued` the tensor, until completion.
+        let schedule = |status, sequence| unsafe {
             (self.nrt.api.nrta_tensor_read)(
                 out.as_mut_ptr().cast(),
                 self.handle,
@@ -404,19 +405,20 @@ impl Tensor {
                 status,
                 sequence,
             )
-        })?;
+        };
+        let run = Queued::post(&self.nrt, "nrta_tensor_read", self.clone(), schedule)?;
         Ok(Reading { run, out })
     }
 }
 
 /// A queued read. Dropping it waits for the read to end.
-pub struct Reading<'a> {
+pub struct Reading {
     // Dropped first, which waits, so the runtime never writes a freed buffer.
-    run: Queued<'a>,
+    run: Queued,
     out: Box<[u8]>,
 }
 
-impl Reading<'_> {
+impl Reading {
     pub fn wait(self) -> Result<Box<[u8]>> {
         self.run.wait()?;
         Ok(self.out)
@@ -455,50 +457,46 @@ pub struct Program {
 
 impl Program {
     /// Run to completion.
-    pub fn execute(&self, inputs: &TensorSet, outputs: &mut TensorSet) -> Result<()> {
+    pub fn execute(&self, io: &Bound) -> Result<()> {
         check("nrt_execute", unsafe {
-            (self.nrt.api.nrt_execute)(self.handle, inputs.handle, outputs.handle)
+            (self.nrt.api.nrt_execute)(self.handle, io.inputs.handle, io.outputs.handle)
         })
     }
 
     /// Queue a run behind the core's earlier ones and return at once; the core starts it without
     /// the host. Waits only while the queue is full (`NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS`).
-    pub fn submit<'a>(
-        &'a self,
-        inputs: &'a TensorSet,
-        outputs: &'a TensorSet,
-    ) -> Result<Queued<'a>> {
+    pub fn submit(self: &Arc<Self>, io: &Arc<Bound>) -> Result<Queued> {
+        let keep = (self.clone(), io.clone());
         // SAFETY: `Queued` keeps the program, both sets and the boxed status until completion.
-        Queued::post(
-            &self.nrt,
-            "nrta_execute_schedule",
-            |status, sequence| unsafe {
-                (self.nrt.api.nrta_execute_schedule)(
-                    self.handle,
-                    inputs.handle,
-                    outputs.handle,
-                    0,
-                    status,
-                    sequence,
-                )
-            },
-        )
+        let schedule = |status, sequence| unsafe {
+            (self.nrt.api.nrta_execute_schedule)(
+                self.handle,
+                io.inputs.handle,
+                io.outputs.handle,
+                0,
+                status,
+                sequence,
+            )
+        };
+        Queued::post(&self.nrt, "nrta_execute_schedule", keep, schedule)
     }
 }
 
 /// A queued run. Dropping it waits for the run to end.
-pub struct Queued<'a> {
-    nrt: &'a Nrt,
+pub struct Queued {
+    nrt: Arc<Nrt>,
     sequence: u64,
     /// Written by the runtime before it reports completion.
     status: Box<i32>,
-    _borrows: PhantomData<&'a TensorSet>,
+    /// What the run uses, dropped after `Drop` has waited for it.
+    _keep: Box<dyn std::any::Any + Send + Sync>,
 }
 
-impl<'a> Queued<'a> {
+impl Queued {
     fn post(
-        nrt: &'a Nrt,
+        nrt: &Arc<Nrt>,
         call: &str,
+        keep: impl std::any::Any + Send + Sync,
         mut schedule: impl FnMut(*mut i32, *mut u64) -> i32,
     ) -> Result<Self> {
         let mut status = Box::new(0);
@@ -512,10 +510,10 @@ impl<'a> Queued<'a> {
             std::hint::spin_loop();
         }
         Ok(Queued {
-            nrt,
+            nrt: nrt.clone(),
             sequence,
             status,
-            _borrows: PhantomData,
+            _keep: Box::new(keep),
         })
     }
 
@@ -538,7 +536,7 @@ impl<'a> Queued<'a> {
     }
 }
 
-impl Drop for Queued<'_> {
+impl Drop for Queued {
     fn drop(&mut self) {
         while matches!(self.is_done(), Ok(false)) {
             std::hint::spin_loop();

@@ -150,8 +150,8 @@ fn the_packet_keeps_weights_on_their_readers_stack_and_inside_it() {
     let step = lowered(sites()).unwrap();
     let isa = IsaLevel::Trn2.neuron().unwrap();
     step.packet.check(isa).unwrap();
-    for p in &step.packet.programs {
-        assert!((0..8).all(|c| step.packet.near_bytes(isa, p, c) == Some(0)));
+    for s in step.packet.programs.iter().flat_map(|p| &p.stages) {
+        assert!((0..8).all(|c| step.packet.near_bytes(isa, s, c) == Some(0)));
     }
     let mut stacks = [0u64; 4];
     for t in &step.packet.tensors {
@@ -172,7 +172,7 @@ fn the_packet_keeps_weights_on_their_readers_stack_and_inside_it() {
         .packet
         .programs
         .iter()
-        .map(|p| (p.role, p.collective))
+        .map(|p| (p.role, p.stages[0].collective))
         .collect();
     assert_eq!(
         roles,

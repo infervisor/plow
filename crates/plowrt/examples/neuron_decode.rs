@@ -1,28 +1,237 @@
-//! Greedy decode of a Trainium packet on one chip, from caches saved for already prefilled prompts:
-//! `neuron_decode PACKET_DIR START_DIR.. [--steps N]`. A start directory holds the cache tensors and
-//! `start.json`: `{"position": P, "token": T, "expect": [..]}`, with the reference continuation.
-//! Each prompt is decoded twice, waiting for every step and with one step queued ahead. Prints one JSON
-//! line per prompt; exits non-zero when the two disagree. A difference from the reference is reported,
-//! not judged: FP8 and FP32 part at near-ties.
+//! Greedy decode of a Trainium packet on one chip through the serving wrapper, from caches saved for
+//! already prefilled prompts: `neuron_decode PACKET_DIR START_DIR.. [--steps N]`. A start directory
+//! holds the one-slot cache tensors and `start.json`: `{"position": P, "token": T, "expect": {"<rows>":
+//! [..]}}`, with the tokens a reference gave for it in a run of that many rows.
+//!
+//! Runs each of the first prompts alone, all of them together, all in other slots, the same slots with
+//! prompts joining and leaving at different steps, and one prompt that others join and leave; each
+//! waiting for every step and with one step queued ahead. Prints a JSON line per run and fails when the
+//! steps queued ahead give other tokens than the same steps one at a time, or when a prompt's tokens
+//! depend on what the other slots did. They may depend on its own slot: that decides which core holds its
+//! part of a sum, and so the order of the sum. And they may depend on the rung of each step: with one
+//! step queued ahead a prompt changes rungs a step later than without.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use plowrt::device::neuron::Nrt;
+use plowrt::exec::cpu::engine::Chunk;
 use plowrt::exec::neuron::NeuronEngine;
-use plowrt::serve::cpu_serve::SlotEngine;
+use plowrt::serve::cpu_serve::{CpuServe, SlotEngine, SlotStep};
+use plowrt::serve::engine::SeqEngine;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct Start {
+    #[serde(skip)]
+    dir: PathBuf,
     position: u32,
     token: u32,
-    expect: Vec<u32>,
+    expect: HashMap<String, Vec<u32>>,
+}
+
+enum Event {
+    Prefill { slot: usize, start: usize },
+    Step(Vec<SlotStep>),
+}
+
+/// The engine with saved caches in place of a prefill, and what it was asked to do.
+struct Recorder {
+    engine: NeuronEngine,
+    starts: Vec<Start>,
+    events: Vec<Event>,
+    /// By step.
+    tokens: Vec<Vec<u32>>,
+}
+
+impl Recorder {
+    fn restore(&mut self, slot: usize, start: usize) -> plowrt::Result<u32> {
+        let s = &self.starts[start];
+        self.engine
+            .restore_for_test(slot, &s.dir, s.position, s.token)?;
+        Ok(s.token)
+    }
+
+    /// Whether the recorded steps give the same tokens when each is alone on the device. Forgets them.
+    fn agrees_one_at_a_time(&mut self) -> plowrt::Result<bool> {
+        let mut recorded = std::mem::take(&mut self.tokens).into_iter();
+        let mut last = vec![0; self.engine.batch()];
+        let mut out = last.clone();
+        for event in std::mem::take(&mut self.events) {
+            let step = match event {
+                Event::Prefill { slot, start } => {
+                    last[slot] = self.restore(slot, start)?;
+                    continue;
+                }
+                Event::Step(step) => step,
+            };
+            let known = step.iter().zip(&last).map(|(s, &last)| match *s {
+                SlotStep::Feed { pos, id } => SlotStep::Feed {
+                    pos,
+                    id: id.or(Some(last)),
+                },
+                park => park,
+            });
+            self.engine.submit_step(&known.collect::<Vec<_>>())?;
+            self.engine.complete_step(&mut out)?;
+            let Some(tokens) = recorded.next() else {
+                return Ok(false);
+            };
+            for (slot, s) in step.iter().enumerate() {
+                if matches!(s, SlotStep::Feed { .. }) {
+                    if out[slot] != tokens[slot] {
+                        return Ok(false);
+                    }
+                    last[slot] = out[slot];
+                }
+            }
+        }
+        Ok(recorded.next().is_none())
+    }
+}
+
+/// A prompt's first id picks the start.
+struct Replay {
+    at: Arc<Mutex<Recorder>>,
+    token: u32,
+}
+
+impl Replay {
+    fn at(&self) -> std::sync::MutexGuard<'_, Recorder> {
+        self.at.lock().expect("one thread")
+    }
+}
+
+impl SlotEngine for Replay {
+    fn prefill_buckets(&self) -> Vec<(usize, u32)> {
+        vec![(0, self.at().engine.context())]
+    }
+    fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> plowrt::Result<u32> {
+        let start = prompt[0] as usize;
+        let mut at = self.at();
+        at.events.push(Event::Prefill { slot, start });
+        let token = at.restore(slot, start)?;
+        drop(at);
+        self.token = token;
+        Ok(token)
+    }
+    fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], _: Chunk) -> plowrt::Result<()> {
+        self.prefill_slot(slot, prompt).map(|_| ())
+    }
+    fn last_token(&self) -> plowrt::Result<u32> {
+        Ok(self.token)
+    }
+    fn decode_step_batched_at(
+        &mut self,
+        pos: &[u32],
+        kvlen: &[u32],
+        ids: &[u32],
+        dp: usize,
+    ) -> plowrt::Result<Vec<u32>> {
+        self.at().engine.decode_step_batched_at(pos, kvlen, ids, dp)
+    }
+    fn lookahead(&self) -> usize {
+        self.at().engine.lookahead()
+    }
+    fn submit_step(&mut self, slots: &[SlotStep]) -> plowrt::Result<()> {
+        let mut at = self.at();
+        at.events.push(Event::Step(slots.to_vec()));
+        at.engine.submit_step(slots)
+    }
+    fn complete_step(&mut self, out: &mut [u32]) -> plowrt::Result<()> {
+        let mut at = self.at();
+        at.engine.complete_step(out)?;
+        at.tokens.push(out.to_vec());
+        Ok(())
+    }
+    fn batch(&self) -> usize {
+        self.at().engine.batch()
+    }
+    fn decode_rungs(&self) -> Vec<u32> {
+        self.at().engine.decode_rungs()
+    }
+    fn decode_prog_for(&self, rows: usize) -> (usize, u32) {
+        self.at().engine.decode_prog_for(rows)
+    }
+    fn ring_slack(&self) -> u32 {
+        self.at().engine.ring_slack()
+    }
+    fn max_ctx(&self) -> usize {
+        self.at().engine.max_ctx()
+    }
+    fn describe(&self) -> String {
+        self.at().engine.describe()
+    }
+}
+
+/// A prompt in `slot` from step `from` on, for `tokens` tokens.
+#[derive(Clone, Copy)]
+struct Turn {
+    start: usize,
+    slot: usize,
+    from: usize,
+    tokens: usize,
+}
+
+struct Run {
+    /// By turn.
+    ids: Vec<Vec<u32>>,
+    steps: usize,
+    ms_per_step: f64,
+}
+
+/// The mux's decode loop without the mux.
+fn run(serve: &mut CpuServe, starts: &[Start], turns: &[Turn], ahead: bool) -> Result<Run> {
+    let mut ids = vec![Vec::new(); turns.len()];
+    let mut feed = vec![None; turns.len()];
+    let (mut step, mut seconds, mut joined) = (0, 0.0, 0);
+    loop {
+        for (i, t) in turns.iter().enumerate() {
+            if feed[i].is_none() && ids[i].is_empty() && t.from <= step {
+                let prompt = vec![t.start as u32; starts[t.start].position as usize];
+                feed[i] = Some(serve.prefill(t.slot, &prompt)?);
+                joined += 1;
+            }
+        }
+        let live: Vec<usize> = (0..turns.len()).filter(|&i| feed[i].is_some()).collect();
+        if live.is_empty() && joined == turns.len() {
+            break;
+        }
+        let clock = Instant::now();
+        let feeds: Vec<_> = (live.iter())
+            .map(|&i| (turns[i].slot, feed[i].expect("live")))
+            .collect();
+        let more = live.iter().filter(|&&i| turns[i].tokens - ids[i].len() > 1);
+        let more: Vec<_> = more.filter(|_| ahead).map(|&i| turns[i].slot).collect();
+        for (slot, id) in serve.step_batch_ahead(&feeds, &more)? {
+            let at = live.iter().copied().find(|&i| turns[i].slot == slot);
+            let i = at.ok_or("a token for a slot that is not live")?;
+            ids[i].push(id);
+            feed[i] = Some(id);
+            if ids[i].len() == turns[i].tokens {
+                feed[i] = None;
+                serve.release(slot);
+            }
+        }
+        seconds += clock.elapsed().as_secs_f64();
+        step += 1;
+    }
+    Ok(Run {
+        ids,
+        steps: step,
+        ms_per_step: seconds * 1e3 / step as f64,
+    })
+}
+
+fn common(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 
 fn main() -> Result<()> {
-    let (mut dirs, mut steps) = (Vec::<PathBuf>::new(), 96u32);
+    let (mut dirs, mut steps) = (Vec::<PathBuf>::new(), 96);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -30,58 +239,134 @@ fn main() -> Result<()> {
             _ => dirs.push(arg.into()),
         }
     }
-    let [packet, starts @ ..] = &dirs[..] else {
+    let [packet, dirs @ ..] = &dirs[..] else {
         return Err("usage: neuron_decode PACKET_DIR START_DIR.. [--steps N]".into());
     };
+    let mut starts = Vec::new();
+    for dir in dirs {
+        let start: Start = serde_json::from_slice(&std::fs::read(dir.join("start.json"))?)?;
+        starts.push(Start {
+            dir: dir.clone(),
+            ..start
+        });
+    }
     let nrt = Nrt::open()?;
-    let load = Instant::now();
-    let mut engine = NeuronEngine::load(&nrt, packet)?;
-    let load_s = load.elapsed().as_secs_f64();
+    let clock = Instant::now();
+    let engine = NeuronEngine::load(&nrt, packet)?;
+    let load_s = clock.elapsed().as_secs_f64();
+    let recorder = Arc::new(Mutex::new(Recorder {
+        engine,
+        starts: starts.clone(),
+        events: Vec::new(),
+        tokens: Vec::new(),
+    }));
+    let replay = Replay {
+        at: recorder.clone(),
+        token: 0,
+    };
+    let mut serve = CpuServe::from_engine(Box::new(replay), packet)?;
+    let (engine, slots) = (serve.engine().describe(), serve.batch());
     println!(
         "{}",
-        serde_json::json!({ "engine": engine.describe(), "load_s": load_s })
+        serde_json::json!({ "engine": engine, "load_s": load_s })
     );
-    let mut differ = false;
-    for dir in starts {
-        let report = run(&mut engine, dir, steps)?;
-        differ |= report["ahead_agrees"] != true;
-        println!("{report}");
+
+    let whole = |start: usize, slot: usize| Turn {
+        start,
+        slot,
+        from: 0,
+        tokens: steps,
+    };
+    let count = starts.len().min(slots);
+    let mut runs = Vec::new();
+    for start in 0..count.min(4) {
+        runs.push(("alone", vec![whole(start, start)]));
     }
-    if differ {
-        return Err("queueing ahead changed the tokens".into());
+    if count > 1 {
+        runs.push(("together", (0..count).map(|i| whole(i, i)).collect()));
+        let other = |i: usize| count - 1 - i;
+        runs.push(("moved", (0..count).map(|i| whole(i, other(i))).collect()));
+        // Two prompts always live, so every step is on the widest rung.
+        let staggered = (0..count).map(|i| Turn {
+            start: i,
+            slot: other(i),
+            from: if i < 2 { 0 } else { i * 5 % 31 },
+            tokens: if i < 2 { steps } else { steps / 2 - i % 7 },
+        });
+        runs.push(("staggered", staggered.collect()));
+        let visitor = |i: usize| Turn {
+            start: i,
+            slot: i + 1,
+            from: steps / 3,
+            tokens: steps / 3 - i,
+        };
+        let switching = [whole(0, 0)]
+            .into_iter()
+            .chain((1..count.min(4)).map(visitor));
+        runs.push(("switching", switching.collect()));
+    }
+
+    let agrees_one_at_a_time = || {
+        let mut at = recorder.lock().expect("one thread");
+        at.agrees_one_at_a_time()
+    };
+    let mut together = Vec::<Vec<u32>>::new();
+    let mut failed = Vec::new();
+    for (name, turns) in runs {
+        let before = together.clone();
+        let waiting = run(&mut serve, &starts, &turns, false)?;
+        if !agrees_one_at_a_time()? {
+            failed.push(format!("{name}: a step is not repeatable"));
+        }
+        let ahead = run(&mut serve, &starts, &turns, true)?;
+        let same_steps = agrees_one_at_a_time()?;
+        if !same_steps || (name != "switching" && waiting.ids != ahead.ids) {
+            failed.push(format!("{name}: queueing ahead changed the tokens"));
+        }
+        if ["together", "moved"].contains(&name) {
+            together = waiting.ids.clone();
+        }
+        let moved = (together.iter().zip(&before))
+            .filter(|(a, b)| a != b)
+            .count();
+        let same = turns.iter().zip(&waiting.ids).filter(|(t, ids)| {
+            together
+                .get(t.start)
+                .is_some_and(|all| all.starts_with(ids))
+        });
+        let same = same.count();
+        if name == "staggered" && same != turns.len() {
+            failed.push(format!(
+                "{name}: a prompt's tokens depend on the other slots"
+            ));
+        }
+        let mut equal = serde_json::Map::new();
+        for rows in ["1", "32", "fp32"] {
+            let with = turns.iter().zip(&waiting.ids).filter_map(|(t, ids)| {
+                let expect = starts[t.start].expect.get(rows).filter(|e| !e.is_empty())?;
+                Some((common(ids, expect), ids.len().min(expect.len())))
+            });
+            let (equal_, of) = with.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            equal.insert(rows.into(), format!("{equal_}/{of}").into());
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "run": name,
+                "prompts": turns.iter().map(|t| t.start).collect::<Vec<_>>(),
+                "steps": waiting.steps,
+                "ms_per_step_waiting": waiting.ms_per_step,
+                "ms_per_step_one_ahead": ahead.ms_per_step,
+                "ahead_agrees": waiting.ids == ahead.ids,
+                "ahead_agrees_step_by_step": same_steps,
+                "prompts_as_together": same,
+                "prompts_changed_by_slot": moved,
+                "equal_before_first_difference": equal,
+            })
+        );
+    }
+    if !failed.is_empty() {
+        return Err(failed.join("; ").into());
     }
     Ok(())
-}
-
-fn run(engine: &mut NeuronEngine, dir: &Path, steps: u32) -> Result<serde_json::Value> {
-    let start: Start = serde_json::from_slice(&std::fs::read(dir.join("start.json"))?)?;
-    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3 / f64::from(steps);
-
-    engine.restore_cache_for_test(dir)?;
-    let (program, _) = engine.decode_prog_for(1);
-    let (mut ids, mut id) = (Vec::with_capacity(steps as usize), start.token);
-    let clock = Instant::now();
-    for position in start.position..start.position + steps {
-        id = engine.decode_step_batched_at(&[position], &[position + 1], &[id], program)?[0];
-        ids.push(id);
-    }
-    let waiting = ms(clock);
-
-    engine.restore_cache_for_test(dir)?;
-    let clock = Instant::now();
-    let ahead = engine.decode_ahead(start.position, start.token, steps)?;
-    let queued = ms(clock);
-
-    let equal = ids.iter().zip(&start.expect).take_while(|(a, b)| a == b);
-    Ok(serde_json::json!({
-        "start": dir.display().to_string(),
-        "position": start.position,
-        "steps": steps,
-        "equal_to_reference": equal.count(),
-        "compared": ids.len().min(start.expect.len()),
-        "ms_per_step_waiting": waiting,
-        "ms_per_step_one_ahead": queued,
-        "ahead_agrees": ahead == ids,
-        "ids": ids,
-    }))
 }

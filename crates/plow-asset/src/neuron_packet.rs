@@ -1,14 +1,17 @@
 //! Trainium packet (`packet.json`): the compiled programs of one chip, the HBM stack that holds each
 //! tensor, and the bytes of it every core binds. The runtime places and binds from this alone.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use hwspec::aws::isa::{Dtype, HbmMap, NeuronIsa};
 use serde::{Deserialize, Serialize};
 
 use crate::tile_program::{dtype_name, Io};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+
+/// The packet's file in a model bundle; every file it names is beside it.
+pub const BUNDLE_PATH: &str = "neuron/packet.json";
 
 /// Suffix neuronx-cc gives the input name of a tensor the program updates in place.
 pub const IN_PLACE: &str = ".must_alias_input";
@@ -41,37 +44,91 @@ pub struct PlacedTensor {
 pub enum Kind {
     /// Raw bytes of this file in the packet directory.
     Weight { file: String },
-    /// Kept between runs, zero at load.
+    /// Caches of a program's slots, kept between runs and zero at load.
     State,
-    /// State that every sequence starts from this file.
+    /// Caches that start from this file.
     StateFrom { file: String },
-    /// Each row's next token id. The host writes it when a sequence starts; a decode run updates it.
+    /// Handed from one stage of a program to the next. No run reads what an earlier one left.
+    Scratch,
+    /// Each slot's next token id. The host writes it when a sequence starts; a decode run updates it.
     NextToken,
-    /// Token ids a run sampled, for the host.
+    /// Token ids a run sampled, one per row, for the host.
     Sampled,
-    /// Written by the host before a run: entry `position / every` of this file. One row only, so the
+    /// Written by the host before a run, from the position and the slot of each of its rows, so the
     /// runtime needs no rope, mask or cache address rule.
-    ByPosition { file: String, every: u32 },
+    ByPosition(Table),
+}
+
+/// A row at `position` takes entry `position / every` of `file`, cut into `parts`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Table {
+    pub file: String,
+    pub every: u32,
+    /// Bytes of an entry.
+    pub entry: u64,
+    pub parts: Vec<Part>,
+}
+
+/// `pieces` of `bytes` each, copied for every row in `first_row..first_row + rows` of the run. All
+/// offsets and steps are in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    pub bytes: u64,
+    pub pieces: u64,
+    /// In the entry: the first piece of slot 0, between pieces, and between slots.
+    pub from: u64,
+    pub from_step: u64,
+    pub from_slot: u64,
+    /// In the tensor: the first piece of the first row, between pieces, and between rows.
+    pub to: u64,
+    pub to_step: u64,
+    pub to_row: u64,
+    pub first_row: u32,
+    pub rows: u32,
 }
 
 impl Kind {
     pub fn file(&self) -> Option<&str> {
         match self {
-            Kind::Weight { file } | Kind::StateFrom { file } | Kind::ByPosition { file, .. } => {
-                Some(file)
-            }
-            Kind::State | Kind::NextToken | Kind::Sampled => None,
+            Kind::Weight { file } | Kind::StateFrom { file } => Some(file),
+            Kind::ByPosition(table) => Some(&table.file),
+            Kind::State | Kind::Scratch | Kind::NextToken | Kind::Sampled => None,
         }
+    }
+
+    /// Holds sequences between runs.
+    pub fn is_state(&self) -> bool {
+        matches!(self, Kind::State | Kind::StateFrom { .. })
+    }
+
+    /// Each run has its own content, which the host writes before it or reads after it.
+    pub fn is_per_run(&self) -> bool {
+        matches!(self, Kind::ByPosition(_) | Kind::Sampled)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// A program works on caches of [`Program::slots`] sequences. All but `Decode` run for one sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Decode,
-    /// Rewrites a full KV block into its read-only form, after the decode of every `block`-th position.
+    /// Rewrites a full KV block into its read-only form: after the decode of the last position of a
+    /// `block`, before the slot's next run. Running it again on an untouched block changes nothing.
     Seal {
         block: u32,
+    },
+    /// Forgets a slot's positions from the run's position on, a multiple of `block`: 0 is a new
+    /// sequence. Runs before the prefill that continues there.
+    Truncate {
+        block: u32,
+    },
+    /// Copies a sequence and its next token from the caches of `from` slots to those of `to` slots.
+    /// One of the two holds a single sequence; the run's slot is in the other.
+    Move {
+        from: u32,
+        to: u32,
     },
 }
 
@@ -79,15 +136,38 @@ pub enum Role {
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub role: Role,
+    /// Sequences a run steps. If its caches hold no more, row `i` is slot `i`; a free slot's row runs
+    /// too, and writes only that slot's caches.
     pub rows: u32,
-    /// Positions its caches hold per row.
+    /// Sequences its caches hold. Programs with equal `slots` share them.
+    pub slots: u32,
+    /// Positions its caches hold per slot.
     pub context: u32,
+    /// Run in order.
+    pub stages: Vec<Stage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
     /// Executable in the packet directory. Every core loads the same one.
     pub neff: String,
     /// The cores exchange data and must all launch it.
     pub collective: bool,
     /// Bindings of each core, by core number.
     pub cores: Vec<Vec<Binding>>,
+}
+
+impl Program {
+    fn bindings(&self) -> impl Iterator<Item = &Binding> {
+        self.stages.iter().flat_map(|s| s.cores.iter().flatten())
+    }
+
+    /// The tensors of a kind it binds, each once.
+    pub fn uses(&self, tensors: &[PlacedTensor], kind: impl Fn(&Kind) -> bool) -> BTreeSet<u32> {
+        let of_kind = |t: &u32| tensors.get(*t as usize).is_some_and(|t| kind(&t.kind));
+        self.bindings().map(|b| b.tensor).filter(of_kind).collect()
+    }
 }
 
 /// `bytes` of `tensor` from `offset`, bound to the executable's tensor `arg`.
@@ -138,21 +218,64 @@ impl NeuronPacket {
         if let Some((stack, used)) = stacks.iter().find(|(_, b)| **b > map.stack_usable.0) {
             return Err(format!("HBM stack {stack} would hold {used} bytes"));
         }
+        let mut roles = HashSet::new();
+        let mut caches = BTreeMap::new();
+        let mut per_run = HashSet::new();
         for p in &self.programs {
-            if p.cores.len() != self.cores as usize {
-                return Err(format!("{}: {} cores bound", p.neff, p.cores.len()));
+            let name = || format!("{:?} of {} rows, {} slots", p.role, p.rows, p.slots);
+            self.check_program(p, &map)
+                .map_err(|e| format!("{}: {e}", name()))?;
+            if !roles.insert((p.role, p.rows, p.slots)) {
+                return Err(format!("{}: twice", name()));
             }
-            if !plain_name(&p.neff) {
-                return Err(format!("{}: not in the packet", p.neff));
+            if !p
+                .uses(&self.tensors, Kind::is_per_run)
+                .into_iter()
+                .all(|t| per_run.insert(t))
+            {
+                return Err(format!("{}: shares a host tensor", name()));
             }
-            if matches!(p.role, Role::Seal { block } if block == 0 || p.context % block != 0) {
-                return Err(format!("{}: {:?} of {}", p.neff, p.role, p.context));
+            if p.role == Role::Decode {
+                let held = (p.context, p.uses(&self.tensors, Kind::is_state));
+                if caches.entry(p.slots).or_insert_with(|| held.clone()) != &held {
+                    return Err(format!("{}: caches differ from another rung's", name()));
+                }
             }
-            for (core, bindings) in (0..).zip(&p.cores) {
-                self.check_bindings(core, bindings, &map)
-                    .and_then(|()| self.check_host_io(p, bindings))
-                    .map_err(|e| format!("{} core {core}: {e}", p.neff))?;
+        }
+        Ok(())
+    }
+
+    fn check_program(&self, p: &Program, map: &HbmMap) -> Result<(), String> {
+        let block = match p.role {
+            Role::Decode => 1,
+            Role::Seal { block } | Role::Truncate { block } => block,
+            Role::Move { from, to } if from.min(to) == 1 && from.max(to) == p.slots => 1,
+            Role::Move { .. } => 0,
+        };
+        let rows = if p.role == Role::Decode { p.slots } else { 1 };
+        if p.rows == 0
+            || p.rows > rows
+            || block == 0
+            || p.context == 0
+            || !p.context.is_multiple_of(block)
+        {
+            return Err(format!("does not fit a context of {}", p.context));
+        }
+        for s in &p.stages {
+            if s.cores.len() != self.cores as usize {
+                return Err(format!("{}: {} cores bound", s.neff, s.cores.len()));
             }
+            if !plain_name(&s.neff) {
+                return Err(format!("{}: not in the packet", s.neff));
+            }
+            for (core, bindings) in (0..).zip(&s.cores) {
+                self.check_bindings(core, bindings, map)
+                    .map_err(|e| format!("{} core {core}: {e}", s.neff))?;
+            }
+        }
+        for core in 0..self.cores as usize {
+            self.check_host_io(p, core)
+                .map_err(|e| format!("core {core}: {e}"))?;
         }
         Ok(())
     }
@@ -174,7 +297,7 @@ impl NeuronPacket {
                     t.name, t.home
                 ));
             }
-            if b.io == Io::Out && matches!(t.kind, Kind::Weight { .. } | Kind::ByPosition { .. }) {
+            if b.io == Io::Out && matches!(t.kind, Kind::Weight { .. } | Kind::ByPosition(_)) {
                 return Err(format!("{} would overwrite {}", b.arg, t.name));
             }
             let Some(name) = b.arg.strip_suffix(IN_PLACE) else {
@@ -193,24 +316,30 @@ impl NeuronPacket {
     }
 
     /// What the host writes before the run and reads after it.
-    fn check_host_io(&self, p: &Program, bindings: &[Binding]) -> Result<(), String> {
+    fn check_host_io(&self, p: &Program, core: usize) -> Result<(), String> {
         let mut sampled = 0;
-        for b in bindings {
+        for b in p.stages.iter().flat_map(|s| &s.cores[core]) {
             let t = self.tensor(b)?;
-            match t.kind {
-                Kind::ByPosition { every, .. }
-                    if p.rows != 1 || every == 0 || p.context % every != 0 =>
-                {
-                    return Err(format!(
-                        "{} every {every} positions of {} x {}",
-                        t.name, p.rows, p.context
-                    ));
+            let ids = match (&t.kind, p.role) {
+                (Kind::ByPosition(table), _) => {
+                    table
+                        .check(p, t.bytes().unwrap_or(0))
+                        .map_err(|e| format!("{}: {e}", t.name))?;
+                    continue;
                 }
-                Kind::Sampled | Kind::NextToken if t.bytes() != Some(u64::from(p.rows) * 4) => {
-                    return Err(format!("{} is not one id per row", t.name));
+                (Kind::Sampled, _) => {
+                    sampled += u32::from(b.io == Io::Out);
+                    p.rows
                 }
-                Kind::Sampled => sampled += u32::from(b.io == Io::Out),
-                _ => {}
+                (Kind::NextToken, Role::Move { from, to }) => {
+                    let source = b.io == Io::In && !b.arg.ends_with(IN_PLACE);
+                    [to, from][usize::from(source)]
+                }
+                (Kind::NextToken, _) => p.slots,
+                _ => continue,
+            };
+            if t.bytes() != Some(u64::from(ids) * 4) {
+                return Err(format!("{} does not hold {ids} ids", t.name));
             }
         }
         let expect = u32::from(p.role == Role::Decode);
@@ -226,15 +355,126 @@ impl NeuronPacket {
             .ok_or_else(|| format!("{}: no tensor {}", b.arg, b.tensor))
     }
 
-    /// Bytes `core` binds in `program` outside its own stack, where it reads at `HbmMap::near`.
-    pub fn near_bytes(&self, isa: &NeuronIsa, program: &Program, core: u32) -> Option<u64> {
+    /// Bytes `core` binds in `stage` outside its own stack, where it reads at `HbmMap::near`.
+    pub fn near_bytes(&self, isa: &NeuronIsa, stage: &Stage, core: u32) -> Option<u64> {
         let map = isa.hbm?;
-        let bindings = program.cores.get(core as usize)?;
+        let bindings = stage.cores.get(core as usize)?;
         let near = bindings.iter().filter(|b| {
             self.tensor(b)
                 .is_ok_and(|t| map.bandwidth(core, t.home) == Some(map.near))
         });
         Some(near.map(|b| b.bytes).sum())
+    }
+}
+
+impl Table {
+    /// Each entry is a whole tensor of `bytes`, for a program that runs one row.
+    pub fn whole(file: String, every: u32, bytes: u64) -> Self {
+        let part = Part {
+            bytes,
+            pieces: 1,
+            from: 0,
+            from_step: 0,
+            from_slot: 0,
+            to: 0,
+            to_step: 0,
+            to_row: 0,
+            first_row: 0,
+            rows: 1,
+        };
+        Table {
+            file,
+            every,
+            entry: bytes,
+            parts: vec![part],
+        }
+    }
+
+    /// Every read is inside an entry, and the rows of a run write each byte of the tensor once.
+    fn check(&self, p: &Program, bytes: u64) -> Result<(), String> {
+        if self.every == 0 || !p.context.is_multiple_of(self.every) {
+            return Err(format!("every {} positions of {}", self.every, p.context));
+        }
+        // The end of the last of `bytes`-sized ranges that `(step, count)` loops lay out from `at`.
+        let end = |at: u64, loops: [(u64, u64); 2], bytes: u64| {
+            loops
+                .iter()
+                .try_fold(at.checked_add(bytes)?, |end, (step, count)| {
+                    end.checked_add(step.checked_mul(count.checked_sub(1)?)?)
+                })
+        };
+        let mut written = vec![false; bytes as usize];
+        for part in &self.parts {
+            let (rows, slots) = (u64::from(part.rows), u64::from(p.slots));
+            let pieces = (part.from_step, part.pieces);
+            let from = end(part.from, [pieces, (part.from_slot, slots)], part.bytes);
+            let pieces = (part.to_step, part.pieces);
+            let to = end(part.to, [pieces, (part.to_row, rows)], part.bytes);
+            let fits = part.bytes > 0
+                && from.is_some_and(|end| end <= self.entry)
+                && to.is_some_and(|end| end <= bytes)
+                && u64::from(part.first_row) + rows <= u64::from(p.rows);
+            if !fits {
+                return Err(format!("{part:?} is outside its entry, tensor or rows"));
+            }
+            for at in (0..rows).flat_map(|row| {
+                (0..part.pieces).map(move |i| part.to + row * part.to_row + i * part.to_step)
+            }) {
+                let piece = &mut written[at as usize..][..part.bytes as usize];
+                if piece.iter_mut().any(|b| std::mem::replace(b, true)) {
+                    return Err(format!("byte {at} is written twice"));
+                }
+            }
+        }
+        match written.iter().position(|b| !b) {
+            Some(at) => Err(format!("byte {at} is not written")),
+            None => Ok(()),
+        }
+    }
+
+    /// Bytes of its file, for caches of `context` positions.
+    pub fn file_bytes(&self, context: u32) -> u64 {
+        u64::from(context / self.every) * self.entry
+    }
+
+    /// Write row `row` of a run, for `slot` at `position`, into the tensor's bytes. `None` if the
+    /// file does not reach the position.
+    pub fn place(
+        &self,
+        file: &[u8],
+        row: u32,
+        slot: u32,
+        position: u32,
+        tensor: &mut [u8],
+    ) -> Option<()> {
+        let at = u64::from(position / self.every) * self.entry;
+        let entry = file.get(at as usize..(at + self.entry) as usize)?;
+        for p in &self.parts {
+            let Some(i) = row.checked_sub(p.first_row).filter(|i| *i < p.rows) else {
+                continue;
+            };
+            let from = (p.from + u64::from(slot) * p.from_slot) as usize;
+            let to = (p.to + u64::from(i) * p.to_row) as usize;
+            match p.bytes {
+                // Most pieces are one float: a copy of unknown length costs ten times as much.
+                4 => p.copy(&entry[from..], &mut tensor[to..], |to, from| {
+                    to[..4].copy_from_slice(&from[..4])
+                }),
+                n => p.copy(&entry[from..], &mut tensor[to..], |to, from| {
+                    to[..n as usize].copy_from_slice(&from[..n as usize])
+                }),
+            }
+        }
+        Some(())
+    }
+}
+
+impl Part {
+    fn copy(&self, from: &[u8], to: &mut [u8], piece: impl Fn(&mut [u8], &[u8])) {
+        for i in 0..self.pieces as usize {
+            let (at, source) = (i * self.to_step as usize, i * self.from_step as usize);
+            piece(&mut to[at..], &from[source..]);
+        }
     }
 }
 
@@ -299,10 +539,34 @@ mod tests {
             programs: vec![Program {
                 role: Role::Decode,
                 rows: 1,
+                slots: 1,
                 context: 4096,
-                neff: "decode_r1.neff".into(),
-                collective: true,
-                cores: cores.collect(),
+                stages: vec![Stage {
+                    neff: "decode_r1.neff".into(),
+                    collective: true,
+                    cores: cores.collect(),
+                }],
+            }],
+        }
+    }
+
+    /// One piece per row: the row's whole entry.
+    fn rows_of(bytes: u64, rows: u32) -> Table {
+        Table {
+            file: "pos.bin".into(),
+            every: 1,
+            entry: bytes,
+            parts: vec![Part {
+                bytes,
+                pieces: 1,
+                from: 0,
+                from_step: 0,
+                from_slot: 0,
+                to: 0,
+                to_step: 0,
+                to_row: bytes,
+                first_row: 0,
+                rows,
             }],
         }
     }
@@ -318,7 +582,10 @@ mod tests {
         let p = packet();
         p.check(&NEURONCORE_V3).unwrap();
         for core in 0..8 {
-            assert_eq!(p.near_bytes(&NEURONCORE_V3, &p.programs[0], core), Some(0));
+            assert_eq!(
+                p.near_bytes(&NEURONCORE_V3, &p.programs[0].stages[0], core),
+                Some(0)
+            );
         }
         let text = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<NeuronPacket>(&text).unwrap(), p);
@@ -329,7 +596,7 @@ mod tests {
         let mut p = packet();
         p.tensors[0].home = 2;
         p.check(&NEURONCORE_V3).unwrap();
-        let near = |core| p.near_bytes(&NEURONCORE_V3, &p.programs[0], core);
+        let near = |core| p.near_bytes(&NEURONCORE_V3, &p.programs[0].stages[0], core);
         assert_eq!(
             (near(0), near(1), near(2)),
             (Some(8192), Some(8192), Some(0))
@@ -354,7 +621,7 @@ mod tests {
     #[test]
     fn bad_bindings_are_refused() {
         let core0 = |p: &mut NeuronPacket, i: usize, edit: fn(&mut Binding)| {
-            edit(&mut p.programs[0].cores[0][i]);
+            edit(&mut p.programs[0].stages[0].cores[0][i]);
         };
         assert!(refused(|p| core0(p, 0, |b| b.offset = 8193)).contains("outside w0"));
         assert!(refused(|p| core0(p, 0, |b| b.offset = u64::MAX)).contains("outside w0"));
@@ -362,38 +629,167 @@ mod tests {
         assert!(refused(|p| core0(p, 2, |b| b.tensor = 5)).contains("not updated in place"));
         assert!(refused(|p| core0(p, 2, |b| b.arg = "w".into())).contains("not updated in place"));
         assert!(refused(|p| core0(p, 0, |b| b.io = Io::Out)).contains("overwrite w0"));
-        assert!(refused(|p| p.programs[0].cores.truncate(7)).contains("7 cores bound"));
+        assert!(refused(|p| p.programs[0].stages[0].cores.truncate(7)).contains("7 cores bound"));
     }
+
     #[test]
-    fn files_stay_in_the_packet_and_host_tables_cover_the_context() {
-        let kind = |k: Kind| refused(|p| p.tensors[0].kind = k);
+    fn files_stay_in_the_packet() {
         for file in ["../w.bin", "/w.bin", ""] {
-            assert!(kind(Kind::Weight { file: file.into() }).contains("not in the packet"));
+            let edit =
+                |p: &mut NeuronPacket| p.tensors[0].kind = Kind::Weight { file: file.into() };
+            assert!(refused(edit).contains("not in the packet"));
         }
-        let table = |every| Kind::ByPosition {
+        assert!(refused(|p| p.programs[0].stages[0].neff = "../d".into()).contains("not in the"));
+    }
+
+    #[test]
+    fn a_table_writes_every_byte_of_its_tensor_once() {
+        let check = |rows, slots, table: Table| {
+            let mut p = packet();
+            p.programs[0].rows = rows;
+            p.programs[0].slots = slots;
+            table.check(&p.programs[0], 64)
+        };
+        let with = |table: Table, edit: fn(&mut Table)| {
+            let mut t = table;
+            edit(&mut t);
+            t
+        };
+        check(1, 1, rows_of(64, 1)).unwrap();
+        check(4, 4, rows_of(16, 4)).unwrap();
+        for (rows, table, why) in [
+            (4, rows_of(16, 3), "byte 48 is not written"),
+            (4, rows_of(16, 5), "outside"),
+            (2, rows_of(16, 4), "outside"),
+            (4, with(rows_of(16, 4), |t| t.every = 3), "every 3"),
+            (4, with(rows_of(16, 4), |t| t.entry = 15), "outside"),
+            (
+                4,
+                with(rows_of(16, 4), |t| t.parts[0].from_slot = 1),
+                "outside",
+            ),
+            (
+                4,
+                with(rows_of(16, 4), |t| t.parts[0].to_row = 8),
+                "byte 8 is written twice",
+            ),
+            (
+                4,
+                with(rows_of(16, 4), |t| t.parts[0].to = u64::MAX),
+                "outside",
+            ),
+            (
+                4,
+                with(rows_of(16, 4), |t| t.parts[0].pieces = 0),
+                "outside",
+            ),
+        ] {
+            let e = check(rows, rows, table).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    /// Two rows interleaved by column, as a kernel that keeps one row per column takes them, and a
+    /// value that depends on the slot.
+    #[test]
+    fn rows_land_where_their_parts_say() {
+        let columns = Part {
+            bytes: 1,
+            pieces: 2,
+            from: 0,
+            from_step: 1,
+            from_slot: 0,
+            to: 0,
+            to_step: 2,
+            to_row: 1,
+            first_row: 0,
+            rows: 2,
+        };
+        let slots = Part {
+            pieces: 1,
+            from: 2,
+            from_slot: 1,
+            to: 4,
+            ..columns
+        };
+        let table = Table {
             file: "pos.bin".into(),
-            every,
+            every: 128,
+            entry: 4,
+            parts: vec![columns, slots],
         };
         let mut p = packet();
-        p.tensors[0].kind = table(128);
-        p.check(&NEURONCORE_V3).unwrap();
-        assert!(kind(table(0)).contains("every 0"));
-        assert!(kind(table(3)).contains("every 3"));
-        assert!(refused(|p| {
-            p.tensors[0].kind = table(1);
-            p.programs[0].rows = 2;
-        })
-        .contains("2 x 4096"));
+        (p.programs[0].rows, p.programs[0].slots) = (2, 2);
+        table.check(&p.programs[0], 6).unwrap();
+        let file = [1, 2, 3, 4, 11, 12, 13, 14];
+        let mut out = [0; 6];
+        table.place(&file, 0, 0, 127, &mut out).unwrap();
+        table.place(&file, 1, 1, 128, &mut out).unwrap();
+        assert_eq!(out, [1, 11, 2, 12, 3, 14]);
+        assert_eq!(table.place(&file, 0, 0, 256, &mut out), None);
     }
 
     #[test]
     fn a_decode_returns_one_token_tensor_and_a_seal_returns_none() {
         assert!(refused(|p| {
-            p.programs[0].cores[3].pop();
+            p.programs[0].stages[0].cores[3].pop();
         })
         .contains("core 3: returns tokens in 0"));
-        assert!(refused(|p| p.programs[0].rows = 2).contains("one id per row"));
+        assert!(refused(|p| (p.programs[0].rows, p.programs[0].slots) = (2, 2)).contains("2 ids"));
         assert!(refused(|p| p.programs[0].role = Role::Seal { block: 128 }).contains("not 0"));
-        assert!(refused(|p| p.programs[0].role = Role::Seal { block: 100 }).contains("100"));
+        assert!(refused(|p| p.programs[0].role = Role::Seal { block: 100 }).contains("4096"));
+        assert!(refused(|p| p.programs[0].rows = 2).contains("does not fit"));
+        assert!(
+            refused(|p| p.programs[0].role = Role::Move { from: 2, to: 4 }).contains("does not")
+        );
+    }
+
+    #[test]
+    fn rungs_on_the_same_slots_share_their_caches() {
+        let mut p = packet();
+        for t in &mut p.tensors[12..] {
+            t.shape = vec![2];
+        }
+        (p.programs[0].rows, p.programs[0].slots) = (2, 2);
+        let mut one = p.programs[0].clone();
+        one.rows = 1;
+        for (c, core) in (0..).zip(&mut one.stages[0].cores) {
+            let ids = PlacedTensor {
+                name: format!("one{c}"),
+                shape: vec![1],
+                ..p.tensors[12 + c as usize].clone()
+            };
+            core[3].tensor = p.tensors.len() as u32;
+            p.tensors.push(ids);
+        }
+        p.programs.push(one);
+        p.check(&NEURONCORE_V3).unwrap();
+
+        p.tensors.push(tensor("other", 0, Kind::State));
+        let other = p.tensors.len() as u32 - 1;
+        for b in &mut p.programs[1].stages[0].cores[0][1..3] {
+            b.tensor = other;
+        }
+        let e = p.check(&NEURONCORE_V3).unwrap_err();
+        assert!(e.contains("caches differ"), "{e}");
+    }
+
+    #[test]
+    fn programs_do_not_share_what_the_host_writes_for_a_run() {
+        let e = refused(|p| {
+            p.tensors
+                .push(tensor("pos", 0, Kind::ByPosition(rows_of(16384, 1))));
+            let pos = p.tensors.len() as u32 - 1;
+            p.programs[0].stages[0].cores[0].push(bind("pos", Io::In, pos, 0, 16384));
+            p.check(&NEURONCORE_V3).unwrap();
+            let mut seal = p.programs[0].clone();
+            seal.role = Role::Seal { block: 128 };
+            for core in &mut seal.stages[0].cores {
+                core.retain(|b| b.arg != "output_0");
+            }
+            p.programs.push(seal);
+        });
+        assert!(e.contains("shares a host tensor"), "{e}");
+        assert!(refused(|p| p.programs.push(p.programs[0].clone())).contains("twice"));
     }
 }

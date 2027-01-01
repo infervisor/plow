@@ -7,7 +7,7 @@ use hwspec::aws::isa::Dtype::{self, Bf16, Fp32, Fp8E4m3, Int32, Uint32};
 use hwspec::aws::isa::PARTITIONS;
 use hwspec::IsaLevel;
 use plow_asset::neuron_packet::{
-    Binding, Kind, NeuronPacket, PlacedTensor, Program, Role, IN_PLACE, VERSION,
+    Binding, Kind, NeuronPacket, PlacedTensor, Program, Role, Stage, Table, IN_PLACE, VERSION,
 };
 use plow_asset::step_plan::{Arg, StepOp, StepPlan};
 use plow_asset::tile_program::{bytes_of, Io};
@@ -183,13 +183,16 @@ fn uses(cfg: &Cfg, chip: &Chip, pack: &Packing) -> Vec<Use> {
     ] {
         out.push(state(a, k));
     }
-    let table = |name: &'static str, dtype, shape: &[u32], every: u32| Use {
-        arg: arg(name, dtype, shape),
-        share: Share::Core,
-        kind: Box::new(move |c| Kind::ByPosition {
-            file: format!("{name}.c{c}.bin"),
-            every,
-        }),
+    let table = |name: &'static str, dtype, shape: &[u32], every: u32| {
+        let arg = arg(name, dtype, shape);
+        let entry = bytes(&arg);
+        Use {
+            arg,
+            share: Share::Core,
+            kind: Box::new(move |c| {
+                Kind::ByPosition(Table::whole(format!("{name}.c{c}.bin"), every, entry))
+            }),
+        }
     };
     out.push(table(
         "position",
@@ -311,10 +314,13 @@ impl NeuronStep {
             Program {
                 role,
                 rows: spec.rows,
+                slots: spec.rows,
                 context: spec.context,
-                neff: format!("{}.neff", plan.name),
-                collective,
-                cores: (0..chip.cores).map(bind).collect(),
+                stages: vec![Stage {
+                    neff: format!("{}.neff", plan.name),
+                    collective,
+                    cores: (0..chip.cores).map(bind).collect(),
+                }],
             }
         };
         let packet = NeuronPacket {
@@ -342,11 +348,11 @@ impl NeuronStep {
 
     /// No core reads a weight outside its own stack.
     fn check_placement(&self, isa: &hwspec::aws::isa::NeuronIsa) -> Result<(), String> {
-        for p in &self.packet.programs {
+        for s in self.packet.programs.iter().flat_map(|p| &p.stages) {
             for core in 0..self.packet.cores {
-                match self.packet.near_bytes(isa, p, core) {
+                match self.packet.near_bytes(isa, s, core) {
                     Some(0) => {}
-                    near => return Err(format!("{} core {core}: {near:?} near bytes", p.neff)),
+                    near => return Err(format!("{} core {core}: {near:?} near bytes", s.neff)),
                 }
             }
         }
@@ -383,12 +389,11 @@ impl NeuronStep {
     fn file_bytes(&self) -> HashMap<String, u64> {
         let context = self.packet.programs[0].context;
         let size = |t: &PlacedTensor| {
-            let entries = match t.kind {
-                Kind::ByPosition { every, .. } => context / every,
-                _ => 1,
+            let bytes = match &t.kind {
+                Kind::ByPosition(table) => table.file_bytes(context),
+                _ => t.bytes()?,
             };
-            let file = t.kind.file()?;
-            Some((file.to_string(), t.bytes()? * u64::from(entries)))
+            Some((t.kind.file()?.to_string(), bytes))
         };
         self.packet.tensors.iter().filter_map(size).collect()
     }

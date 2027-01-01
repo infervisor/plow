@@ -58,7 +58,7 @@ fn run(
         .and_then(|l| l.neuron())
         .ok_or("program target is not a NeuronCore")?;
     program.check(isa)?;
-    let loaded = nrt.load(program.core, neff)?;
+    let loaded = Arc::new(nrt.load(program.core, neff)?);
 
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let (mut inputs, mut outputs, mut host) = (Vec::new(), Vec::new(), Vec::new());
@@ -75,18 +75,17 @@ fn run(
         }
     }
     let result: Arc<Tensor> = outputs.first().ok_or("no output")?.1.clone();
-    let inputs = nrt.bind(inputs)?;
-    let mut outputs = nrt.bind(outputs)?;
+    let io = Arc::new(nrt.bind_io(inputs, outputs)?);
 
-    let mut median = |times: u16| -> Result<f64> {
+    let median = |times: u16| -> Result<f64> {
         let mut us = Vec::with_capacity(iters);
         for warm in 0..iters + 3 {
             let start = Instant::now();
             if times == 1 {
-                loaded.execute(&inputs, &mut outputs)?;
+                loaded.execute(&io)?;
             } else {
                 let runs = (0..times)
-                    .map(|_| loaded.submit(&inputs, &outputs))
+                    .map(|_| loaded.submit(&io))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 for run in runs {
                     run.wait()?;
