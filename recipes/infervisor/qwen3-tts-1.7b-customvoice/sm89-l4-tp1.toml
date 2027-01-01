@@ -1,18 +1,23 @@
 # Qwen3-TTS 12Hz 1.7B CustomVoice (Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) on L4 (sm_89, 58 SMs,
 # 24 GB), Pure BF16 as published: 28-layer Qwen3 talker + 5-layer code predictor (15 residual
 # codebooks, PLOW_DEPTH_ATTN_FOLD=1) + Qwen3-TTS-Tokenizer-12Hz decoder lowered to codec.pkt
-# (SnakeBeta, 24 kHz, tap-major weights + Ada 1xTF32 Conv1dF32 tensor cores). Elastic VMM live KV
-# (8.05 GiB idle, 8.56 GiB peak across c=1..64) with cuBLASLt decode from B=32 and packed prefill.
+# (SnakeBeta, 24 kHz, tap-major weights, Ada 1xTF32 conv entries and fused residual units). Elastic
+# VMM live KV (8.76 GiB idle, 20.1 GiB peak at c=64) with cuBLASLt decode from B=32 and packed prefill.
 #
-# L4 stream bench (tts_bench chatterbox set, voice ryan):
-#   c1  2.98 audio s/s (RTF 0.334, TTFA 59.1 ms, 0 gaps, 0 stalls)
-#   c4  9.15 audio s/s (RTF 0.428, TTFA 101.2 ms, 0 stalls)
-#   c8  14.89 audio s/s (RTF 0.497, TTFA 131.3 ms, 0 stalls)
-#   c16 21.99 audio s/s (RTF 0.656, TTFA 230.0 ms)
-#   c32 27.03 audio s/s (RTF 1.007, TTFA 326.8 ms)
-#   c64 35.33 audio s/s (0 stalls, 8.56 GiB peak VRAM)
-#   Codec step.b32.f1 52.40 -> 17.36 ms (3.02x), step.b64.f1 102.52 -> 34.60 ms (2.96x).
-#   Whisper CER: median 0.000 at c1 (n=16) and c32 (n=16).
+# L4 stream bench (tts_bench chatterbox set, voice ryan, 4 requests a caller, 12 at c1), audio s/s
+# over the whole run, median TTFA and RTF, clips that fell behind playback. Before: 02a2ef25e.
+#   c1   3.4 (was  3.4)  TTFA  49 ms (was   53)  RTF 0.29  late 0
+#   c4  10.9 (was 10.2)  TTFA  66 ms (was   93)  RTF 0.34  late 0
+#   c8  20.1 (was 16.8)  TTFA  86 ms (was  125)  RTF 0.37  late 0
+#   c16 34.5 (was 25.2)  TTFA 100 ms (was  177)  RTF 0.42  late 0
+#   c32 48.3 (was 30.2)  TTFA 165 ms (was  290)  RTF 0.54  late 0 of 128 (was 60)
+#   c64 71.2 (was 45.5)  TTFA 794 ms (was 1189)  RTF 0.80  late 19 of 256 (was 252)
+#   The KV admission budget seats 54 streams of 2048 rows: past that, requests queue.
+#   One stream is bound by reading the LM weights, 20.1 of its 21.6 ms a frame.
+#   Codec step.b1.f1 6.63 -> 3.46 ms, step.b16.f1 11.72 -> 7.26 ms, step.b64.f1 35.4 -> 22.4 ms.
+#   Whisper CER, median / mean: 0.000 / 0.034 at c1 (n=16), 0.000 / 0.032 at c32 (n=64),
+#   0.000 / 0.057 over en zh ja es fr de at c16 (n=54); before: 0.034, 0.034, 0.060 mean.
+#   Hindi is not among the model's languages: median CER 0.40 (n=48), 0.48 before.
 #
 #   PYREF=<python with torch + safetensors + transformers> nix develop --command \
 #     python3 scripts/campaign/campaign.py build recipes/infervisor/qwen3-tts-1.7b-customvoice/sm89-l4-tp1.toml --out <fresh dir>
@@ -21,7 +26,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-tts-1.7b-customvoice"
 label = "sm89-l4-tp1"
-plow_git = "8d4b961dea5f7babcd6cd7dde72fac678fc7f484"
+plow_git = "37fd9df3b65ad4d8b037dd08500fdbfe1f0659b6"
 network = "qwen3"
 doc = "docs/runtime/tts.md"
 
@@ -71,6 +76,8 @@ PLOW_MAX_CHUNK = "512"
 PLOW_PF_LADDER_APPEND = "16,32,64,256"
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,24,32,48,64"
 PLOW_EMIT_FISH_CODEC_MAX_ROWS = "256"
+PLOW_EMIT_CODEC_CONV_OBJECT = "0"
+PLOW_EMIT_CODEC_STEP_CAPACITIES = "1:2,2:1,2:2,8:2,2:4,8:4,12:4,24:4,2:8,4:8,8:8,16:8,32:8"
 PLOW_EMIT_DECODE_CUBLASLT = "1"
 PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "32"
 PLOW_EMIT_PREFILL_CUBLASLT = "1"
@@ -103,9 +110,9 @@ cer_median_max = 0.05
 
 [serve]
 extra_args = "--decode-pipeline --max-hold-ms 0"
-env = { PLOW_VMM_LIVE = "1", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_TTS_REALTIME = "0" }
+env = { PLOW_VMM_LIVE = "1", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_TTS_REALTIME = "0", PLOW_TTS_STREAM_STEP_FRAMES = "4" }
 
 [speech_tags]
 version = 1
 waiver = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice controls prosody via the instructions field rather than inline paralinguistic tags"
-evidence = ["hf:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice@0c0e3051f131929182e2c023b9537f8b1c68adfe; L4 Whisper CER 0.000 at c1 (n=16) and c32 (n=16)"]
+evidence = ["hf:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice@0c0e3051f131929182e2c023b9537f8b1c68adfe; L4 Whisper CER 0.000 at c1 (n=16) and c32 (n=64)"]
