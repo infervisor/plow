@@ -18,6 +18,7 @@
 //! driver, toolchain, or clock policy is a different measurement population,
 //! and mixing them is how a tuning database starts lying.
 
+use crate::aws::isa::{NeuronIsa, NEURONCORE_V3, NEURONCORE_V4};
 use crate::spec::{GpuSpec, MmaDtype, Vendor};
 
 /// The instruction-set level a kernel is compiled for.
@@ -64,6 +65,11 @@ pub enum IsaLevel {
     /// x86-64 with AMX-BF16 tiles plus AVX-512 (Sapphire Rapids and later): the CPU engine's
     /// amx tier. Reference: `docs/bringup/isa/x86-avx512-amx.md`.
     Amx,
+    /// AWS Trainium2 (NeuronCore-v3). Programs are NEFFs compiled ahead of time by the Neuron
+    /// compiler; the level is its target name. Reference: `docs/bringup/isa/trn2.md`.
+    Trn2,
+    /// AWS Trainium3 (NeuronCore-v4). Reference: `docs/bringup/isa/trn3.md`.
+    Trn3,
     /// Portable scalar reference. Always available; never fast.
     CpuRef,
 }
@@ -82,6 +88,8 @@ impl IsaLevel {
             IsaLevel::Metal3 => "metal3",
             IsaLevel::Avx512 => "avx512",
             IsaLevel::Amx => "amx",
+            IsaLevel::Trn2 => "trn2",
+            IsaLevel::Trn3 => "trn3",
             IsaLevel::CpuRef => "cpu",
         }
     }
@@ -108,10 +116,30 @@ impl IsaLevel {
             IsaLevel::Metal3,
             IsaLevel::Avx512,
             IsaLevel::Amx,
+            IsaLevel::Trn2,
+            IsaLevel::Trn3,
             IsaLevel::CpuRef,
         ]
         .into_iter()
         .find(|l| l.arch_flag().eq_ignore_ascii_case(base))
+    }
+
+    /// Kernel-author reference for this level, relative to `docs/bringup/isa/`. `None` where none
+    /// is written yet: a neighbouring level's file describes other instructions.
+    pub fn reference(self) -> Option<&'static str> {
+        Some(match self {
+            IsaLevel::Sm89 => "sm89.md",
+            IsaLevel::Sm90a => "sm90a.md",
+            IsaLevel::Sm100a => return None,
+            IsaLevel::Sm120a => "sm120.md",
+            IsaLevel::Gfx942 => "gfx942.md",
+            IsaLevel::Gfx950 => "gfx950.md",
+            IsaLevel::Gfx1201 => "gfx1201.md",
+            IsaLevel::Metal3 => "apple-gpu.md",
+            IsaLevel::Avx512 | IsaLevel::Amx | IsaLevel::CpuRef => "x86-avx512-amx.md",
+            IsaLevel::Trn2 => "trn2.md",
+            IsaLevel::Trn3 => "trn3.md",
+        })
     }
 
     /// Levels the plowrt CPU engine executes (host ISAs, no device object).
@@ -127,6 +155,7 @@ impl IsaLevel {
             IsaLevel::Gfx942 | IsaLevel::Gfx950 | IsaLevel::Gfx1201 => Vendor::Amd,
             IsaLevel::Metal3 => Vendor::Apple,
             IsaLevel::Avx512 | IsaLevel::Amx => Vendor::Intel,
+            IsaLevel::Trn2 | IsaLevel::Trn3 => Vendor::Aws,
             // The CPU reference has no vendor in the GPU sense; it is reported as
             // NVIDIA, the packet format it interprets. Callers should branch on
             // `IsaLevel`, which is why this is the one lossy mapping.
@@ -149,6 +178,8 @@ impl IsaLevel {
             (Vendor::Apple, (3, _) | (4, _)) => IsaLevel::Metal3,
             (Vendor::Intel, (major, _)) if major >= 4 => IsaLevel::Amx,
             (Vendor::Intel, _) => IsaLevel::Avx512,
+            (Vendor::Aws, (3, _)) => IsaLevel::Trn2,
+            (Vendor::Aws, (4, _)) => IsaLevel::Trn3,
             _ => return None,
         })
     }
@@ -340,6 +371,35 @@ impl IsaLevel {
                 warp_lanes: 16,
                 mma_dtypes: &[MmaDtype::Fp16, MmaDtype::Bf16, MmaDtype::Int8],
             },
+            // None of the GPU instruction families below; what a NeuronCore runs is in
+            // [`IsaLevel::neuron`].
+            IsaLevel::Trn2 => IsaCaps {
+                mma_sync: false,
+                wgmma: false,
+                tcgen05: false,
+                tmem: false,
+                tma: false,
+                dsm_cluster: false,
+                mfma: false,
+                block_scale_mma: false,
+                mx_scale_cvt: false,
+                warp_lanes: 128,
+                mma_dtypes: &[MmaDtype::Fp16, MmaDtype::Bf16, MmaDtype::Fp8],
+            },
+            // `nc_matmul_mx` takes each operand's MX scales as two more inputs.
+            IsaLevel::Trn3 => IsaCaps {
+                mma_sync: false,
+                wgmma: false,
+                tcgen05: false,
+                tmem: false,
+                tma: false,
+                dsm_cluster: false,
+                mfma: false,
+                block_scale_mma: true,
+                mx_scale_cvt: false,
+                warp_lanes: 128,
+                mma_dtypes: &[MmaDtype::Fp16, MmaDtype::Bf16, MmaDtype::Fp8, MmaDtype::Fp4],
+            },
             IsaLevel::CpuRef => IsaCaps {
                 mma_sync: false,
                 wgmma: false,
@@ -404,6 +464,15 @@ impl IsaLevel {
             },
             _ => return None,
         })
+    }
+
+    /// The NeuronCore instruction set, or `None` off Trainium.
+    pub fn neuron(self) -> Option<&'static NeuronIsa> {
+        match self {
+            IsaLevel::Trn2 => Some(&NEURONCORE_V3),
+            IsaLevel::Trn3 => Some(&NEURONCORE_V4),
+            _ => None,
+        }
     }
 }
 
@@ -691,6 +760,7 @@ impl HardwareFingerprint {
             Vendor::Amd => "amd",
             Vendor::Apple => "apple",
             Vendor::Intel => "intel",
+            Vendor::Aws => "aws",
         };
         let sku: String = self
             .sku
@@ -854,7 +924,27 @@ mod tests {
         }
     }
 
-    /// In-MMA block scaling is a tcgen05 feature. Measured, not assumed:
+    /// An agent picks the file by `$ISA`, so each one must exist and be listed in the index.
+    #[test]
+    fn every_registered_isa_reference_exists_and_is_indexed() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/bringup/isa");
+        let index = std::fs::read_to_string(dir.join("README.md")).unwrap();
+        for spec in registry::ALL {
+            let isa = IsaLevel::from_spec(spec).unwrap();
+            let Some(file) = isa.reference() else {
+                assert_eq!(isa, IsaLevel::Sm100a, "{}: no ISA reference", spec.name);
+                continue;
+            };
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            assert!(index.contains(&format!("({file})")), "{file} not in README");
+            assert!(
+                text.contains(isa.arch_flag()),
+                "{file} is not about {isa:?}"
+            );
+        }
+    }
+
+    /// In-MMA block scaling is a tcgen05 feature (on Trainium3, `nc_matmul_mx`). Measured on NVIDIA:
     /// `runtime/nvidia/experiments/mxfp8_probe.cu` records ptxas rejecting
     /// `.kind::mxf8f6f4` / `.block_scale` on sm_120 outright, so consumer
     /// Blackwell must software-dequant the UE8M0 scale.
@@ -871,12 +961,14 @@ mod tests {
             IsaLevel::Metal3,
             IsaLevel::Avx512,
             IsaLevel::Amx,
+            IsaLevel::Trn2,
+            IsaLevel::Trn3,
             IsaLevel::CpuRef,
         ] {
             assert_eq!(
                 lvl.caps().block_scale_mma,
-                lvl.caps().tcgen05,
-                "{lvl:?}: in-MMA block scale is a tcgen05 feature"
+                lvl.caps().tcgen05 || lvl == IsaLevel::Trn3,
+                "{lvl:?}: in-MMA block scale is a tcgen05 or nc_matmul_mx feature"
             );
         }
         assert!(IsaLevel::Sm100a.caps().block_scale_mma);
@@ -952,6 +1044,8 @@ mod tests {
             IsaLevel::Metal3,
             IsaLevel::Avx512,
             IsaLevel::Amx,
+            IsaLevel::Trn2,
+            IsaLevel::Trn3,
             IsaLevel::CpuRef,
         ] {
             assert_eq!(IsaLevel::from_arch_flag(level.arch_flag()), Some(level));

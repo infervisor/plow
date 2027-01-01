@@ -23,7 +23,10 @@ pub use dtype_cost::{to_mma_dtype, CostParams};
 pub use hwspec::MmaDtype;
 pub use mma::MmaShape;
 pub use optile::{AttnShape, FlashTile, RowShape, RowTile};
-pub use roofline::{BoundKind, DecodeRoofline, ModelSpec, PrefillRoofline, RooflineModel};
+pub use roofline::{
+    BoundKind, CeilingError, ComputePeak, DecodeRoofline, ModelSpec, PeakSource, PrefillRoofline,
+    RooflineModel,
+};
 pub use sram::{SramModel, SramPolicy};
 pub use tile::{GemmShape, TileShape};
 pub use unit::{MemoryModel, Region, Soc, Unit, UnitId, UnitKind};
@@ -70,6 +73,8 @@ pub fn kernel_reservation_bytes(arch: Arch) -> u64 {
         Arch::AppleM3 | Arch::AppleM4 => 2 * 1024,
         // CPU core: the L2 budget holds operand tiles only; no barrier/descriptor carve-out.
         Arch::GraniteRapids => 0,
+        // NeuronCore: `shared_mem` already excludes the bytes each SBUF partition reserves.
+        Arch::NeuronCoreV3 | Arch::NeuronCoreV4 => 0,
     }
 }
 
@@ -562,6 +567,76 @@ mod tests {
         // Larger row blocks are preferred (fewer launches).
         let (tile, _) = cm.best_row_tile(ew, SramPolicy::Stream).unwrap();
         assert_eq!(tile.br, 256);
+    }
+
+    /// Two double-buffered BF16 operands of 256 x 14336 fill 28 MiB, which Trainium2 has but does
+    /// not let a kernel allocate.
+    #[test]
+    fn trainium_staging_excludes_the_reserved_sbuf() {
+        let row = |feat| RowShape {
+            rows: 256,
+            feat,
+            operands: 2,
+            reduce: false,
+        };
+        for (name, sbuf_mib, feat) in [("trn2", 28, 14336), ("trn3", 32, 16384)] {
+            let cm = CostModel::new(hwspec::registry::lookup(name).unwrap(), DEFAULT_PAGE_BYTES);
+            let tile = RowTile { br: 256 };
+            let bytes = tile.working_set_bytes(row(feat), cm.elem_bytes, cm.buffering);
+            assert_eq!(bytes, sbuf_mib << 20);
+            let fits = cm.row_candidates(row(feat), SramPolicy::Filter);
+            assert!(!fits.contains(&tile), "{name}");
+            assert!(fits.contains(&RowTile { br: 128 }), "{name}");
+        }
+    }
+
+    /// Trainium3 streams up to 4096 columns in one matmul; its PSUM still bounds rows x columns.
+    #[test]
+    fn trainium3_enumerates_its_wider_matmuls() {
+        let widths = |name: &str, n: i64| {
+            let cm = CostModel::new(hwspec::registry::lookup(name).unwrap(), DEFAULT_PAGE_BYTES);
+            let g = GemmShape {
+                m: 4096,
+                n,
+                k: 4096,
+            };
+            let tiles = cm.candidates(g, SramPolicy::Filter);
+            let attn = AttnShape {
+                seq_q: 4096,
+                seq_kv: n,
+                heads: 8,
+                kv_heads: 8,
+                head_dim: 128,
+                causal: true,
+                sliding_window: 0,
+            };
+            let flash = cm.flash_candidates(attn, SramPolicy::Filter);
+            for (rows, cols) in tiles
+                .iter()
+                .map(|t| (t.bm, t.bn))
+                .chain(flash.iter().map(|t| (t.bq, t.bkv)))
+            {
+                assert!(
+                    mma::accumulator_fits(cm.spec.arch, rows, cols),
+                    "{name} {rows}x{cols}"
+                );
+            }
+            let mut bn: Vec<i64> = tiles.iter().map(|t| t.bn).collect();
+            let mut bkv: Vec<i64> = flash.iter().map(|t| t.bkv).collect();
+            bn.sort_unstable();
+            bn.dedup();
+            bkv.sort_unstable();
+            bkv.dedup();
+            assert_eq!(bn, bkv, "{name} N={n}");
+            bn
+        };
+        assert_eq!(widths("trn2", 4096), [512]);
+        assert_eq!(widths("trn3", 4096), [512, 1024, 2048, 4096]);
+        assert_eq!(widths("trn3", 1024), [512, 1024]);
+        assert!(!mma::accumulator_fits(Arch::NeuronCoreV4, 256, 4096));
+        // A wider instruction is a limit, not the unit work is split in.
+        assert_eq!(mma::n_granularity(Arch::NeuronCoreV4), 512);
+        assert_eq!(mma::n_granularity(Arch::Hopper), 256);
     }
 
     #[test]

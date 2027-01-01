@@ -12,6 +12,8 @@ Supported hardware targets:
   - AMD MI300X (gfx942)
   - AMD MI325X (gfx942)
   - AMD MI350X (gfx950)
+  - AWS Trainium2 (trn2), Trainium3 (trn3): published peaks, not calibrated; trn3 plain FP8 is
+    an estimate and is labelled so
 
 Usage:
   python3 scripts/campaign/roofline.py --recipe scripts/campaign/recipes/gemma4-12b.h100.bf16-plain.toml
@@ -32,7 +34,7 @@ except ModuleNotFoundError:  # Apple dev box ships 3.9; the --recipe path needs 
         import tomli as tomllib  # type: ignore
     except ModuleNotFoundError:
         tomllib = None  # type: ignore
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -49,6 +51,11 @@ class HardwareSpec:
     bf16_tflops_dense: float
     fp8_tflops_dense: float
     fp16_tflops_dense: float
+    # Every precision the matrix engine multiplies, by exact name. Anything else is an error. None
+    # keeps the fp8/fp16/bf16 rates above for any precision string.
+    precision_tflops: Optional[Dict[str, float]] = None
+    # Precisions whose peak nobody published or measured.
+    estimated_precisions: Tuple[str, ...] = ()
 
     @property
     def bandwidth_for_bound_gbps(self) -> float:
@@ -57,11 +64,19 @@ class HardwareSpec:
 
     def peak_tflops(self, precision: str) -> float:
         p = precision.lower()
+        if self.precision_tflops is not None:
+            if p not in self.precision_tflops:
+                raise ValueError(f"{self.name} has no {precision} matrix multiply; "
+                                 f"supported: {', '.join(self.precision_tflops)}")
+            return self.precision_tflops[p]
         if "fp8" in p:
             return self.fp8_tflops_dense
         if "fp16" in p:
             return self.fp16_tflops_dense
         return self.bf16_tflops_dense
+
+    def peak_note(self, precision: str) -> str:
+        return ", ESTIMATE: no published figure" if precision.lower() in self.estimated_precisions else ""
 
     def ridge_point(self, precision: str) -> float:
         """Arithmetic intensity ridge point (FLOP/byte) where compute bound meets memory bound."""
@@ -231,6 +246,35 @@ HARDWARE_REGISTRY: Dict[str, HardwareSpec] = {
         bf16_tflops_dense=4.3,
         fp8_tflops_dense=4.3,
         fp16_tflops_dense=4.3,
+    ),
+    # AWS Trainium: chip-page peaks, per chip (8 NeuronCores). Nothing is calibrated; the sources
+    # are under "Roofline numbers" in docs/bringup/isa/trn2.md and trn3.md.
+    "trn2": HardwareSpec(
+        name="Trainium2",
+        arch="trn2",
+        vendor="aws",
+        sm_or_cu_count=8,
+        clock_boost_mhz=2400.0,
+        bandwidth_datasheet_gbps=2900.0,
+        bandwidth_measured_gbps=None,
+        bf16_tflops_dense=667.0,
+        fp8_tflops_dense=1299.0,
+        fp16_tflops_dense=667.0,
+        precision_tflops={"bf16": 667.0, "fp16": 667.0, "fp8": 1299.0},
+    ),
+    "trn3": HardwareSpec(
+        name="Trainium3",
+        arch="trn3",
+        vendor="aws",
+        sm_or_cu_count=8,
+        clock_boost_mhz=2400.0,
+        bandwidth_datasheet_gbps=4900.0,
+        bandwidth_measured_gbps=None,
+        bf16_tflops_dense=671.0,
+        fp8_tflops_dense=1258.0,  # Trainium2's FP8 width x clock: AWS states no trn3 rate
+        fp16_tflops_dense=671.0,
+        precision_tflops={"bf16": 671.0, "fp16": 671.0, "fp8": 1258.0, "mxfp8": 2517.0, "mxfp4": 2517.0},
+        estimated_precisions=("fp8",),
     ),
 }
 
@@ -707,7 +751,7 @@ def generate_roofline_report(
     out.append(f"Target GPU  : {gpu.name} ({gpu.arch})")
     out.append(f"Memory BW   : {gpu.bandwidth_for_bound_gbps:.1f} GB/s " +
                (f"(measured read; datasheet={gpu.bandwidth_datasheet_gbps:.0f} GB/s)" if gpu.bandwidth_measured_gbps else "(datasheet peak)"))
-    out.append(f"Peak Compute: {gpu.peak_tflops(model.precision):.1f} TFLOP/s ({model.precision.upper()} dense)")
+    out.append(f"Peak Compute: {gpu.peak_tflops(model.precision):.1f} TFLOP/s ({model.precision.upper()} dense{gpu.peak_note(model.precision)})")
     out.append(f"Ridge Point : {gpu.ridge_point(model.precision):.1f} FLOP/byte")
     out.append(f"Model       : {model.name} ({model.active_params/1e9:.1f}B params, {model.weight_bytes/1e9:.2f} GB weights)")
     out.append("")
@@ -755,7 +799,7 @@ def main() -> None:
     ap.add_argument("--results", help="Path to results.csv")
     ap.add_argument("--gpu", default="H100 SXM5", help="GPU name or arch")
     ap.add_argument("--model", default="gemma4-12b", help="Model slug or name")
-    ap.add_argument("--precision", default="bf16", help="Precision (bf16, fp8, fp16)")
+    ap.add_argument("--precision", default="bf16", help="Precision (bf16, fp8, fp16; Trainium3 also mxfp8, mxfp4)")
     args = ap.parse_args()
 
     if args.recipe:
@@ -770,11 +814,11 @@ def main() -> None:
             num_heads=32,
             num_kv_heads=8,
             head_dim=128,
-            precision=args.precision,
         ))
+        model = replace(model, precision=args.precision)
         print(f"=== Theoretical Roofline: {model.name} on {gpu.name} ({model.precision.upper()}) ===")
         print(f"Memory Bandwidth: {gpu.bandwidth_for_bound_gbps:.1f} GB/s")
-        print(f"Compute Peak    : {gpu.peak_tflops(model.precision):.1f} TFLOP/s")
+        print(f"Compute Peak    : {gpu.peak_tflops(model.precision):.1f} TFLOP/s{gpu.peak_note(model.precision)}")
         print(f"Ridge Point     : {gpu.ridge_point(model.precision):.1f} FLOP/byte\n")
         print(f"{'in':>5} {'C':>2} | {'TTFT Floor':>10} {'Pf AI':>8} {'Limiter':<8} | {'TPOT Floor':>10} {'Limiter':<8}")
         print("-" * 65)

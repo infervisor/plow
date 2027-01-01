@@ -59,7 +59,6 @@ pub fn candidates(
     let mma_m = mma::mma_m(arch);
     let mma_k = mma::mma_k(arch);
     let bk_preferred = mma_k * 4; // e.g. 64 on Hopper (4×16)
-    let max_n = mma::max_n(arch);
 
     // BK: prefer the larger block (fewer mainloop iterations), fall back to
     // the minimum MMA-K granularity when K is not aligned to the larger one.
@@ -92,11 +91,7 @@ pub fn candidates(
     let bn_opts: Vec<i64> = if arch == Arch::CdnaV4 {
         vec![64, 128, 256]
     } else {
-        mma::shapes_for(arch)
-            .iter()
-            .map(|s| s.n as i64)
-            .filter(|&n| n >= max_n / 2)
-            .collect()
+        mma::n_options(arch)
     };
 
     // Split-K factors: only when M is small (one BM row-block ⇒ few output
@@ -115,7 +110,7 @@ pub fn candidates(
     for &bm in &bm_opts {
         for &bn in &bn_opts {
             // Divisibility along N (M/K remainder is handled by masking).
-            if g.n % bn != 0 {
+            if g.n % bn != 0 || !mma::accumulator_fits(arch, bm, bn) {
                 continue;
             }
             for &split_k in &split_opts {

@@ -1152,6 +1152,11 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Err(e) = refuse_target_without_codegen(&cli.gpu, &cli.arch) {
+        error!(error = %e, "compile refused");
+        return ExitCode::FAILURE;
+    }
+
     if matches!(cli.emit(), EmitKind::Devblob | EmitKind::DevblobCubin) {
         info!(gpu = %cli.gpu, "devblob emit started");
         return match run_devblob(&cli) {
@@ -1176,6 +1181,21 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Trainium is described in `hwspec` but has no code generator. An emit would otherwise take the
+/// NVIDIA opcode arm, which is what devgen selects for any vendor it does not name.
+fn refuse_target_without_codegen(gpu: &str, arch: &str) -> Result<(), String> {
+    let aws = hwspec::registry::lookup(gpu).is_some_and(|s| s.vendor == hwspec::Vendor::Aws)
+        || hwspec::IsaLevel::from_arch_flag(arch)
+            .is_some_and(|l| l.vendor() == hwspec::Vendor::Aws);
+    if aws {
+        return Err(format!(
+            "no Trainium code generator yet (--gpu {gpu} --arch {arch}); only the hardware \
+             description exists"
+        ));
+    }
+    Ok(())
 }
 
 fn fusion_coverage_hook(
@@ -3441,6 +3461,17 @@ fn print_gpu_list() {
         } else {
             println!("  {:30} aliases: {}", spec.name, aliases.join(", "));
         }
+        if let Some(isa) = hwspec::IsaLevel::from_spec(spec) {
+            println!(
+                "  {:30} {} --arch {}, {} units, ISA reference: {}",
+                "",
+                format!("{:?}", isa.vendor()).to_lowercase(),
+                isa.arch_flag(),
+                spec.sm_count,
+                isa.reference()
+                    .map_or("none".into(), |f| format!("docs/bringup/isa/{f}"))
+            );
+        }
     }
 }
 
@@ -4075,6 +4106,26 @@ mod cli_tests {
     }
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn trainium_emits_are_refused_by_gpu_and_by_arch() {
+        for (gpu, arch) in [
+            ("trn2", "sm_120a"),
+            ("Trainium3", "sm_120a"),
+            ("h100", "trn2"),
+        ] {
+            assert!(
+                refuse_target_without_codegen(gpu, arch).is_err(),
+                "{gpu} {arch}"
+            );
+        }
+        for (gpu, arch) in [("h100", "sm_90a"), ("mi350x", "gfx950"), ("xeon6", "amx")] {
+            assert!(
+                refuse_target_without_codegen(gpu, arch).is_ok(),
+                "{gpu} {arch}"
+            );
+        }
+    }
 
     #[test]
     fn emit_rewrite_falls_back_by_default_and_refuses_only_when_explicit() {

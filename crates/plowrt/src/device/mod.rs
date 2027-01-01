@@ -248,6 +248,7 @@ pub fn vendor_tag(v: Vendor) -> &'static str {
         Vendor::Amd => "amd",
         Vendor::Apple => "apple",
         Vendor::Intel => "cpu",
+        Vendor::Aws => "trn",
     }
 }
 

@@ -473,6 +473,8 @@ def ceilings(a, hw):
     else:
         bw, tf, f8 = hw.bandwidth_for_bound_gbps, hw.bf16_tflops_dense, hw.fp8_tflops_dense
         source = f"registry {hw.name}, NOT calibrated"
+        if not a.fp8_tflops:
+            source += hw.peak_note("fp8").replace("ESTIMATE", "FP8 is an ESTIMATE")
     if a.bw or a.tflops or a.fp8_tflops:
         source += " + explicit overrides"
     return a.bw or bw, a.tflops or tf, a.fp8_tflops or f8, source

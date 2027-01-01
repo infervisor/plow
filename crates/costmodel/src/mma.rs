@@ -3,6 +3,7 @@
 //! These are the hardware MMA tiles the tensor cores / MFMA units accept; the
 //! tile-shape candidates ([`crate::tile`]) are built up from them.
 
+use hwspec::aws::isa::{NEURONCORE_V3, NEURONCORE_V4};
 use hwspec::Arch;
 
 /// One matrix-multiply-accumulate instruction shape `C[m,n] += A[m,k]·B[k,n]`.
@@ -142,10 +143,29 @@ const AMX: &[MmaShape] = &[MmaShape {
     k: 32,
 }];
 
+/// NeuronCore `nc_matmul` (bf16/f16): a stationary tile of 128 columns against a moving tile.
+const fn nc_matmul(n: u32) -> MmaShape {
+    MmaShape { m: 128, n, k: 128 }
+}
+
+/// Trainium2: results stay in one PSUM bank.
+const NEURONCORE3: &[MmaShape] = &[nc_matmul(NEURONCORE_V3.moving_fmax)];
+
+/// Trainium3: fp32 results may span all eight banks (bf16 ones reach 8192, which this model does not
+/// price). Any N up to the limit is legal; these are whole numbers of banks.
+const NEURONCORE4: &[MmaShape] = &[
+    nc_matmul(512),
+    nc_matmul(1024),
+    nc_matmul(2048),
+    nc_matmul(NEURONCORE_V4.moving_fmax),
+];
+
 pub fn shapes_for(arch: Arch) -> &'static [MmaShape] {
     match arch {
         Arch::AppleM3 | Arch::AppleM4 => APPLE,
         Arch::GraniteRapids => AMX,
+        Arch::NeuronCoreV3 => NEURONCORE3,
+        Arch::NeuronCoreV4 => NEURONCORE4,
         Arch::AdaLovelace => &ADA,
         Arch::Hopper => &HOPPER,
         Arch::Blackwell => &BLACKWELL,
@@ -168,4 +188,38 @@ pub fn mma_k(arch: Arch) -> i64 {
 /// Largest MMA `n`.
 pub fn max_n(arch: Arch) -> i64 {
     shapes_for(arch).iter().map(|s| s.n).max().unwrap_or(64) as i64
+}
+
+/// Tile widths worth enumerating: the wide half of the MMA-n family. Trainium3 keeps every width,
+/// since a matmul's time and PSUM footprint both grow with N.
+pub fn n_options(arch: Arch) -> Vec<i64> {
+    let floor = match arch {
+        Arch::NeuronCoreV4 => 0,
+        _ => max_n(arch) / 2,
+    };
+    shapes_for(arch)
+        .iter()
+        .map(|s| s.n as i64)
+        .filter(|&n| n >= floor)
+        .collect()
+}
+
+/// Unit in which N is split across devices: the widest MMA, except on Trainium3, where that is a
+/// limit and one PSUM bank is the natural step.
+pub fn n_granularity(arch: Arch) -> i64 {
+    match arch {
+        Arch::NeuronCoreV4 => i64::from(NEURONCORE_V3.moving_fmax),
+        _ => max_n(arch),
+    }
+}
+
+/// Whether `rows` x `cols` fp32 results fit the NeuronCore's PSUM, the only matmul destination.
+/// Always true elsewhere: registers and TMEM are checked where they are modelled.
+pub fn accumulator_fits(arch: Arch, rows: i64, cols: i64) -> bool {
+    let psum = match arch {
+        Arch::NeuronCoreV3 => NEURONCORE_V3.psum.0,
+        Arch::NeuronCoreV4 => NEURONCORE_V4.psum.0,
+        _ => return true,
+    };
+    (rows * cols) as u64 * 4 <= psum
 }
