@@ -35,6 +35,8 @@ the markers is hand-written.
 #   "waiver": "openbmb/VoxCPM2 is trained on plain text without inline paralinguistic control tokens"
 # }
 nix develop --command env \
+  PLOW_EMIT_CODEC_CONV_OBJECT=0 \
+  PLOW_EMIT_DECODE_CUBLASLT=1 \
   PLOW_EMIT_REWRITE=1 \
   PLOW_TTS_CODEC_DIR={out}/prep/audiovae \
   ./target/release/plowc \
