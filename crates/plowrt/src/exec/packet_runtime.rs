@@ -437,6 +437,19 @@ pub trait PacketRuntime: Send {
     fn configure_slot_caches(&mut self, _total_slots: u32, _scratch_slot: u32) -> Result<()> {
         Ok(())
     }
+    /// Configure demand-backed virtual memory for specific slot-indexed cache tensors
+    /// (`[stripes][total_slots][...]`, where `stripes = 1` is slot-outer and `stripes = L` is
+    /// layer-outer). Maps `scratch_slot` (if present) upfront; `None` maps 0 physical pages idle.
+    /// `slab_slots` controls burst growth granularity (`1` = exact single-slot mapping).
+    fn configure_striped_slot_caches(
+        &mut self,
+        _total_slots: u32,
+        _scratch_slot: Option<u32>,
+        _tensors: &[(PacketTensor, u32)],
+        _slab_slots: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Ensure physical backing is mapped for `slot` within `0..total_slots`.
     fn ensure_slot_mapped(&mut self, _slot: u32, _total_slots: u32) -> Result<()> {
         Ok(())
