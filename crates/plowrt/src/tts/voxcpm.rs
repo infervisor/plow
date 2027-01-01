@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use plow_asset::packet_pipeline::PacketPipeline;
 
 use super::api::SpeechSpec;
-use super::voice_prefix::VoicePrefixes;
+use super::voice_prefix::{Clip, VoicePrefixes};
 use crate::exec::packet_runtime::{
     load_packet_runtime_on, PacketAsset, PacketData, PacketRuntime, PacketTensor, PacketWrite,
 };
@@ -70,7 +70,9 @@ pub struct VoxCpmEngine {
 
 struct Job {
     tokens: Vec<u32>,
-    ref_pcm: Option<Vec<f32>>,
+    clip: Option<Clip>,
+    /// The clip's latents, once [`Clips`] has them.
+    latents: Option<Arc<Vec<u8>>>,
     /// True when `ref_text` was provided (continuation cloning); false for controllable cloning.
     continuation: bool,
     cfg_value: f32,
@@ -86,13 +88,129 @@ struct Job {
 impl Job {
     /// The reference clip whose prompt rows other requests can reuse: with a transcript the text
     /// comes first, and nothing before the audio depends on the voice alone.
-    fn voice(&self) -> Option<&[f32]> {
-        self.ref_pcm.as_deref().filter(|_| !self.continuation)
+    fn voice(&self) -> Option<&Clip> {
+        self.clip.as_ref().filter(|_| !self.continuation)
     }
 
     /// Whether it can join a packed text prefill.
     fn packable(&self, voices: &VoicePrefixes) -> bool {
-        self.ref_pcm.is_none() || self.voice().is_some_and(|v| voices.contains(v))
+        self.clip.is_none() || self.voice().is_some_and(|v| voices.contains(v))
+    }
+}
+
+/// Reference clips on their way into prompts. The encoder streams in one slot, so one clip at a
+/// time, and between steps, a few patches at once: a clip takes the GPU for 6 % of its length on an
+/// L4, and in one go every playing stream would wait for it.
+#[derive(Default)]
+struct Clips {
+    waiting: VecDeque<Job>,
+    /// The first waiting job's latents so far; the encoder's state belongs to them.
+    partial: Vec<u8>,
+    /// The latents of recent clips, most recently used last.
+    recent: Vec<([u8; 32], Arc<Vec<u8>>)>,
+}
+
+impl Clips {
+    const RECENT: usize = 8;
+
+    fn recall(&mut self, clip: &Clip) -> Option<Arc<Vec<u8>>> {
+        let i = self.recent.iter().position(|(key, _)| *key == clip.key)?;
+        let hit = self.recent.remove(i);
+        let latents = Arc::clone(&hit.1);
+        self.recent.push(hit);
+        Some(latents)
+    }
+
+    fn keep(&mut self, clip: [u8; 32], latents: Vec<u8>) -> Arc<Vec<u8>> {
+        if self.recent.len() >= Self::RECENT {
+            self.recent.remove(0);
+        }
+        let latents = Arc::new(latents);
+        self.recent.push((clip, Arc::clone(&latents)));
+        latents
+    }
+
+    /// Takes the requests whose clip has yet to be encoded out of `pending`.
+    fn take(&mut self, pending: &mut VecDeque<Job>, voices: &VoicePrefixes) {
+        let mut i = 0;
+        while i < pending.len() {
+            let job = &mut pending[i];
+            if let (None, Some(clip)) = (&job.latents, &job.clip) {
+                let held = job.voice().is_some_and(|v| voices.contains(v));
+                if !held {
+                    let Some(latents) = self.recall(clip) else {
+                        self.waiting.extend(pending.remove(i));
+                        continue;
+                    };
+                    job.latents = Some(latents);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// The latents of a request that left [`Self::take`] with its voice held, and lost it since.
+    fn encode_whole(
+        &mut self,
+        vae_rt: &mut dyn PacketRuntime,
+        vae: &VaeHandles,
+        clip: &Clip,
+        feat_dim: usize,
+    ) -> Result<Arc<Vec<u8>>> {
+        if let Some(latents) = self.recall(clip) {
+            return Ok(latents);
+        }
+        // The waiting clip starts over: this one takes the encoder's state.
+        self.partial.clear();
+        let mut latents = Vec::new();
+        while !encode_patch(vae_rt, vae, &clip.pcm, feat_dim, &mut latents)? {}
+        Ok(self.keep(clip.key, latents))
+    }
+
+    /// Encodes for about `budget`, one patch at least, and gives the requests whose clip is done
+    /// back to the head of `pending`.
+    fn run(
+        &mut self,
+        vae_rt: &mut dyn PacketRuntime,
+        vae: &VaeHandles,
+        feat_dim: usize,
+        budget: Duration,
+        pending: &mut VecDeque<Job>,
+    ) {
+        let start = Instant::now();
+        while let Some(job) = self.waiting.front() {
+            if job.out.is_closed() {
+                self.waiting.pop_front();
+                self.partial.clear();
+                continue;
+            }
+            let clip = job.clip.as_ref().expect("only jobs with a clip wait");
+            match encode_patch(vae_rt, vae, &clip.pcm, feat_dim, &mut self.partial) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let key = clip.key;
+                    let latents = std::mem::take(&mut self.partial);
+                    let latents = self.keep(key, latents);
+                    // Others may have asked for the same clip meanwhile.
+                    for at in (0..self.waiting.len()).rev() {
+                        if self.waiting[at].clip.as_ref().is_some_and(|c| c.key == key) {
+                            if let Some(mut job) = self.waiting.remove(at) {
+                                job.latents = Some(Arc::clone(&latents));
+                                pending.push_front(job);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = job.out.send(Err(e.to_string()));
+                    self.waiting.pop_front();
+                    self.partial.clear();
+                }
+            }
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
     }
 }
 
@@ -513,6 +631,15 @@ fn patch_limit(text_len: usize, min_len: usize, max_len: usize, available: usize
     (text_len * 6 + 10).max(min_len).min(max_len).min(available)
 }
 
+struct Prompt {
+    tokens: Vec<u32>,
+    target_text_len: usize,
+    /// Speaks on from the clip, whose transcript leads `tokens`.
+    continuation: bool,
+    /// KV rows, the clip's included.
+    rows: usize,
+}
+
 impl super::serving::PacketSpeech for VoxCpmEngine {
     fn spec(&self) -> &SpeechSpec {
         &self.spec
@@ -528,6 +655,16 @@ impl super::serving::PacketSpeech for VoxCpmEngine {
 
     fn segment_chars(&self) -> usize {
         400
+    }
+
+    fn fits(&self, text: &str, checked: &super::api::Checked, reference: Option<&[f32]>) -> bool {
+        self.prompt(
+            text,
+            checked.instructions.as_deref(),
+            reference.map(<[f32]>::len),
+            checked.ref_text.as_deref(),
+        )
+        .is_ok()
     }
 
     fn synthesize(
@@ -1055,39 +1192,31 @@ impl VoxCpmEngine {
         }
     }
 
-    /// Submit one text utterance (with optional Voice Design `instructions` and/or Voice Cloning
-    /// `ref_pcm` + optional `ref_text`) and receive 48 kHz mono f32 PCM chunks (160 ms each).
-    pub fn submit(
+    /// The prompt of one utterance, or why it does not fit the packet's prefill programs.
+    fn prompt(
         &self,
-        req: VoxCpmRequest,
-    ) -> std::result::Result<
-        tokio::sync::mpsc::UnboundedReceiver<std::result::Result<Vec<f32>, String>>,
-        String,
-    > {
-        if self.is_dead() {
-            return Err("voxcpm2 engine stopped".into());
-        }
+        text: &str,
+        instructions: Option<&str>,
+        clip_samples: Option<usize>,
+        ref_text: Option<&str>,
+    ) -> std::result::Result<Prompt, String> {
         // Official VoxCPM2 Voice Design format: "(style description)target text".
-        let target_text = match req.instructions.as_deref().map(str::trim) {
-            Some(inst) if !inst.is_empty() => format!("({inst}){}", req.text),
-            _ => req.text,
+        let target_text = match instructions.map(str::trim) {
+            Some(inst) if !inst.is_empty() => format!("({inst}){text}"),
+            _ => text.to_owned(),
         };
         let target_tokens = self.tokenize(&target_text).map_err(|e| e.to_string())?;
         let target_text_len = target_tokens.len().saturating_sub(1).max(1);
-        let continuation = req.ref_pcm.is_some()
-            && req
-                .ref_text
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty());
+        let continuation = clip_samples.is_some() && ref_text.is_some_and(|t| !t.trim().is_empty());
         let tokens = if continuation {
-            let full = format!("{}{target_text}", req.ref_text.as_deref().unwrap_or(""));
+            let full = format!("{}{target_text}", ref_text.unwrap_or(""));
             self.tokenize(&full).map_err(|e| e.to_string())?
         } else {
             target_tokens
         };
-        let prefill = if let Some(ref pcm) = req.ref_pcm {
+        let rows = if let Some(samples) = clip_samples {
             let patch_samples = self.patch_size * self.enc_frame_samples;
-            let n_patches = pcm.len().div_ceil(patch_samples).max(1);
+            let n_patches = samples.div_ceil(patch_samples).max(1);
             let total_pf = tokens.len() + n_patches + if continuation { 0 } else { 2 };
             if total_pf > self.max_prefill_full_tokens {
                 return Err(format!(
@@ -1106,6 +1235,37 @@ impl VoxCpmEngine {
         } else {
             tokens.len()
         };
+        Ok(Prompt {
+            tokens,
+            target_text_len,
+            continuation,
+            rows,
+        })
+    }
+
+    /// Submit one text utterance (with optional Voice Design `instructions` and/or Voice Cloning
+    /// `ref_pcm` + optional `ref_text`) and receive 48 kHz mono f32 PCM chunks (160 ms each).
+    pub fn submit(
+        &self,
+        req: VoxCpmRequest,
+    ) -> std::result::Result<
+        tokio::sync::mpsc::UnboundedReceiver<std::result::Result<Vec<f32>, String>>,
+        String,
+    > {
+        if self.is_dead() {
+            return Err("voxcpm2 engine stopped".into());
+        }
+        let Prompt {
+            tokens,
+            target_text_len,
+            continuation,
+            rows: prefill,
+        } = self.prompt(
+            &req.text,
+            req.instructions.as_deref(),
+            req.ref_pcm.as_ref().map(Vec::len),
+            req.ref_text.as_deref(),
+        )?;
         let max_len = patch_limit(
             target_text_len,
             req.min_len,
@@ -1136,7 +1296,8 @@ impl VoxCpmEngine {
         self.tx
             .send(Job {
                 tokens,
-                ref_pcm: req.ref_pcm,
+                clip: req.ref_pcm.map(Clip::new),
+                latents: None,
                 continuation,
                 cfg_value,
                 inference_timesteps,
@@ -1279,7 +1440,7 @@ fn worker_loop(
     let mut pf_stage =
         PrefillStage::new(max_pf_toks, max_pk_reqs.max(1), lm_bytes, patch_bf16_bytes);
     let mut sched_cache: BTreeMap<usize, Vec<(Vec<u8>, f32)>> = BTreeMap::new();
-    let mut enc_cache: Vec<(Vec<f32>, Vec<u8>)> = Vec::new();
+    let mut clips = Clips::default();
     let mut kv = Vec::new();
     if lm.pf_packed.is_some() && lm.pf_audio.is_some() {
         for stem in ["kv.base", "kv.res"] {
@@ -1392,7 +1553,7 @@ fn worker_loop(
     loop {
         // Block when completely idle; use a 1 s timeout while VMM pages are still mapped so idle
         // cooldown reclamation returns physical VRAM back to the GPU without needing a new request.
-        if active.is_empty() && pending.is_empty() {
+        if active.is_empty() && pending.is_empty() && clips.waiting.is_empty() {
             if lm.scratch_slot.is_some() && vmm_dirty {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 match rx.recv_timeout(Duration::from_secs(1)) {
@@ -1455,6 +1616,23 @@ fn worker_loop(
             b.declare(Family::Codec, groups.map(|s| s.0));
         }
 
+        clips.take(&mut pending, &voices);
+        if !clips.waiting.is_empty() {
+            let now = Instant::now();
+            let runway_ms = active
+                .iter()
+                .filter_map(|s| s.runway_ms(now, chunk_ms))
+                .reduce(f64::min);
+            let budget = pacer.aside_ms(active.len(), runway_ms);
+            clips.run(
+                vae_rt,
+                vae,
+                lm.feat_dim,
+                Duration::from_secs_f64(budget / 1000.0),
+                &mut pending,
+            );
+        }
+
         let settled = active.len();
         // Admit at most ONE prefill wave per decode step, paced by live playback runway so
         // incoming bursts never stall currently playing audio streams.
@@ -1466,7 +1644,7 @@ fn worker_loop(
                 .reduce(f64::min);
             let has_packed = lm.pf_packed.is_some()
                 && pending[0].packable(&voices)
-                && (pending[0].ref_pcm.is_some()
+                && (pending[0].clip.is_some()
                     || (pending.len() >= 2
                         && pending[1].packable(&voices)
                         && free_slots.len() >= 2));
@@ -1486,7 +1664,7 @@ fn worker_loop(
             if max_admit > 0 {
                 if let Some(pk) = lm.pf_packed.as_ref() {
                     let cap_reqs = max_admit.min(max_pk_reqs);
-                    let cached_voice = pending[0].ref_pcm.is_some();
+                    let cached_voice = pending[0].clip.is_some();
                     if (cached_voice || (cap_reqs >= 2 && pending.len() >= 2))
                         && cap_reqs >= 1
                         && pending[0].packable(&voices)
@@ -1578,7 +1756,7 @@ fn worker_loop(
                                 vae_rt,
                                 vae,
                                 &mut pf_stage,
-                                &mut enc_cache,
+                                &mut clips,
                                 &mut voices,
                                 slot_id,
                                 &job,
@@ -1613,7 +1791,7 @@ fn worker_loop(
                             vae_rt,
                             vae,
                             &mut pf_stage,
-                            &mut enc_cache,
+                            &mut clips,
                             &mut voices,
                             slot_id,
                             &job,
@@ -1646,7 +1824,7 @@ fn worker_loop(
                         vae_rt,
                         vae,
                         &mut pf_stage,
-                        &mut enc_cache,
+                        &mut clips,
                         &mut voices,
                         slot_id,
                         &job,
@@ -1965,6 +2143,7 @@ fn worker_loop(
                     pending.push_back(job);
                 }
                 pending.retain(|j| !j.out.is_closed());
+                clips.take(&mut pending, &voices);
             }
             if ride_cap > 0 && !pending.is_empty() {
                 let min_runway_ms = grp
@@ -2114,14 +2293,14 @@ fn run_prefill_job(
     vae_rt: &mut dyn PacketRuntime,
     vae: &VaeHandles,
     stage: &mut PrefillStage,
-    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
+    clips: &mut Clips,
     voices: &mut VoicePrefixes,
     slot_id: u32,
     job: &Job,
 ) -> Result<ActiveSlot> {
-    if let Some(ref pcm) = job.ref_pcm {
+    if let Some(clip) = &job.clip {
         let slot =
-            run_prefill_with_audio(lm_rt, lm, vae_rt, vae, stage, enc_cache, slot_id, job, pcm)?;
+            run_prefill_with_audio(lm_rt, lm, vae_rt, vae, stage, clips, slot_id, job, clip)?;
         if let Some(voice) = job.voice() {
             let rows = (slot.pos as usize).saturating_sub(job.tokens.len());
             voices.store(lm_rt, voice, slot_id, rows);
@@ -2132,68 +2311,49 @@ fn run_prefill_job(
     }
 }
 
-/// Encode 16 kHz mono reference PCM patch-by-patch via AudioVAE V2 `enc.f4` into BF16 `[N, 4, 64]`.
-fn encode_ref_audio(
+/// Encode the next patch of a 16 kHz mono reference clip via AudioVAE V2 `enc.f4`, after those in
+/// `out`, as BF16 `[4, 64]`; whether it was the last.
+fn encode_patch(
     vae_rt: &mut dyn PacketRuntime,
     vae: &VaeHandles,
-    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
     pcm: &[f32],
     feat_dim: usize,
-) -> Result<Vec<u8>> {
-    if let Some(i) = enc_cache.iter().position(|(k, _)| k.as_slice() == pcm) {
-        let hit = enc_cache.remove(i);
-        let out = hit.1.clone();
-        enc_cache.push(hit);
-        return Ok(out);
-    }
+    out: &mut Vec<u8>,
+) -> Result<bool> {
     let enc = vae.enc.as_ref().ok_or_else(|| {
         RuntimeError::Msg("voxcpm audiovae packet lacks 16 kHz enc.f4 encoder".into())
     })?;
     let patch_samples = vae.patch_size * enc.frame_samples;
-    let n_patches = pcm.len().div_ceil(patch_samples).max(1);
     let patch_elems = vae.patch_size * feat_dim;
+    let patch = out.len() / (patch_elems * 2);
+    let start = (patch * patch_samples).min(pcm.len());
+    let end = (start + patch_samples).min(pcm.len());
     let mut pcm_chunk = vec![0.0f32; patch_samples];
-    let mut lat_f32 = vec![0.0f32; patch_elems];
-    let mut out_bf16 = Vec::with_capacity(n_patches * patch_elems * 2);
-    let slot_arr = [0u32];
-    for p_idx in 0..n_patches {
-        let start = p_idx * patch_samples;
-        let end = (start + patch_samples).min(pcm.len());
-        pcm_chunk.fill(0.0);
-        if start < pcm.len() {
-            pcm_chunk[..end - start].copy_from_slice(&pcm[start..end]);
-        }
-        let pos_arr = [p_idx as u32];
-        vae_rt.step_programs(
-            &[
-                PacketWrite {
-                    tensor: enc.pcm,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&pcm_chunk)),
-                },
-                PacketWrite {
-                    tensor: enc.slot,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&slot_arr)),
-                },
-                PacketWrite {
-                    tensor: enc.pos,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&pos_arr)),
-                },
-            ],
-            &[enc.prog],
-            Some((enc.latent, 0, as_bytes_mut(&mut lat_f32))),
-        )?;
-        for &v in &lat_f32 {
-            out_bf16.extend_from_slice(&f32_to_bf16_le(v));
-        }
-    }
-    if enc_cache.len() >= 8 {
-        enc_cache.remove(0);
-    }
-    enc_cache.push((pcm.to_vec(), out_bf16.clone()));
-    Ok(out_bf16)
+    pcm_chunk[..end - start].copy_from_slice(&pcm[start..end]);
+    let mut latent = vec![0.0f32; patch_elems];
+    vae_rt.step_programs(
+        &[
+            PacketWrite {
+                tensor: enc.pcm,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&pcm_chunk)),
+            },
+            PacketWrite {
+                tensor: enc.slot,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&[0u32])),
+            },
+            PacketWrite {
+                tensor: enc.pos,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&[patch as u32])),
+            },
+        ],
+        &[enc.prog],
+        Some((enc.latent, 0, as_bytes_mut(&mut latent))),
+    )?;
+    out.extend(latent.iter().flat_map(|&v| f32_to_bf16_le(v)));
+    Ok(end == pcm.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2203,17 +2363,20 @@ fn run_prefill_with_audio(
     vae_rt: &mut dyn PacketRuntime,
     vae: &VaeHandles,
     stage: &mut PrefillStage,
-    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
+    clips: &mut Clips,
     slot_id: u32,
     job: &Job,
-    ref_pcm: &[f32],
+    clip: &Clip,
 ) -> Result<ActiveSlot> {
     let t_prefill = Instant::now();
     let pf_audio = lm.pf_audio.as_ref().ok_or_else(|| {
         RuntimeError::Msg("voxcpm2 packet lacks multimodal prefill.t{T} programs".into())
     })?;
     let patch_bf16_bytes = lm.patch_size * lm.feat_dim * 2;
-    let ref_bf16 = encode_ref_audio(vae_rt, vae, enc_cache, ref_pcm, lm.feat_dim)?;
+    let ref_bf16 = match &job.latents {
+        Some(latents) => Arc::clone(latents),
+        None => clips.encode_whole(vae_rt, vae, clip, lm.feat_dim)?,
+    };
     let n_patches = ref_bf16.len() / patch_bf16_bytes;
     let seq_len = if job.continuation {
         job.tokens.len() + n_patches
@@ -2548,6 +2711,26 @@ fn as_bytes_mut<T>(s: &mut [T]) -> &mut [u8] {
 mod tests {
     use super::*;
 
+    fn test_job(tokens: usize) -> Job {
+        // A dropped receiver is a caller who left.
+        let (out, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        Job {
+            tokens: vec![0; tokens],
+            clip: None,
+            latents: None,
+            continuation: false,
+            cfg_value: 2.0,
+            inference_timesteps: 10,
+            seed: 0,
+            min_len: 1,
+            max_len: 10,
+            _ticket: QueueTicket(Default::default()),
+            submitted: Instant::now(),
+            out,
+        }
+    }
+
     #[test]
     fn a_full_queue_refuses_until_a_request_leaves_it() {
         let queued = Arc::new(AtomicUsize::new(0));
@@ -2571,30 +2754,16 @@ mod tests {
 
     #[test]
     fn packed_mapping_stops_at_the_last_eligible_slot() {
-        let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let job = |n| Job {
-            tokens: vec![0; n],
-            ref_pcm: None,
-            continuation: false,
-            cfg_value: 2.0,
-            inference_timesteps: 10,
-            seed: 0,
-            min_len: 1,
-            max_len: 10,
-            _ticket: QueueTicket(Default::default()),
-            submitted: Instant::now(),
-            out: out.clone(),
-        };
-        let mut jobs = VecDeque::from([job(2), job(3), job(4), job(1)]);
+        let mut jobs = VecDeque::from([2, 3, 4, 1].map(test_job));
         let free = BTreeSet::from([0, 3, 7]);
         let target = |jobs: &VecDeque<Job>, cap, budget| {
-            packed_slot_target(jobs, &free, cap, budget, |j| j.ref_pcm.is_none())
+            packed_slot_target(jobs, &free, cap, budget, |j| j.clip.is_none())
         };
         assert_eq!(target(&jobs, 4, 4), None);
         assert_eq!(target(&jobs, 4, 5), Some(3));
         assert_eq!(target(&jobs, 2, 10), Some(3));
         assert_eq!(target(&jobs, 4, 10), Some(7));
-        jobs[2].ref_pcm = Some(vec![0.0]);
+        jobs[2].clip = Some(Clip::new(vec![0.0]));
         assert_eq!(target(&jobs, 4, 10), Some(3));
         // A cached voice joins the wave.
         assert_eq!(packed_slot_target(&jobs, &free, 4, 10, |_| true), Some(7));
@@ -2622,6 +2791,31 @@ mod tests {
         assert_eq!(split_multichar_cjk_token("你"), None);
         assert_eq!(split_multichar_cjk_token("hello"), None);
         assert_eq!(split_multichar_cjk_token("你好!"), None);
+    }
+
+    #[test]
+    fn a_new_clip_waits_and_a_known_one_does_not() {
+        let job = |pcm: Option<f32>| {
+            let mut j = test_job(4);
+            j.clip = pcm.map(|v| Clip::new(vec![v; 8]));
+            j
+        };
+        let voices = VoicePrefixes::new(Vec::new(), 1, 1);
+        let mut clips = Clips::default();
+        let known = Clip::new(vec![0.5; 8]);
+        clips.keep(known.key, vec![7]);
+        let mut pending: VecDeque<Job> =
+            [job(None), job(Some(0.1)), job(Some(0.5)), job(Some(0.2))].into();
+        clips.take(&mut pending, &voices);
+        assert_eq!((pending.len(), clips.waiting.len()), (2, 2));
+        assert_eq!(pending[1].latents.as_deref(), Some(&vec![7]));
+        // Encoded since, and pushed out of the recent clips: the request still has its own.
+        for v in 0..Clips::RECENT {
+            clips.keep(Clip::new(vec![v as f32]).key, Vec::new());
+        }
+        clips.take(&mut pending, &voices);
+        assert_eq!((pending.len(), clips.waiting.len()), (2, 2));
+        assert!(clips.recall(&known).is_none());
     }
 
     #[test]

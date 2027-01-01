@@ -105,6 +105,9 @@ impl StepPacer {
     const PREFILL_GUARD_MS: f64 = 0.0;
     /// What the widest token-batched tail adds to a step (512 rows on an L4: 17 ms), rounded up.
     const RIDE_GUARD_MS: f64 = 25.0;
+    const MIN_ASIDE_MS: f64 = 5.0;
+    /// A new stream's first audio waits for the work too.
+    const MAX_ASIDE_MS: f64 = 40.0;
     const PEAK_RUNWAY_GUARD_MS: f64 = 140.0;
     const PEAK_DEFICIT_HORIZON: f64 = 6.0;
 
@@ -158,6 +161,17 @@ impl StepPacer {
     /// audio instead of drifting into stalls under the power cap.
     fn realtime_ms(&self) -> f64 {
         self.chunk_ms * 0.95
+    }
+
+    /// How long work no playing stream waits for may hold the GPU before the next step of `batch`
+    /// streams: what their runway leaves of it, and never less than [`Self::MIN_ASIDE_MS`], so the
+    /// work ends whatever the load.
+    pub fn aside_ms(&self, batch: usize, runway_ms: Option<f64>) -> f64 {
+        let Some(runway_ms) = runway_ms else {
+            return Self::MAX_ASIDE_MS;
+        };
+        let step_ms = self.predict_step_ms(batch).unwrap_or(self.chunk_ms);
+        (runway_ms - step_ms - Self::RIDE_GUARD_MS).clamp(Self::MIN_ASIDE_MS, Self::MAX_ASIDE_MS)
     }
 
     /// `(requests, rows)` that may join the live streams' own step tail. Their text adds little to
@@ -315,6 +329,20 @@ mod tests {
     ) -> (usize, usize) {
         let ceiling = ceiling(p, active, runway);
         p.plan_admission(active, runway, ceiling, free, head, true)
+    }
+
+    #[test]
+    fn work_aside_takes_what_the_runway_leaves() {
+        let mut p = pacer(true, &[8, 16], &[]);
+        for (batch, ms) in [(8, 45.0), (16, 60.0)] {
+            p.record_step(batch, ms);
+        }
+        assert_eq!(p.aside_ms(8, Some(90.0)), 20.0);
+        assert_eq!(p.aside_ms(16, Some(90.0)), 5.0);
+        // It neither starves nor holds a stream that has yet to start.
+        assert_eq!(p.aside_ms(8, Some(-30.0)), 5.0);
+        assert_eq!(p.aside_ms(8, Some(2_000.0)), 40.0);
+        assert_eq!(p.aside_ms(8, None), 40.0);
     }
 
     #[test]

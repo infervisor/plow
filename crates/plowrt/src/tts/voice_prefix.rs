@@ -7,13 +7,28 @@
 use crate::exec::packet_runtime::{PacketRuntime, PacketTensor};
 use crate::Result;
 
+/// A reference clip's samples and their SHA-256. A driver looks its clips up several times a step,
+/// so the samples are read once, on the request's own thread.
+pub(super) struct Clip {
+    pub pcm: Vec<f32>,
+    pub key: [u8; 32],
+}
+
+impl Clip {
+    pub fn new(pcm: Vec<f32>) -> Self {
+        use sha2::{Digest as _, Sha256};
+        let key = Sha256::digest(bytemuck::cast_slice::<f32, u8>(&pcm)).into();
+        Self { pcm, key }
+    }
+}
+
 struct Prefix {
-    pcm: Vec<f32>,
+    key: [u8; 32],
     state: PacketTensor,
     rows: usize,
 }
 
-/// One entry per voice, keyed by its reference samples, most recently used last.
+/// One entry per voice, keyed by its reference clip, most recently used last.
 pub(super) struct VoicePrefixes {
     kv: Vec<PacketTensor>,
     row_bytes: usize,
@@ -42,12 +57,12 @@ impl VoicePrefixes {
         }
     }
 
-    fn find(&self, pcm: &[f32]) -> Option<usize> {
-        self.entries.iter().position(|e| e.pcm == pcm)
+    fn find(&self, clip: &Clip) -> Option<usize> {
+        self.entries.iter().position(|e| e.key == clip.key)
     }
 
-    pub fn contains(&self, pcm: &[f32]) -> bool {
-        self.find(pcm).is_some()
+    pub fn contains(&self, clip: &Clip) -> bool {
+        self.find(clip).is_some()
     }
 
     fn copy(
@@ -76,10 +91,10 @@ impl VoicePrefixes {
     pub fn restore(
         &mut self,
         rt: &mut dyn PacketRuntime,
-        pcm: &[f32],
+        clip: &Clip,
         slot: u32,
     ) -> Result<Option<u32>> {
-        let Some(i) = self.find(pcm) else {
+        let Some(i) = self.find(clip) else {
             return Ok(None);
         };
         let entry = self.entries.remove(i);
@@ -90,8 +105,8 @@ impl VoicePrefixes {
     }
 
     /// Keeps the first `rows` rows that a full prefill of this voice just wrote in `slot`.
-    pub fn store(&mut self, rt: &mut dyn PacketRuntime, pcm: &[f32], slot: u32, rows: usize) {
-        if self.kv.is_empty() || rows == 0 || rows > Self::MAX_ROWS || self.contains(pcm) {
+    pub fn store(&mut self, rt: &mut dyn PacketRuntime, clip: &Clip, slot: u32, rows: usize) {
+        if self.kv.is_empty() || rows == 0 || rows > Self::MAX_ROWS || self.contains(clip) {
             return;
         }
         // Runtime tensors are never freed: a full cache reuses its oldest entry's.
@@ -110,7 +125,7 @@ impl VoicePrefixes {
             self.entries.remove(0).state
         };
         let entry = Prefix {
-            pcm: pcm.to_vec(),
+            key: clip.key,
             state,
             rows,
         };
