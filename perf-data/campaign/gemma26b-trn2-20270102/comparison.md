@@ -48,8 +48,22 @@ Layers 0 to 4 in one program, each fed by the one before, on 8 cores (host clock
 | BF16 | 32 | 3.04 ms | 0.99995 |
 | BF16, second exchange in two parts | 32 | 2.94 ms | 0.99995 |
 | FP32 | 1 | 2.41 ms | 0.99999 |
+| BF16 in two parts, routed experts only | 1 | 1.18 to 1.26 ms | 0.99999 |
 
-The 1-row program still runs all 128 experts. Not run yet: a global layer, and experts loaded by route.
+With routed experts one layer alone takes 0.42 ms and each further layer about 0.21 ms. Each half of the chip keeps half
+of every expert's hidden features, so the 8 routed experts are 16 pieces, 2 per core. A core reads its own HBM stack at
+365 GB/s and the other stack of its half at 200 to 207; the runtime refuses addresses in the other half.
+
+## KV writes and embedding
+
+| Operation | One core | Check |
+|---|---|---|
+| Append K, V and the V scale, 1 / 32 / 128 rows | 3.3 / 4.4 / 4.9 us | every byte; skipped rows write nothing |
+| Turn a full K block into its transposed FP8 form | 3.5 us | exact |
+| Embedding rows from a row-major table, 1 / 128 rows | 3.4 / 5.9 us | below 1e-7 |
+
+Steps queued back to back read the rows the previous step wrote. None of this is inside the full layer yet, and a global
+layer has not run.
 
 ## What changed a kernel
 
