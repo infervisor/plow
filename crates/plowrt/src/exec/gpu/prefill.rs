@@ -1291,6 +1291,7 @@ impl GpuEngine {
                 let qsa_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_pf());
                 let qsa_idx_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_idx_pf());
                 let qsa_topk_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_topk_pf());
+                let hc_up_mix_pf = moe_lt.as_ref().and_then(|m| m.qwen4_hc_up_mix_pf());
                 let pf_route_align = moe_lt.as_ref().and_then(|m| m.prefill_router);
                 for (seg, insts) in &qwen_light {
                     if light_routes.len() <= *seg {
@@ -1306,6 +1307,7 @@ impl GpuEngine {
                         qsa_pf,
                         qsa_idx_pf,
                         qsa_topk_pf,
+                        hc_up_mix_pf,
                         pf_route_align,
                     ));
                 }
@@ -1979,7 +1981,9 @@ impl GpuEngine {
                 (self.devp[self.t_kvlen].base, &kvlen_bytes),
             ],
         )?;
-        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+        if let (Some(ple), Some(t_ple), Some(stage)) =
+            (self.ple.as_mut(), self.t_ple_emb, self.ple_stage.as_mut())
+        {
             if c0 == 0 {
                 ple.reset_slot(b);
             } else {
@@ -1992,17 +1996,12 @@ impl GpuEngine {
                 ple.restore_slot(b, [prev2, prev1]);
             }
             let ed = ple.table.embed_dim;
-            self.ple_buf.clear();
-            self.ple_buf.resize(tc * ed, 0);
-            ple.gather_slot_seq(b, &prompt[c0..c0 + real], &mut self.ple_buf[..real * ed]);
-            // SAFETY: self.ple_buf lives on self past the stream synchronize below.
-            unsafe {
-                self.be.memcpy_htod_async(
-                    self.devp[t_ple].base,
-                    bytemuck::cast_slice(&self.ple_buf),
-                    &self.stream,
-                )?;
+            let buf = stage.acquire_u16(&self.be, tc * ed)?;
+            ple.gather_slot_seq(b, &prompt[c0..c0 + real], &mut buf[..real * ed]);
+            if real < tc {
+                buf[real * ed..tc * ed].fill(0);
             }
+            stage.upload(&self.be, self.devp[t_ple].base, tc * ed, &self.stream)?;
         }
 
         let (ctr_base, ctr_bytes, mut arg) = {
@@ -4183,31 +4182,20 @@ impl GpuEngine {
                 ]);
                 cur += r.tokens.len();
             }
-            if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            if let (Some(ple), Some(t_ple), Some(stage)) =
+                (self.ple.as_mut(), self.t_ple_emb, self.ple_stage.as_mut())
+            {
                 let ed = ple.table.embed_dim;
-                self.ple_buf.clear();
-                self.ple_buf.resize(tc * ed, 0);
-                let mut pcur = 0usize;
-                for r in reqs {
-                    if r.c0 == 0 {
-                        ple.reset_slot(r.slot);
-                    }
-                    let len = r.tokens.len();
-                    ple.gather_slot_seq(
-                        r.slot,
-                        r.tokens,
-                        &mut self.ple_buf[pcur * ed..(pcur + len) * ed],
-                    );
-                    pcur += len;
+                let buf = stage.acquire_u16(&self.be, tc * ed)?;
+                ple.gather_slot_batch(
+                    reqs.iter().map(|r| (r.slot, r.c0 == 0, r.tokens)),
+                    cur,
+                    &mut buf[..cur * ed],
+                );
+                if cur < tc {
+                    buf[cur * ed..tc * ed].fill(0);
                 }
-                // SAFETY: self.ple_buf lives on self past the synchronize below.
-                unsafe {
-                    self.be.memcpy_htod_async(
-                        self.devp[t_ple].base,
-                        bytemuck::cast_slice(&self.ple_buf),
-                        &self.stream,
-                    )?;
-                }
+                stage.upload(&self.be, self.devp[t_ple].base, tc * ed, &self.stream)?;
             }
             // Trailing pad rows continue the LAST request's positions (legacy
             // pad semantics: garbage KV past a frontier lands in rows that

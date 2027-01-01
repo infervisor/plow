@@ -3564,7 +3564,16 @@ mod tests {
         assert_eq!(inst.i, [512, 2048, 7, 4, 256, 0, 0, 0]);
         assert_eq!(
             inst.t,
-            [1, 2, 6, TENSOR_NONE, 7, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE]
+            [
+                1,
+                2,
+                6,
+                TENSOR_NONE,
+                7,
+                TENSOR_NONE,
+                TENSOR_NONE,
+                TENSOR_NONE
+            ]
         );
     }
 

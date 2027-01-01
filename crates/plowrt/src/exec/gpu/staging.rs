@@ -838,6 +838,61 @@ impl PfStageRing {
     }
 }
 
+/// Pinned host staging buffer for Qwen4 PLE `[T, embed_dim]` BF16 uploads.
+/// Eliminates synchronous pageable bounce copies in `cuMemcpyHtoDAsync` and
+/// guards buffer reuse with an event recorded right after the H2D DMA.
+pub(super) struct PleStage {
+    host: PinnedHost,
+    done: CudaEvent,
+    pending: bool,
+}
+
+impl PleStage {
+    pub(super) fn new(be: &CudaBackend, initial_bytes: usize) -> Result<Self> {
+        let mut host = be.host_alloc_pinned(initial_bytes.max(4096))?;
+        host.as_mut_slice().fill(0);
+        Ok(Self {
+            host,
+            done: be.event_create(false)?,
+            pending: false,
+        })
+    }
+
+    pub(super) fn acquire_u16(&mut self, be: &CudaBackend, elems: usize) -> Result<&mut [u16]> {
+        if self.pending {
+            be.event_synchronize(&self.done)?;
+            self.pending = false;
+        }
+        let need = elems
+            .checked_mul(2)
+            .ok_or_else(|| RuntimeError::Rejected("PLE staging size overflow".into()))?;
+        if self.host.len() < need {
+            let mut host = be.host_alloc_pinned(need.next_power_of_two())?;
+            host.as_mut_slice().fill(0);
+            self.host = host;
+        }
+        let words: &mut [u16] = bytemuck::cast_slice_mut(self.host.as_mut_slice());
+        Ok(&mut words[..elems])
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        be: &CudaBackend,
+        dst: u64,
+        elems: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let bytes = elems * 2;
+        // SAFETY: `self.host` is pinned and stays untouched until `self.done` fires.
+        unsafe {
+            be.memcpy_htod_async(dst, &self.host.as_slice()[..bytes], stream)?;
+        }
+        be.event_record(&self.done, stream)?;
+        self.pending = true;
+        Ok(())
+    }
+}
+
 pub(super) struct PfBatch {
     /// Per-row seq-slot map `i32[max bucket t]` — consumed by the KV-writing
     /// `HeadNormRope` sites (each packed row writes its own slot's ring).

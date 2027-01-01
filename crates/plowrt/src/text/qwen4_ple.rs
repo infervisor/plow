@@ -375,9 +375,10 @@ impl Qwen4PleTable {
             _ => unreachable!(),
         };
 
-        // Warm PLE shard mmaps into host page cache when MemAvailable comfortably exceeds
-        // the table footprint (+8 GiB headroom). Eliminates random NVMe page faults during
-        // batched decode while preserving MADV_RANDOM for lookups.
+        // Warm PLE shard byte ranges into host RAM when MemAvailable comfortably exceeds
+        // the table footprint (+8 GiB headroom). Uses MADV_POPULATE_READ (never MADV_SEQUENTIAL,
+        // which triggers drop-behind page eviction on modern Linux kernels) followed by MADV_RANDOM,
+        // and best-effort mlock when headroom >= 16 GiB so background reclaim cannot evict lookups.
         let elem_bytes = match detected_dtype.as_str() {
             "BF16" => 2usize,
             _ => 1usize,
@@ -386,7 +387,7 @@ impl Qwen4PleTable {
             .saturating_mul(rows_per_shard)
             .saturating_mul(head_dim)
             .saturating_mul(elem_bytes);
-        let warmed_ms = maybe_warm_ple_mmaps(&file_cache, total_ple_bytes);
+        let warm_info = maybe_warm_ple_shards(&shards, head_dim * elem_bytes, total_ple_bytes);
 
         tracing::info!(
             layer = layer_idx,
@@ -394,7 +395,8 @@ impl Qwen4PleTable {
             rows_per_shard,
             dtype = %detected_dtype,
             ple_gib = format_args!("{:.2}", total_ple_bytes as f64 / (1u64 << 30) as f64),
-            warmed_ms = ?warmed_ms,
+            warmed_ms = ?warm_info.map(|(ms, _)| ms),
+            locked_files = warm_info.map_or(0, |(_, locked)| locked),
             "loaded host-resident Qwen4 PLE N-gram table"
         );
 
@@ -483,26 +485,6 @@ impl Qwen4PleTable {
         }
     }
 
-    /// Compute the shifted tokens `(s0, s1, s2)` for position `i` in `history` with exact
-    /// `_shift_right_ignore_eos` semantics, then gather `embed_dim` BF16 values into `out_row`.
-    #[inline]
-    fn gather_one_pos(&self, history: &[i64], seg_start: usize, i: usize, out_row: &mut [u16]) {
-        let eos = self.eos_token_id;
-        let pos_in_seg = i - seg_start;
-        let s0 = history[i];
-        let s1 = if pos_in_seg >= 1 && i >= 1 {
-            history[i - 1]
-        } else {
-            eos
-        };
-        let s2 = if pos_in_seg >= 2 && i >= 2 {
-            history[i - 2]
-        } else {
-            eos
-        };
-        self.gather_from_triplet(s0, s1, s2, out_row);
-    }
-
     /// Zero-allocation single-token gather advancing `ctx` (`[t-2, t-1]`) with exact
     /// `_shift_right_ignore_eos` semantics.
     #[inline]
@@ -526,6 +508,60 @@ impl Qwen4PleTable {
         ctx[1] = s0;
     }
 
+    /// Append shifted `(s0, s1, s2)` triplets for `tokens` into `out` with exact
+    /// `_shift_right_ignore_eos` semantics, advancing `ctx` to the new 2-token tail.
+    fn push_triplets(&self, ctx: &mut [i64; 2], tokens: &[u32], out: &mut Vec<(i64, i64, i64)>) {
+        if tokens.is_empty() {
+            return;
+        }
+        let eos = self.eos_token_id;
+        let mut h0 = ctx[0];
+        let mut h1 = ctx[1];
+        for &tok in tokens {
+            let s0 = tok as i64;
+            let (s1, s2) = if h1 == eos {
+                (eos, eos)
+            } else if h0 == eos {
+                (h1, eos)
+            } else {
+                (h1, h0)
+            };
+            out.push((s0, s1, s2));
+            h0 = h1;
+            h1 = s0;
+        }
+        ctx[0] = h0;
+        ctx[1] = h1;
+    }
+
+    fn gather_triplets(&self, triplets: &[(i64, i64, i64)], out_bf16: &mut [u16]) {
+        assert_eq!(out_bf16.len(), triplets.len() * self.embed_dim);
+        if triplets.is_empty() {
+            return;
+        }
+        let dim = self.embed_dim;
+        if triplets.len() < 32 {
+            for (k, &(s0, s1, s2)) in triplets.iter().enumerate() {
+                self.gather_from_triplet(s0, s1, s2, &mut out_bf16[k * dim..(k + 1) * dim]);
+            }
+            return;
+        }
+        let max_t = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .min(16);
+        let n_threads = (triplets.len() / 16).clamp(2, max_t.max(2));
+        let chunk = triplets.len().div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for (t_chunk, o_chunk) in triplets.chunks(chunk).zip(out_bf16.chunks_mut(chunk * dim)) {
+                s.spawn(move || {
+                    for (k, &(s0, s1, s2)) in t_chunk.iter().enumerate() {
+                        self.gather_from_triplet(s0, s1, s2, &mut o_chunk[k * dim..(k + 1) * dim]);
+                    }
+                });
+            }
+        });
+    }
+
     /// Gather embeddings for a contiguous sequence of tokens given mutable 2-token context `ctx`
     /// (`[t-2, t-1]`, initialized to `[eos, eos]`), advancing `ctx` to the new tail.
     pub fn gather_sequence(&self, ctx: &mut [i64; 2], tokens: &[u32], out_bf16: &mut [u16]) {
@@ -533,72 +569,16 @@ impl Qwen4PleTable {
         if tokens.is_empty() {
             return;
         }
-        let mut history = Vec::with_capacity(2 + tokens.len());
-        history.push(ctx[0]);
-        history.push(ctx[1]);
-        for &tok in tokens {
-            history.push(tok as i64);
-        }
-        let eos = self.eos_token_id;
-        // Track previous_eos strictly before index i (matching `_shift_right_ignore_eos`).
-        let mut prev_eos: isize = -1;
         if tokens.len() < 32 {
-            for i in 0..history.len() {
-                let seg_start = (prev_eos + 1) as usize;
-                if i >= 2 {
-                    let t = i - 2;
-                    self.gather_one_pos(
-                        &history,
-                        seg_start,
-                        i,
-                        &mut out_bf16[t * self.embed_dim..(t + 1) * self.embed_dim],
-                    );
-                }
-                if history[i] == eos {
-                    prev_eos = i as isize;
-                }
-            }
-        } else {
-            let mut triplets = Vec::with_capacity(tokens.len());
-            for i in 0..history.len() {
-                let seg_start = (prev_eos + 1) as usize;
-                if i >= 2 {
-                    let pos_in_seg = i - seg_start;
-                    let s0 = history[i];
-                    let s1 = if pos_in_seg >= 1 { history[i - 1] } else { eos };
-                    let s2 = if pos_in_seg >= 2 { history[i - 2] } else { eos };
-                    triplets.push((s0, s1, s2));
-                }
-                if history[i] == eos {
-                    prev_eos = i as isize;
-                }
-            }
-            let max_t = std::thread::available_parallelism()
-                .map_or(8, |n| n.get())
-                .min(16);
-            let n_threads = (tokens.len() / 16).clamp(2, max_t.max(2));
-            let chunk = tokens.len().div_ceil(n_threads);
             let dim = self.embed_dim;
-            std::thread::scope(|s| {
-                for (t_chunk, o_chunk) in
-                    triplets.chunks(chunk).zip(out_bf16.chunks_mut(chunk * dim))
-                {
-                    s.spawn(move || {
-                        for (k, &(s0, s1, s2)) in t_chunk.iter().enumerate() {
-                            self.gather_from_triplet(
-                                s0,
-                                s1,
-                                s2,
-                                &mut o_chunk[k * dim..(k + 1) * dim],
-                            );
-                        }
-                    });
-                }
-            });
+            for (k, &tok) in tokens.iter().enumerate() {
+                self.gather_one_token(ctx, tok, &mut out_bf16[k * dim..(k + 1) * dim]);
+            }
+            return;
         }
-        let n = history.len();
-        ctx[0] = history[n - 2];
-        ctx[1] = history[n - 1];
+        let mut triplets = Vec::with_capacity(tokens.len());
+        self.push_triplets(ctx, tokens, &mut triplets);
+        self.gather_triplets(&triplets, out_bf16);
     }
 }
 
@@ -633,6 +613,30 @@ impl Qwen4PleState {
     pub fn gather_slot_seq(&mut self, slot: usize, tokens: &[u32], out_bf16: &mut [u16]) {
         self.table
             .gather_sequence(&mut self.ctx[slot], tokens, out_bf16);
+    }
+
+    /// Gather a packed batch of `(slot, reset_at_c0, tokens)` spans in one parallel fan-out.
+    pub fn gather_slot_batch<'a>(
+        &mut self,
+        spans: impl IntoIterator<Item = (usize, bool, &'a [u32])>,
+        total_tokens: usize,
+        out_bf16: &mut [u16],
+    ) {
+        let ed = self.table.embed_dim;
+        assert_eq!(out_bf16.len(), total_tokens * ed);
+        if total_tokens == 0 {
+            return;
+        }
+        let mut triplets = Vec::with_capacity(total_tokens);
+        for (slot, reset, tokens) in spans {
+            if reset {
+                self.reset_slot(slot);
+            }
+            self.table
+                .push_triplets(&mut self.ctx[slot], tokens, &mut triplets);
+        }
+        assert_eq!(triplets.len(), total_tokens);
+        self.table.gather_triplets(&triplets, out_bf16);
     }
 
     /// Gather one decode token for `slot`, advancing `slot`'s 2-token lookback.
@@ -675,21 +679,51 @@ fn mem_available_bytes() -> Option<usize> {
     None
 }
 
-fn maybe_warm_ple_mmaps(
-    file_cache: &HashMap<String, (Arc<Mmap>, SafetensorsHeader)>,
+fn maybe_warm_ple_shards(
+    shards: &[ShardSlice],
+    row_bytes: usize,
     total_ple_bytes: usize,
-) -> Option<u64> {
-    const HEADROOM_BYTES: usize = 8 * 1024 * 1024 * 1024;
+) -> Option<(u64, usize)> {
+    const WARM_HEADROOM_BYTES: usize = 8 * 1024 * 1024 * 1024;
+    const LOCK_HEADROOM_BYTES: usize = 16 * 1024 * 1024 * 1024;
     let avail = mem_available_bytes()?;
-    if total_ple_bytes == 0 || avail < total_ple_bytes.saturating_add(HEADROOM_BYTES) {
+    if total_ple_bytes == 0 || avail < total_ple_bytes.saturating_add(WARM_HEADROOM_BYTES) {
         return None;
     }
-    let mmaps: Vec<Arc<Mmap>> = file_cache.values().map(|(m, _)| Arc::clone(m)).collect();
-    if mmaps.is_empty() {
+    let try_mlock = avail >= total_ple_bytes.saturating_add(LOCK_HEADROOM_BYTES);
+
+    // Coalesce shard byte spans per distinct backing Mmap so we warm/lock only the PLE shards
+    // (skipping non-PLE GPU weights that happen to live in the same safetensors files).
+    let mut spans_by_map: HashMap<usize, (Arc<Mmap>, usize, usize)> = HashMap::new();
+    for sh in shards {
+        let key = Arc::as_ptr(&sh.mmap) as usize;
+        let start = sh.data_offset;
+        let end = start
+            .saturating_add(sh.rows.saturating_mul(row_bytes))
+            .min(sh.mmap.len());
+        spans_by_map
+            .entry(key)
+            .and_modify(|(_, lo, hi)| {
+                *lo = (*lo).min(start);
+                *hi = (*hi).max(end);
+            })
+            .or_insert_with(|| (Arc::clone(&sh.mmap), start, end));
+    }
+    let spans: Vec<(Arc<Mmap>, usize, usize)> = spans_by_map
+        .into_values()
+        .map(|(m, lo, hi)| {
+            let start = lo & !4095usize;
+            let end = (hi.saturating_add(4095) & !4095usize).min(m.len());
+            (m, start, end.saturating_sub(start))
+        })
+        .filter(|(_, _, len)| *len > 0)
+        .collect();
+    if spans.is_empty() {
         return None;
     }
+
     let t0 = std::time::Instant::now();
-    let threads = mmaps.len().min(8);
+    let threads = spans.len().min(8);
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -697,22 +731,52 @@ fn maybe_warm_ple_mmaps(
                 let mut sink = 0u8;
                 loop {
                     let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(m) = mmaps.get(idx) else { break };
-                    let _ = m.advise(memmap2::Advice::Sequential);
-                    let slice: &[u8] = m;
-                    let mut off = 0usize;
-                    while off < slice.len() {
-                        // SAFETY: off < slice.len(); volatile read faults the 4 KiB page into RAM.
-                        sink ^= unsafe { std::ptr::read_volatile(slice.as_ptr().add(off)) };
-                        off += 4096;
+                    let Some((m, start, len)) = spans.get(idx) else {
+                        break;
+                    };
+                    // Populate PTEs + page cache without MADV_SEQUENTIAL (which triggers
+                    // drop-behind eviction on Linux 6.14+/7.0).
+                    let populated = {
+                        #[cfg(target_os = "linux")]
+                        {
+                            m.advise_range(memmap2::Advice::PopulateRead, *start, *len)
+                                .is_ok()
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = m.advise_range(memmap2::Advice::WillNeed, *start, *len);
+                            false
+                        }
+                    };
+                    if !populated {
+                        let slice: &[u8] = &m[*start..*start + *len];
+                        let mut off = 0usize;
+                        while off < slice.len() {
+                            // SAFETY: off < slice.len(); volatile read faults the 4 KiB page.
+                            sink ^= unsafe { std::ptr::read_volatile(slice.as_ptr().add(off)) };
+                            off += 4096;
+                        }
                     }
-                    let _ = m.advise(memmap2::Advice::Random);
+                    let _ = m.advise_range(memmap2::Advice::Random, *start, *len);
                 }
                 std::hint::black_box(sink);
             });
         }
     });
-    Some(t0.elapsed().as_millis() as u64)
+    // mlock takes mmap_write_lock per call, so run it sequentially after parallel populate
+    // to avoid multi-thread lock thrashing while pinning the populated shards in RAM.
+    let mut locked = 0usize;
+    #[cfg(unix)]
+    if try_mlock {
+        for (m, start, len) in &spans {
+            // SAFETY: start..start+len lies inside the valid read-only mmap.
+            let rc = unsafe { libc::mlock(m.as_ptr().add(*start) as *const libc::c_void, *len) };
+            if rc == 0 {
+                locked += 1;
+            }
+        }
+    }
+    Some((t0.elapsed().as_millis() as u64, locked))
 }
 
 #[cfg(test)]
@@ -778,5 +842,48 @@ mod tests {
             history[0] = ctx0[1];
             assert_eq!(history[0], h1);
         }
+    }
+
+    #[test]
+    fn push_triplets_matches_reference_across_eos() {
+        let eos = 99i64;
+        let tbl = Qwen4PleTable {
+            eos_token_id: eos,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            head_dim: 128,
+            embed_dim: 2048,
+            rows_per_shard: 1,
+            multipliers: vec![1, 3, 5],
+            head_vocab_sizes: vec![],
+            head_offsets: vec![],
+            shards: vec![],
+            storage: PleStorage::Bf16,
+        };
+        let tokens = [10u32, 20, 99, 30, 40, 50, 99, 99, 60];
+        let mut ctx = [eos, eos];
+        let mut got = Vec::new();
+        tbl.push_triplets(&mut ctx, &tokens, &mut got);
+
+        let mut history = vec![eos, eos];
+        history.extend(tokens.iter().map(|&t| t as i64));
+        let mut prev_eos: isize = -1;
+        let mut expected = Vec::new();
+        for i in 0..history.len() {
+            let seg_start = (prev_eos + 1) as usize;
+            if i >= 2 {
+                let pos = i - seg_start;
+                expected.push((
+                    history[i],
+                    if pos >= 1 { history[i - 1] } else { eos },
+                    if pos >= 2 { history[i - 2] } else { eos },
+                ));
+            }
+            if history[i] == eos {
+                prev_eos = i as isize;
+            }
+        }
+        assert_eq!(got, expected);
+        assert_eq!(ctx, [99, 60]);
     }
 }

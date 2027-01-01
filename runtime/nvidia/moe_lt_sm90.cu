@@ -15,9 +15,11 @@
  * Launch: grid = nblk blocks x 256 threads, smem 0. Block `b` owns live rows b, b+nblk, ...; its
  * threads stride the flattened (owned row, 8-wide chunk) space.
  */
+#define PLOW_NV_HOPPER 1
 #include "dev_isa.h"
 #include "sm120_common.cuh"
 #include "op_norm.cuh"
+#include "sm90_wgmma.cuh"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
 #error "MoE cuBLASLt glue object requires sm_90a"
@@ -42,8 +44,9 @@ extern "C" {
  * with 2 standalone low-reg kernels that skip empty experts and reuse weights across BM=4 tokens. */
 /* ABI 14 adds block-128 FP8 MoE kernels (plow_moe_lt_fp8blk_dec_{glu,down} + dequant_experts)
  * and 2-way pipelined B=1 HC DownSiluInj / pre-issued 4-stream UpMix. */
-/* ABI 15 adds the inverse gather and direct MoeCombinePf shared sum. */
-__device__ unsigned plow_moe_lt_abi = 16;
+/* ABI 15 adds the inverse gather and direct MoeCombinePf shared sum.
+ * ABI 17 adds live-token bounding to plow_moe_lt_sum_shared_pf and standalone plow_qwen4_hc_up_mix_pf. */
+__device__ unsigned plow_moe_lt_abi = 17;
 /* Every Qwen4 decode kernel launched with PDL calls plow_pdl_wait() before reading predecessor output. */
 __device__ unsigned plow_pdl_wait_1 = 1;
 }
@@ -4926,10 +4929,21 @@ extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_fp8blk_pf_gather_q
 /* Keep scatter's rounded products and the shared-first summation order of op 87. */
 extern "C" __global__ void __launch_bounds__(256, 4) plow_moe_lt_sum_shared_pf(
     __nv_bfloat16* out, const __nv_bfloat16* dn, const unsigned* inv, const float* row_gate,
-    const __nv_bfloat16* shared, unsigned H, unsigned T, unsigned cap) {
+    const __nv_bfloat16* shared, const int* meta, unsigned n_exp,
+    unsigned H, unsigned T, unsigned cap) {
     constexpr unsigned K = 8u;
+    unsigned cnt = 0u;
+    for (unsigned e = threadIdx.x; e < n_exp; e += blockDim.x) cnt += (unsigned)meta[n_exp + e];
+    cnt = moe_dec_warp_sum(cnt);
+    __shared__ unsigned s_live[8];
+    if ((threadIdx.x & 31u) == 0u) s_live[threadIdx.x >> 5] = cnt;
+    __syncthreads();
+    unsigned live = 0u;
+#pragma unroll
+    for (unsigned w = 0u; w < 8u; ++w) live += s_live[w];
+    const unsigned live_tokens = min(T, live / K);
     const unsigned t = blockIdx.x;
-    if (t >= T) return;
+    if (t >= live_tokens) return;
     unsigned row[K];
     float gate[K];
 #pragma unroll
@@ -5014,7 +5028,8 @@ namespace sparse_hd256 {
 struct Tile {
     __align__(1024) __nv_bfloat16 k[32 * 256], v[32 * 256];
     unsigned mask[8][128];
-    unsigned lengths[8], end;
+    uint16_t active_pos[512];
+    unsigned lengths[8], wcnt[4], end, n_active;
 };
 
 union Scratch {
@@ -5119,8 +5134,37 @@ __device__ __forceinline__ void run(
         if (n & 3u) atomicOr(&a.mask[tid][n / 128], 1u << ((n / 4) % 32));
     }
     __syncthreads();
+    {
+        const unsigned any = a.mask[0][tid] | a.mask[1][tid] | a.mask[2][tid] | a.mask[3][tid]
+                           | a.mask[4][tid] | a.mask[5][tid] | a.mask[6][tid] | a.mask[7][tid];
+        const unsigned base_pos = tid * 128u;
+        const unsigned b0 = (base_pos < end && (any & 0x000000FFu)) ? 1u : 0u;
+        const unsigned b1 = (base_pos + 32u < end && (any & 0x0000FF00u)) ? 1u : 0u;
+        const unsigned b2 = (base_pos + 64u < end && (any & 0x00FF0000u)) ? 1u : 0u;
+        const unsigned b3 = (base_pos + 96u < end && (any & 0xFF000000u)) ? 1u : 0u;
+        const unsigned cnt = b0 + b1 + b2 + b3;
+        unsigned inc = cnt;
+#pragma unroll
+        for (unsigned o = 1u; o < 32u; o <<= 1) {
+            const unsigned prev = __shfl_up_sync(~0u, inc, o);
+            if (lane >= o) inc += prev;
+        }
+        if (lane == 31u) a.wcnt[warp] = inc;
+        __syncthreads();
+        unsigned ofs = inc - cnt;
+        if (warp > 0u) ofs += a.wcnt[0];
+        if (warp > 1u) ofs += a.wcnt[1];
+        if (warp > 2u) ofs += a.wcnt[2];
+        if (b0) a.active_pos[ofs++] = (uint16_t)base_pos;
+        if (b1) a.active_pos[ofs++] = (uint16_t)(base_pos + 32u);
+        if (b2) a.active_pos[ofs++] = (uint16_t)(base_pos + 64u);
+        if (b3) a.active_pos[ofs++] = (uint16_t)(base_pos + 96u);
+        if (tid == 127u) a.n_active = ofs;
+    }
+    __syncthreads();
+    const unsigned n_active = a.n_active;
     const unsigned limits[2] = {a.lengths[r], a.lengths[r + 1]};
-    stage(a.k, keys, kvstride, 0, end);
+    if (n_active > 0u) stage(a.k, keys, kvstride, a.active_pos[0], end);
     unsigned q[16][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
@@ -5136,18 +5180,19 @@ __device__ __forceinline__ void run(
     const uint64_t kd = descriptor(a.k, 16), vd = descriptor(a.v, 32 * 128);
     const uint64_t vdesc[2] = {vd, vd + 128};
 #pragma unroll 1
-    for (unsigned pos = 0; pos < end; pos += 32) {
+    for (unsigned ti = 0u; ti < n_active; ++ti) {
+        const unsigned pos = a.active_pos[ti];
         const unsigned offs = ((pos / 4u) & 31u) + col / 4u;
         const unsigned masks[2] = {a.mask[r][pos / 128] >> offs, a.mask[r + 1][pos / 128] >> offs};
         stage(a.v, values, kvstride, pos, end);
         sm90_cp_async_wait<1>();
-        __syncthreads();
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
         float s[16] = {};
         score(s, q, kd);
         wait<16>(s);
         __syncthreads();
-        if (pos + 32 < end) stage(a.k, keys, kvstride, pos + 32, end);
+        if (ti + 1u < n_active) stage(a.k, keys, kvstride, a.active_pos[ti + 1u], end);
         else sm90_cp_async_commit();
         unsigned p[8];
 #pragma unroll
@@ -5184,8 +5229,8 @@ __device__ __forceinline__ void run(
             }
         }
         sm90_cp_async_wait<1>();
-        __syncthreads();
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
         hd256_pv_bn32(o, p, vdesc);
         wait<128>(o);
         __syncthreads();
@@ -6235,7 +6280,7 @@ extern "C" __global__ void __launch_bounds__(1024, 1) plow_qwen4_pf_align_1024(
     const unsigned span = (total + gridDim.x - 1u) / gridDim.x;
     const unsigned begin = min(total, blockIdx.x * span);
     const unsigned end = min(total, begin + span);
-    if (begin == end) return;
+    if (begin == end && blockIdx.x != 0u) return;
 
     // Every CTA computes the same expert offsets, plus its leading slice's counts.
     // Independent slices write disjoint rows without a grid barrier.
@@ -6290,6 +6335,124 @@ extern "C" __global__ void __launch_bounds__(1024, 1) plow_qwen4_pf_align_1024(
         row_token[pos] = idx / eff_k;
         row_partidx[pos] = idx;
         row_gate[pos] = __uint_as_float(item.y);
+    }
+}
+
+static __device__ __forceinline__ uint64_t hc_pf_desc64(const void* tile) {
+    return sm90_desc_enc(__cvta_generic_to_shared(tile)) |
+        (sm90_desc_enc(16) << 16) | (sm90_desc_enc(512) << 32) | (2ull << 62);
+}
+
+static __device__ __forceinline__ float hc_pf_sigmoid(float x) {
+    /* Bit-identical to IEEE 1 / (1 + expf(-x)) without compiler div.rn convergence barriers. */
+    const float d = 1.0f + expf(-x);
+    const float s = d >= 0x1p125f ? 0x1p-64f : 1.0f;
+    const float ds = fminf(d, 3.4028235e38f) * s;
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(ds));
+    r = fmaf(r, fmaf(-ds, r, 1.0f), r);
+    const float q = s * r;
+    const float out = fmaf(r, fmaf(-ds, q, s), q);
+    return d == INFINITY ? 0.0f : out;
+}
+
+/* Standalone Hopper WGMMA Qwen4Hc mode=7 (up+mix) prefill kernel with XOR-swizzled
+ * bank-conflict-free coalesced uint4 epilogue. */
+extern "C" __global__ void __launch_bounds__(256, 2) plow_qwen4_hc_up_mix_pf(
+    PlowProgram prog, unsigned inst) {
+    const PlowDevInst* in = prog.insts + inst;
+    void* const* T = prog.tensors;
+    __nv_bfloat16* __restrict__ out = (__nv_bfloat16*)T[in->t[0]];
+    const __nv_bfloat16* __restrict__ norm = (const __nv_bfloat16*)T[in->t[1]];
+    const __nv_bfloat16* __restrict__ u = (const __nv_bfloat16*)T[in->t[2]];
+    const __nv_bfloat16* __restrict__ weight = (const __nv_bfloat16*)T[in->t[4]];
+    const unsigned rows = in->i[0], width = in->i[1];
+    __shared__ __align__(512) __nv_bfloat16 sm[16384];
+    const unsigned tid = threadIdx.x, lane = tid & 31u;
+    const unsigned tiles = width / 32u;
+    const unsigned row = tid >> 2, vec = (tid & 3u) * 8u;
+    const unsigned sw = 32u * row + (vec ^ ((row & 6u) * 4u));
+    const unsigned wr = (row >> 5) * width + (row & 31u);
+    const unsigned total_tiles = ((rows + 127u) / 128u) * tiles;
+    const unsigned col8 = (tid & 3u) * 8u;
+    const unsigned rm0 = tid >> 2;
+    for (unsigned tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const unsigned r0 = (tile / tiles) * 128u, d0 = (tile % tiles) * 32u;
+        const auto* x0 = u + (size_t)min(r0 + row, rows - 1u) * 256u + vec;
+        const auto* x1 = u + (size_t)min(r0 + row + 64u, rows - 1u) * 256u + vec;
+        const auto* w = weight + (size_t)(d0 + wr) * 256u + vec;
+        auto stage = [&](unsigned s) {
+            auto* dst = sm + (s & 1u) * 8192u + sw;
+            sm90_cp_async16_cg(dst, x0 + s * 32u);
+            sm90_cp_async16_cg(dst + 2048, x1 + s * 32u);
+            sm90_cp_async16_cg(dst + 4096, w + s * 32u);
+            sm90_cp_async16_cg(dst + 6144, w + 2u * width * 256u + s * 32u);
+            sm90_cp_commit();
+        };
+        float acc[64];
+        if (tile != blockIdx.x) __syncthreads();
+        stage(0);
+#pragma unroll
+        for (unsigned s = 0; s < 8u; s++) {
+            sm90_cp_wait<0>();
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncthreads();
+            if (s < 7u) stage(s + 1u);
+            const auto* tile_ptr = sm + (s & 1u) * 8192u;
+            const uint64_t a = hc_pf_desc64(tile_ptr + (tid >> 7) * 2048u);
+            const uint64_t b = hc_pf_desc64(tile_ptr + 4096u);
+            sm90_wg_fence();
+            wgmma_m64n128k16(acc, a, b, s != 0);
+            wgmma_m64n128k16(acc, a + 2, b + 2, 1);
+            sm90_wg_commit();
+            sm90_wg_wait<0>();
+        }
+        __syncthreads();
+        /* Stage BF16-rounded gate logits into XOR-swizzled sm[128][4][32] for bank-free uint4 reads. */
+#pragma unroll
+        for (unsigned m = 0; m < 2; ++m) {
+            const unsigned rm = 16u * (tid >> 5) + (lane >> 2) + m * 8u;
+            const unsigned swz = (rm & 3u) * 8u;
+#pragma unroll
+            for (unsigned n = 0; n < 4; ++n) {
+                const unsigned c = (n * 8u + (lane & 3u) * 2u) ^ swz;
+#pragma unroll
+                for (unsigned e = 0; e < 4; ++e) {
+                    const unsigned ix = 16u * e + 4u * n + 2u * m;
+                    *(__nv_bfloat162*)(sm + (rm * 4u + e) * 32u + c) =
+                        __floats2bfloat162_rn(acc[ix], acc[ix + 1]);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned p = 0; p < 2; ++p) {
+            const unsigned rm = rm0 + p * 64u;
+            const unsigned r = r0 + rm;
+            if (r >= rows) continue;
+            const unsigned sc = col8 ^ ((rm & 3u) * 8u);
+            float sum[8] = {};
+#pragma unroll
+            for (unsigned e = 0; e < 4; ++e) {
+                const uint4 hv = *(const uint4*)(norm + ((size_t)r * 4u + e) * width + d0 + col8);
+                const uint4 gv = *(const uint4*)(sm + (rm * 4u + e) * 32u + sc);
+                const __nv_bfloat162* h2 = (const __nv_bfloat162*)&hv;
+                const __nv_bfloat162* g2 = (const __nv_bfloat162*)&gv;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 hf = __bfloat1622float2(h2[j]);
+                    const float2 gf = __bfloat1622float2(g2[j]);
+                    sum[2 * j]     = fmaf(hc_pf_sigmoid(gf.x), hf.x, sum[2 * j]);
+                    sum[2 * j + 1] = fmaf(hc_pf_sigmoid(gf.y), hf.y, sum[2 * j + 1]);
+                }
+            }
+            uint4 ov;
+            __nv_bfloat162* o2 = (__nv_bfloat162*)&ov;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                o2[j] = __floats2bfloat162_rn(sum[2 * j] * 0.25f, sum[2 * j + 1] * 0.25f);
+            *(uint4*)(out + (size_t)r * width + d0 + col8) = ov;
+        }
     }
 }
 

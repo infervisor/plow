@@ -705,7 +705,7 @@ impl Lt {
                 plan.algo = algo;
                 let fits = result.state == 0 && result.workspace <= self.workspace.len as usize;
                 if fits {
-                    if no_split {
+                    let keep_stored = if no_split {
                         const SPLITK_NUM: i32 = 2;
                         let mut splits = 0u32;
                         let mut size = 0;
@@ -720,36 +720,55 @@ impl Lt {
                             "Lt split-K count",
                         )?;
                         if size != size_of::<u32>() || splits > 1 {
-                            return Err(RuntimeError::Rejected(format!(
-                                "BF16 cuBLASLt split-K plan at {m}x{n}x{k} conflicts with the configured row limit"
-                            )));
+                            if template.is_some() {
+                                return Err(RuntimeError::Rejected(format!(
+                                    "BF16 cuBLASLt split-K plan at {m}x{n}x{k} conflicts with the configured row limit"
+                                )));
+                            }
+                            tracing::warn!(
+                                m,
+                                n,
+                                k,
+                                splits,
+                                "cuBLASLt stored split-K algorithm conflicts with row limit; re-selecting"
+                            );
+                            plan.algo = Algo::default();
+                            // Fall through to heuristic + load-time timing below.
+                            0u32
+                        } else {
+                            1u32
                         }
+                    } else {
+                        1u32
+                    };
+                    if keep_stored == 1u32 {
+                        if template.is_none() {
+                            tracing::info!(
+                                m,
+                                n,
+                                k,
+                                workspace = result.workspace,
+                                "cuBLASLt stored algorithm pinned"
+                            );
+                        }
+                        return Ok(Arc::new(plan));
                     }
-                    if template.is_none() {
-                        tracing::info!(
-                            m,
-                            n,
-                            k,
-                            workspace = result.workspace,
-                            "cuBLASLt stored algorithm pinned"
-                        );
+                } else {
+                    if template.is_some() {
+                        return Err(RuntimeError::Rejected(
+                            "cuBLASLt widest algorithm cannot serve narrower rung".into(),
+                        ));
                     }
-                    return Ok(Arc::new(plan));
+                    // A stored entry from another GPU or library version: fall through to the
+                    // heuristic + load-time timing, which is exactly what produced the table.
+                    tracing::warn!(
+                        m,
+                        n,
+                        k,
+                        "cuBLASLt stored algorithm rejected by AlgoCheck; re-selecting"
+                    );
+                    plan.algo = Algo::default();
                 }
-                if template.is_some() {
-                    return Err(RuntimeError::Rejected(
-                        "cuBLASLt widest algorithm cannot serve narrower rung".into(),
-                    ));
-                }
-                // A stored entry from another GPU or library version: fall through to the
-                // heuristic + load-time timing, which is exactly what produced the table.
-                tracing::warn!(
-                    m,
-                    n,
-                    k,
-                    "cuBLASLt stored algorithm rejected by AlgoCheck; re-selecting"
-                );
-                plan.algo = Algo::default();
             }
             let mut pref = std::ptr::null_mut();
             check(

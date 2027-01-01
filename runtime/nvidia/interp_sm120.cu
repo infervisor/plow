@@ -4145,8 +4145,6 @@ extern "C" __device__ unsigned plow_residual_message_controller_abi = 1;
 #endif
 #if PLOW_NV_QWEN_GDN && PLOW_NV_PREFILL && PLOW_NV_SCHED == 1 && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON
 extern "C" __device__ unsigned plow_gdn_prefill_abi = 1;
-extern "C" __device__ unsigned plow_gdn_conv_qkv_abi = 1;
-extern "C" __device__ unsigned plow_hc_projection_abi = 1;
 #else
 extern "C" __device__ unsigned plow_gdn_prefill_abi = 0;
 #endif
@@ -4161,6 +4159,8 @@ extern "C" __device__ unsigned plow_nvfp4_grouped_glu_abi = 1;
 extern "C" __device__ unsigned plow_gdn_pitched_abi = 1;
 #if !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON
 extern "C" __device__ unsigned plow_conv_residual_operand_abi = 1;
+extern "C" __device__ unsigned plow_gdn_conv_qkv_abi = 1;
+extern "C" __device__ unsigned plow_hc_projection_abi = 1;
 #endif
 #endif
 #if PLOW_NV_QWEN_GDN && PLOW_NV_PREFILL && PLOW_NV_SCHED == 1 && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON && defined(PLOW_NV_HOPPER) && PLOW_NV_TMA_GEMM && PLOW_NV_W8A8 && PLOW_NV_QUANT_FP8_VLLM && PLOW_NV_FP8_PF_SCALE_WFIRST && !PGM90_FP8_PROMOTE && (PLOW_NV_PF_GEMV_HEAD || !PLOW_PACKET_REQUIRES_PF_GEMV_HEAD) && PLOW_NV_THREADS == 256 && !PGM90_UNI_BN256 && !PLOW_NV_SEG_GEMM
@@ -5120,14 +5120,6 @@ extern "C" __global__ void PLOW_LIGHT_PF_BOUNDS PLOW_SYM(plow_sm120_light_pf)(Pl
             (const __nv_bfloat16*)LIGHT_TEN(5), in->i[0], in->i[1], slice, nblk, in->fj[2].u);
         break;
     case PLOW_DOP_QWEN4_HC:
-#if defined(PLOW_NV_HOPPER) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        if (in->i[2] == 7 && !LIGHT_TEN(3) && in->i[3] == 4 && in->i[4] == 256 &&
-            in->i[1] % 32u == 0 && blockDim.x == 256) {
-            qwen4_hc_up_mix_prefill((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
-                (const __nv_bfloat16*)LIGHT_TEN(2), (const __nv_bfloat16*)LIGHT_TEN(4), in->i[0], in->i[1]);
-            break;
-        }
-#endif
         d_qwen4_hc((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
             (const __nv_bfloat16*)LIGHT_TEN(2), (const int*)LIGHT_TEN(3),
             in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],

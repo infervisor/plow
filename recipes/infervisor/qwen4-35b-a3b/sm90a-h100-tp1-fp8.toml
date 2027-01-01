@@ -120,6 +120,9 @@ gate_prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one sh
 label = "qualified"
 evidence = ["perf-data/campaign/qwen4-35b-a3b/comparison.md"]
 
+[capabilities]
+generated_kernels = "structural: Qwen4 full-attention layers are Block-4 Sparse GQA8 hd256 (16 q / 2 kv heads, DevOp::Qwen4Qsa) routed to FA4 library prefill (PLOW_EMIT_ATTN_LIBRARY=1) + Hopper WGMMA QSA sparse prefill + standalone PDL attend8_dec_b1 decode; the sm_90a generated-kernel catalog only covers dense FlashPrefill/FlashDecode (GQA6 hd256 / hd512)"
+
 [measured]
 tok_s = 3260.5
 p50_tpot_ms = 8.84

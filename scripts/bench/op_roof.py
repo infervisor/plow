@@ -168,7 +168,7 @@ def qwen4_cost(op, p, rows, ctx):
             return 2 * rows * (2 * full + w), 0
         if mode in (4, 10, 12):
             source = 4 * p["group_size"] * w if mode == 12 else 2 * w
-            norm = 2 * (rows + 1) * full if p["norm"] else 0
+            norm = 2 * (rows + 1) * full if p.get("norm", mode == 10) else 0
             return rows * (4 * full + source + 2 * h) + norm, 0
         if mode == 7:
             k = p["group_size"]

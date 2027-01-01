@@ -4409,6 +4409,13 @@ impl GpuEngine {
                 .min()
         });
         let blob = Arc::new(blob);
+        let ple_stage = match &ple {
+            Some(p) => Some(PleStage::new(
+                &be,
+                pf_max_t.max(batch) * p.table.embed_dim * 2,
+            )?),
+            None => None,
+        };
         let pf_stage = PfStageRing::new(&be, (pf_max_t * 16 + 4096).max(65536))?;
         let mut engine = GpuEngine {
             be,
@@ -4423,7 +4430,7 @@ impl GpuEngine {
             qwen_prefill,
             ple,
             t_ple_emb,
-            ple_buf: Vec::new(),
+            ple_stage,
             mm_spans: false,
             encoder: false,
             packet_roles,

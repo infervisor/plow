@@ -894,10 +894,14 @@ pub(super) struct MoeLt {
     /// Optional CUDA 13.4 grouped BLK128x128 x VEC128 FP8 MoE prefill glue (setup, gather_quant, glu_quant).
     fp8_blk_pf_kernels: Option<[KernelFn; 3]>,
     fp8_blk_pf_sum: Option<[KernelFn; 2]>,
+    /// True when `plow_moe_lt_sum_shared_pf` takes `(meta, n_exp)` for ragged live-token bounding (ABI >= 17).
+    fp8_blk_pf_sum_live: bool,
     /// Optional standalone zero-spill QSA prefill TC8 kernel (`plow_qwen4_qsa_prefill_tc8`).
     qwen4_qsa_pf: Option<KernelFn>,
     qwen4_qsa_idx_pf: Option<KernelFn>,
     qwen4_qsa_topk_pf: Option<KernelFn>,
+    /// Optional standalone Hopper WGMMA Qwen4Hc mode=7 (up+mix) prefill kernel (`plow_qwen4_hc_up_mix_pf`).
+    qwen4_hc_up_mix_pf: Option<KernelFn>,
     /// Optional Hopper skinny BF16 GEMM kernel (`plow_bf16_skinny_gemm`) for M = 2..32 decode.
     bf16_skinny_gemm: Option<KernelFn>,
     /// Optional intra-CTA 4-warp split-K Hopper BF16 TC GEMM (`plow_bf16_intra_splitk`) for o_proj M = 2..16 & router M = 16..32.
@@ -2045,7 +2049,7 @@ impl MoeLt {
         let tail_quant = shape.tail.is_some_and(|t| t.quant.is_some());
         if profile != "sm90a"
             || plow_asset::cubin::inspect(&image).is_none_or(|i| i.sm != 90)
-            || !matches!(abi, Some(1..=16))
+            || !matches!(abi, Some(1..=17))
             || (shape.experts > MAX_EXPERTS && abi < Some(10))
             || (shape.fp8.is_some() && abi < Some(6))
             || (shape.fp8_blk.is_some() && abi < Some(14))
@@ -2054,7 +2058,7 @@ impl MoeLt {
             || (tail_quant && abi < Some(9))
         {
             return Err(RuntimeError::Rejected(format!(
-                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 16 \
+                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 17 \
                  (W8A8 needs 6, prologue 7, W8A8 decode 8, fused tail quant 9, block-128 FP8 14)"
             )));
         }
@@ -2223,6 +2227,7 @@ impl MoeLt {
                     ])
                 })
                 .transpose()?,
+            fp8_blk_pf_sum_live: abi >= Some(17),
             qwen4_qsa_pf: (abi >= Some(14))
                 .then(|| function("plow_qwen4_qsa_prefill_tc8").ok())
                 .flatten(),
@@ -2231,6 +2236,9 @@ impl MoeLt {
                 .flatten(),
             qwen4_qsa_topk_pf: (abi >= Some(14))
                 .then(|| function("plow_qwen4_qsa_idx_topk_pf").ok())
+                .flatten(),
+            qwen4_hc_up_mix_pf: (abi >= Some(17))
+                .then(|| function("plow_qwen4_hc_up_mix_pf").ok())
                 .flatten(),
             bf16_skinny_gemm: (abi >= Some(14))
                 .then(|| function("plow_bf16_skinny_gemm").ok())
@@ -2353,6 +2361,10 @@ impl MoeLt {
 
     pub(super) fn qwen4_qsa_topk_pf(&self) -> Option<KernelFn> {
         self.qwen4_qsa_topk_pf
+    }
+
+    pub(super) fn qwen4_hc_up_mix_pf(&self) -> Option<KernelFn> {
+        self.qwen4_hc_up_mix_pf
     }
 
     pub(super) fn bf16_skinny_gemm(&self) -> Option<KernelFn> {
@@ -3117,39 +3129,62 @@ impl MoeLtRoute {
                     stream,
                 )?;
                 let mut epilogue = self.shared_sum;
-                let (scatter, grid, mut params) = match &mut epilogue {
-                    Some(([_, combine], out, shared, tokens, capacity)) => (
-                        *combine,
-                        *tokens,
-                        [
+                let mut experts_sum = o.experts;
+                if let Some(([_, combine], out, shared, tokens, capacity)) = &mut epilogue {
+                    if o.fp8_blk_pf_sum_live {
+                        let mut params = [
                             arg(out),
                             arg(&mut dn),
                             arg(&mut part),
                             arg(&mut row_gate),
                             arg(shared),
+                            arg(&mut meta),
+                            arg32(&mut experts_sum),
                             arg32(&mut hidden),
                             arg32(tokens),
                             arg32(capacity),
-                        ],
-                    ),
-                    None => (
-                        o.scatter,
-                        o.blocks,
-                        [
-                            arg(&mut part),
-                            arg(&mut dn),
-                            arg(&mut row_partidx),
-                            arg(&mut row_gate),
-                            arg(&mut meta),
-                            arg32(&mut experts),
-                            arg32(&mut hidden),
-                            arg32(&mut blocks),
-                        ],
-                    ),
-                };
+                        ];
+                        return o.be.launch_kernel(
+                            *combine,
+                            *tokens,
+                            GLUE_THREADS,
+                            0,
+                            &mut params,
+                            Some(stream),
+                        );
+                    }
+                    let mut params = [
+                        arg(out),
+                        arg(&mut dn),
+                        arg(&mut part),
+                        arg(&mut row_gate),
+                        arg(shared),
+                        arg32(&mut hidden),
+                        arg32(tokens),
+                        arg32(capacity),
+                    ];
+                    return o.be.launch_kernel(
+                        *combine,
+                        *tokens,
+                        GLUE_THREADS,
+                        0,
+                        &mut params,
+                        Some(stream),
+                    );
+                }
+                let mut params = [
+                    arg(&mut part),
+                    arg(&mut dn),
+                    arg(&mut row_partidx),
+                    arg(&mut row_gate),
+                    arg(&mut meta),
+                    arg32(&mut experts),
+                    arg32(&mut hidden),
+                    arg32(&mut blocks),
+                ];
                 return o.be.launch_kernel(
-                    scatter,
-                    grid,
+                    o.scatter,
+                    o.blocks,
                     GLUE_THREADS,
                     0,
                     &mut params,

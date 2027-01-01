@@ -1775,87 +1775,13 @@ static __device__ __forceinline__ void d_qwen4_qsa_decode_body(
 template<bool Light, bool Prefill = true>
 static __device__ __forceinline__ __nv_bfloat16* qwen4_pf_workspace() {
     if constexpr (Light) {
-        __shared__ __align__(512) __nv_bfloat16 tile[16384];
+        __shared__ __align__(16) __nv_bfloat16 tile[6144];
         return tile;
     } else {
         __shared__ __align__(16) __nv_bfloat16 tile[Prefill ? 6144 : 2048];
         return tile;
     }
 }
-
-#if defined(PLOW_NV_HOPPER) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#include "sm90_wgmma.cuh"
-
-static __device__ __forceinline__ uint64_t hc_desc64(const void* tile) {
-    // One 64-byte swizzled row per K32, eight rows per stride.
-    return sm90_desc_enc(__cvta_generic_to_shared(tile)) |
-        (sm90_desc_enc(16) << 16) | (sm90_desc_enc(512) << 32) | (2ull << 62);
-}
-
-static __device__ __forceinline__ void qwen4_hc_up_mix_prefill(
-    __nv_bfloat16* out, const __nv_bfloat16* norm, const __nv_bfloat16* u,
-    const __nv_bfloat16* weight, unsigned rows, unsigned width) {
-    __nv_bfloat16* sm = qwen4_pf_workspace<true>();
-    const unsigned tid = threadIdx.x, lane = tid & 31u;
-    const unsigned tiles = width / 32u;
-    const unsigned row = tid >> 2, vec = (tid & 3u) * 8u;
-    const unsigned sw = 32u * row + (vec ^ ((row & 6u) * 4u));
-    const unsigned wr = (row >> 5) * width + (row & 31u);
-    for (unsigned tile = blockIdx.x; tile < ((rows + 127u) / 128u) * tiles; tile += gridDim.x) {
-        const unsigned r0 = tile / tiles * 128u, d0 = tile % tiles * 32u;
-        const auto* x0 = u + (size_t)min(r0 + row, rows - 1u) * 256u + vec;
-        const auto* x1 = u + (size_t)min(r0 + row + 64u, rows - 1u) * 256u + vec;
-        const auto* w = weight + (size_t)(d0 + wr) * 256u + vec;
-        auto stage = [&](unsigned s) {
-            auto* dst = sm + (s & 1u) * 8192u + sw;
-            qwen_cp16(dst, x0 + s * 32u);
-            qwen_cp16(dst + 2048, x1 + s * 32u);
-            qwen_cp16(dst + 4096, w + s * 32u);
-            qwen_cp16(dst + 6144, w + 2u * width * 256u + s * 32u);
-            sm90_cp_commit();
-        };
-        float acc[64];
-        stage(0);
-#pragma unroll
-        for (unsigned s = 0; s < 8u; s++) {
-            sm90_cp_wait<0>();
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            // Both warpgroups have retired the preceding tile before overwrite.
-            __syncthreads();
-            if (s < 7u) stage(s + 1u);
-            const auto* tile_ptr = sm + (s & 1u) * 8192u;
-            const uint64_t a = hc_desc64(tile_ptr + (tid >> 7) * 2048u);
-            const uint64_t b = hc_desc64(tile_ptr + 4096u);
-            sm90_wg_fence();
-            wgmma_m64n128k16(acc, a, b, s != 0);
-            wgmma_m64n128k16(acc, a + 2, b + 2, 1);
-            sm90_wg_commit();
-            sm90_wg_wait<0>();
-        }
-#pragma unroll
-        for (unsigned m = 0; m < 2; ++m) {
-            const unsigned r = r0 + 16u * (tid >> 5) + (lane >> 2) + m * 8u;
-            if (r >= rows) continue;
-#pragma unroll
-            for (unsigned n = 0; n < 4; ++n) {
-                const unsigned d = d0 + n * 8u + (lane & 3u) * 2u;
-                float2 sum = {};
-#pragma unroll
-                for (unsigned e = 0; e < 4; ++e) {
-                    const unsigned ix = 16u * e + 4u * n + 2u * m;
-                    const float2 gate = __bfloat1622float2(__floats2bfloat162_rn(acc[ix], acc[ix + 1]));
-                    const auto* x = norm + ((size_t)r * 4u + e) * width + d;
-                    const float2 h = __bfloat1622float2(*(const __nv_bfloat162*)x);
-                    sum.x = fmaf(qwen_sigmoid(gate.x), h.x, sum.x);
-                    sum.y = fmaf(qwen_sigmoid(gate.y), h.y, sum.y);
-                }
-                *(__nv_bfloat162*)(out + (size_t)r * width + d) =
-                    __floats2bfloat162_rn(sum.x * 0.25f, sum.y * 0.25f);
-            }
-        }
-    }
-}
-#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 static __device__ __forceinline__ void qsa_mma_m16n8k16_bf16(
