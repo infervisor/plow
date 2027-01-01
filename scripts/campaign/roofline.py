@@ -25,6 +25,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 
 try:
@@ -122,9 +123,21 @@ HARDWARE_REGISTRY: Dict[str, HardwareSpec] = {
         fp8_tflops_dense=1513.0,
         fp16_tflops_dense=756.0,
     ),
+    "h100 nvl": HardwareSpec(
+        name="H100 NVL",
+        arch="sm_90a",
+        vendor="nvidia",
+        sm_or_cu_count=132,
+        clock_boost_mhz=1785.0,
+        bandwidth_datasheet_gbps=3938.0,
+        bandwidth_measured_gbps=None,
+        bf16_tflops_dense=835.0,  # datasheet 1671 / 3341 with sparsity
+        fp8_tflops_dense=1670.0,
+        fp16_tflops_dense=835.0,
+    ),
     "rtx 5090": HardwareSpec(
         name="RTX 5090",
-        arch="sm_120",
+        arch="sm_120a",
         vendor="nvidia",
         sm_or_cu_count=170,
         clock_boost_mhz=2407.0,
@@ -207,6 +220,30 @@ HARDWARE_REGISTRY: Dict[str, HardwareSpec] = {
         fp8_tflops_dense=4600.0,
         fp16_tflops_dense=2300.0,
     ),
+    "mi355x": HardwareSpec(
+        name="MI355X",
+        arch="gfx950",
+        vendor="amd",
+        sm_or_cu_count=256,
+        clock_boost_mhz=2400.0,
+        bandwidth_datasheet_gbps=8000.0,
+        bandwidth_measured_gbps=None,
+        bf16_tflops_dense=2500.0,
+        fp8_tflops_dense=5000.0,
+        fp16_tflops_dense=2500.0,
+    ),
+    "r9700": HardwareSpec(
+        name="R9700",
+        arch="gfx1201",
+        vendor="amd",
+        sm_or_cu_count=64,
+        clock_boost_mhz=2920.0,
+        bandwidth_datasheet_gbps=644.6,
+        bandwidth_measured_gbps=None,
+        bf16_tflops_dense=191.0,
+        fp8_tflops_dense=383.0,
+        fp16_tflops_dense=191.0,
+    ),
     # Apple Silicon (unified memory, Metal 3). Bandwidth is the shared LPDDR5X figure and is the
     # reliable roofline denominator; decode is memory-bound so the ceiling is bytes/bandwidth.
     # The GPU has no fp8/bf16 tensor units — 16-bit runs near the fp32 SIMD rate (packed FMA),
@@ -280,16 +317,19 @@ HARDWARE_REGISTRY: Dict[str, HardwareSpec] = {
 
 
 def lookup_gpu(name_or_arch: str) -> HardwareSpec:
-    q = name_or_arch.strip().lower()
+    """The part's own spec. Raises on a part the registry lacks: pricing it as another GPU would
+    make every percentage wrong without saying so."""
+    plain = lambda s: re.sub(r"[\s_-]", "", s.lower())
+    q = plain(name_or_arch)
     for k, spec in HARDWARE_REGISTRY.items():
-        if k in q or spec.name.lower() in q or spec.arch.lower() == q:
+        if plain(k) in q or plain(spec.name) in q or plain(spec.arch) == q:
             return spec
     # Fallback fuzzy match
     if "h100" in q:
         return HARDWARE_REGISTRY["h100 sxm5"]
     if "h200" in q:
         return HARDWARE_REGISTRY["h200 sxm"]
-    if "5090" in q:
+    if "5090" in q or q == "sm120":
         return HARDWARE_REGISTRY["rtx 5090"]
     if "4090" in q:
         return HARDWARE_REGISTRY["rtx 4090"]
@@ -297,14 +337,14 @@ def lookup_gpu(name_or_arch: str) -> HardwareSpec:
         return HARDWARE_REGISTRY["mi300x"]
     if "mi350" in q or "gfx950" in q:
         return HARDWARE_REGISTRY["mi350x"]
-    if "m4max" in q or "m4-max" in q:
+    if "m4max" in q:
         return HARDWARE_REGISTRY["m4max"]
-    if "m4pro" in q or "m4-pro" in q:
+    if "m4pro" in q:
         return HARDWARE_REGISTRY["m4pro"]
     if "m4" in q or "apple" in q or "metal" in q:
         return HARDWARE_REGISTRY["m4pro"]
-    # Generic default: H100 SXM5
-    return HARDWARE_REGISTRY["h100 sxm5"]
+    raise ValueError(f"no roofline peaks for GPU {name_or_arch!r}; pass calibrated ceilings or one of: "
+                     f"{', '.join(HARDWARE_REGISTRY)}")
 
 
 @dataclass
@@ -534,7 +574,6 @@ def lookup_model(recipe_data: dict) -> ModelSpec:
             )
 
     # Estimate based on name (e.g. 12b -> 12B)
-    import re
     m = re.search(r"(\d+)b", (name + model_str).lower())
     param_billions = float(m.group(1)) if m else 12.0
     active_params = int(param_billions * 1e9)

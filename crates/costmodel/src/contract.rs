@@ -9,7 +9,7 @@ use hwspec::{GpuSpec, MmaDtype};
 use crate::roofline::{compute_peak, CeilingError, PeakSource};
 
 /// The architectural bottleneck category for a block or kernel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BoundCategory {
     /// Bounded by high-bandwidth memory (HBM/GDDR) throughput.
     MemoryBoundHbm,

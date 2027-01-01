@@ -408,73 +408,62 @@ impl<'a> RooflineModel<'a> {
     }
 }
 
-/// Peak dense matrix compute of `gpu` at `dtype`, or an error where the part cannot multiply it: a
+/// Dense figures per part, in TFLOP/s: (bf16 and fp16, fp8, int8, fp4). NVIDIA and AMD fp4 on a part
+/// without an fp4 multiply is the fp8 rate it decodes to.
+fn reported(name: &str) -> Option<(f64, f64, f64, f64)> {
+    Some(match name {
+        "H100 SXM5" | "H200 SXM" => (989.0, 1979.0, 1979.0, 1979.0),
+        // NVIDIA's H100 and H100 NVL datasheets state the sparse figures; these are half.
+        "H100 PCIe" => (756.0, 1513.0, 1513.0, 1513.0),
+        "H100 NVL" => (835.0, 1670.0, 1670.0, 1670.0),
+        "L4" => (121.0, 242.0, 242.0, 242.0),
+        "L40S" => (362.0, 733.0, 733.0, 733.0),
+        "RTX 4090" => (330.0, 660.0, 660.0, 660.0),
+        // bf16 measured, fp32 accumulate (GeForce runs it at half the fp16-accumulate rate).
+        "RTX 5090" => (235.0, 1670.0, 1670.0, 3340.0),
+        "MI300X" | "MI325X" => (1307.0, 2614.0, 2614.0, 2614.0),
+        "MI350X" => (2300.0, 4600.0, 4600.0, 9200.0),
+        "MI355X" => (2500.0, 5000.0, 5000.0, 10000.0),
+        "R9700" => (191.0, 383.0, 383.0, 383.0),
+        _ => return None,
+    })
+}
+
+/// Peak dense matrix compute of `gpu` at `dtype`, or an error where a Trainium cannot multiply it: a
 /// zero would read as free compute.
 pub fn compute_peak(gpu: &GpuSpec, dtype: MmaDtype) -> Result<ComputePeak, CeilingError> {
-    let name = gpu.name.to_uppercase();
     let unsupported = CeilingError::Unsupported {
         gpu: gpu.name,
         dtype,
     };
     let mut source = PeakSource::Reported;
-    // Calibrated datasheet peak TFLOP/s (dense tensor core / matrix engine):
-    let tflops = if name.contains("H100") || name.contains("H200") {
-        match dtype {
-            MmaDtype::Fp16 | MmaDtype::Bf16 => 989.0,
-            MmaDtype::Fp8 | MmaDtype::Int8 => 1979.0,
-            MmaDtype::Fp4 => 1979.0,
+    let tflops = match (gpu.name, dtype) {
+        ("Trainium2", MmaDtype::Fp16 | MmaDtype::Bf16) => 667.0,
+        ("Trainium2", MmaDtype::Fp8) => 1299.0,
+        ("Trainium3", MmaDtype::Fp16 | MmaDtype::Bf16) => 671.0,
+        // Plain FP8. AWS states neither its width nor its rate: this assumes Trainium2's width.
+        ("Trainium3", MmaDtype::Fp8) => {
+            source = PeakSource::Estimated;
+            1258.0
         }
-    } else if name.contains("MI300") {
-        match dtype {
-            MmaDtype::Fp16 | MmaDtype::Bf16 => 1307.0,
-            MmaDtype::Fp8 | MmaDtype::Int8 => 2614.0,
-            MmaDtype::Fp4 => 2614.0,
-        }
-    } else if name.contains("MI350") {
-        match dtype {
-            MmaDtype::Fp16 | MmaDtype::Bf16 => 2300.0,
-            MmaDtype::Fp8 | MmaDtype::Int8 => 4600.0,
-            MmaDtype::Fp4 => 9200.0,
-        }
-    } else if name.contains("5090") {
-        match dtype {
-            // Measured, fp32 accumulate (GeForce runs it at half the fp16-accumulate rate).
-            MmaDtype::Fp16 | MmaDtype::Bf16 => 235.0,
-            MmaDtype::Fp8 | MmaDtype::Int8 => 1670.0,
-            MmaDtype::Fp4 => 3340.0,
-        }
-    } else if name.contains("4090") {
-        match dtype {
-            MmaDtype::Fp16 | MmaDtype::Bf16 => 330.0,
-            MmaDtype::Fp8 | MmaDtype::Int8 => 660.0,
-            MmaDtype::Fp4 => 660.0,
-        }
-    } else if name.contains("TRAINIUM2") {
-        match dtype {
-            MmaDtype::Fp16 | MmaDtype::Bf16 => 667.0,
-            MmaDtype::Fp8 => 1299.0,
-            MmaDtype::Fp4 | MmaDtype::Int8 => return Err(unsupported),
-        }
-    } else if name.contains("TRAINIUM3") {
-        match dtype {
-            MmaDtype::Fp16 | MmaDtype::Bf16 => 671.0,
-            // Plain FP8. AWS states neither its width nor its rate: this assumes Trainium2's width.
-            MmaDtype::Fp8 => {
+        // MXFP4, and MXFP8 at the same rate.
+        ("Trainium3", MmaDtype::Fp4) => 2517.0,
+        ("Trainium2" | "Trainium3", _) => return Err(unsupported),
+        (name, _) => match reported(name) {
+            Some((bf16, fp8, int8, fp4)) => match dtype {
+                MmaDtype::Fp16 | MmaDtype::Bf16 => bf16,
+                MmaDtype::Fp8 => fp8,
+                MmaDtype::Int8 => int8,
+                MmaDtype::Fp4 => fp4,
+            },
+            None => {
                 source = PeakSource::Estimated;
-                1258.0
+                let cores = gpu.sm_count as f64 * gpu.sm.tensor_cores as f64;
+                let macs_core = gpu.sm.mma.of(dtype).unwrap_or(256) as f64;
+                // 2 FLOPs per MAC
+                (cores * macs_core * 2.0 * gpu.clock_boost.0 as f64) / 1e12
             }
-            // MXFP4, and MXFP8 at the same rate.
-            MmaDtype::Fp4 => 2517.0,
-            MmaDtype::Int8 => return Err(unsupported),
-        }
-    } else {
-        // Analytical fallback from hardware spec
-        source = PeakSource::Estimated;
-        let cores = gpu.sm_count as f64 * gpu.sm.tensor_cores as f64;
-        let macs_core = gpu.sm.mma.of(dtype).unwrap_or(256) as f64;
-        let clock_hz = gpu.clock_boost.0 as f64;
-        // 2 FLOPs per MAC
-        (cores * macs_core * 2.0 * clock_hz) / 1e12
+        },
     };
     Ok(ComputePeak { tflops, source })
 }
@@ -614,5 +603,38 @@ mod tests {
             pf.attained_compute(150.0, rf.compute_peak(MmaDtype::Bf16).unwrap().tflops);
         assert!(achieved_tf > 600.0 && achieved_tf < 800.0);
         assert!(pct_tf > 60.0 && pct_tf < 80.0);
+    }
+
+    fn bf16(name: &str) -> f64 {
+        compute_peak(hwspec::registry::lookup(name).unwrap(), MmaDtype::Bf16)
+            .unwrap()
+            .tflops
+    }
+
+    /// Each part has its own peak: an H100 PCIe or NVL is not an SXM5.
+    #[test]
+    fn peaks_follow_the_part() {
+        for (name, tflops) in [
+            ("H100 SXM5", 989.0),
+            ("H100 PCIe", 756.0),
+            ("H100 NVL", 835.0),
+            ("RTX 5090", 235.0),
+            ("MI325X", 1307.0),
+            ("MI350X", 2300.0),
+            ("MI355X", 2500.0),
+        ] {
+            assert_eq!(bf16(name), tflops, "{name}");
+        }
+    }
+
+    /// A renamed registry entry would silently drop to the estimate.
+    #[test]
+    fn every_table_row_names_a_registered_part() {
+        let names: Vec<_> = hwspec::registry::ALL
+            .iter()
+            .filter(|g| reported(g.name).is_some())
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names.len(), 13, "{names:?}");
     }
 }

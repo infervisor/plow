@@ -31,6 +31,28 @@ class HardwareLookupTests(unittest.TestCase):
                             ("trn3", "Trainium3"), ("AWS Trainium3", "Trainium3")):
             self.assertEqual(block_roofline.lookup_gpu(query).name, name)
 
+    def test_every_part_gets_its_own_peaks(self):
+        for query, name, bf16 in (("h100", "H100 SXM5", 989), ("NVIDIA H100 80GB HBM3", "H100 SXM5", 989),
+                                  ("h100pcie", "H100 PCIe", 756), ("H100 NVL", "H100 NVL", 835),
+                                  ("sm_120a", "RTX 5090", 235), ("sm_120", "RTX 5090", 235),
+                                  ("mi355x", "MI355X", 2500),
+                                  ("gfx950", "MI350X", 2300), ("R9700", "R9700", 191), ("l40s", "L40S", 362),
+                                  ("m4-pro", "Apple M4 Pro", 7)):
+            gpu = block_roofline.lookup_gpu(query)
+            self.assertEqual((gpu.name, gpu.bf16_tflops_dense), (name, bf16), query)
+
+    def test_an_unknown_part_is_an_error_unless_its_ceilings_are_given(self):
+        for query in ("B200", "RTX 6000 Pro Blackwell", "Xeon 6975P-C", ""):
+            with self.assertRaisesRegex(ValueError, "no roofline peaks"):
+                block_roofline.lookup_gpu(query)
+        op_roof = block_roofline.op_roof
+        args = argparse.Namespace(ceilings=None, gpu="B200", bw=8000.0, tflops=2500.0, fp8_tflops=5000.0)
+        self.assertEqual(op_roof.ceilings(args, op_roof.registry_gpu(args)),
+                         (8000.0, 2500.0, 5000.0, "explicit overrides"))
+        args.fp8_tflops = None
+        with self.assertRaisesRegex(ValueError, "no roofline peaks"):
+            op_roof.registry_gpu(args)
+
     def test_trainium_prices_exactly_the_precisions_it_multiplies(self):
         peaks = {"trn2": {"bf16": 667, "fp16": 667, "fp8": 1299},
                  "trn3": {"bf16": 671, "fp16": 671, "fp8": 1258, "mxfp8": 2517, "mxfp4": 2517}}
