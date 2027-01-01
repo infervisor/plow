@@ -396,21 +396,22 @@ Inspect with Neuron Explorer's per-engine timeline. Read, in order, the idle gap
 engine, the semaphore it waits on (an engine name, or `q...` for a DMA), spill save/reload bytes, and the
 load repeat factor per tensor.
 
-### The decode step plowc emits
+### The decode steps plowc emits
 
 ```bash
-plowc --hf-dir CKPT --gpu trn2 --arch trn2 --batch 1 --max-ctx 2048 --emit devblob+cubin \
+plowc --hf-dir CKPT --gpu trn2 --arch trn2 --batch 1,32 --max-ctx 2048 --emit devblob+cubin \
       --neuron-python VENV/bin/python --out DIR
 ```
 
-It covers one thing, the one-row step of Gemma 4 26B-A4B in FP8, and refuses the rest. Without `+cubin` it
-stops before the NEFFs and needs no Neuron SDK.
+It covers one thing, the decode step of Gemma 4 26B-A4B in FP8 at 1 row, at a multiple of 4 rows up to 32,
+or both in one packet, and refuses the rest. `--max-ctx` is what a global layer holds per row, a multiple
+of 512 up to 16384. Without `+cubin` it stops before the NEFFs and needs no Neuron SDK.
 
 | file | written by | holds |
 |---|---|---|
-| `decode_r1_c2048.plan.json`, `seal_...` | `devgen::neuron_step` | every op with its weight tiles, constants and the rewrite sites it relies on |
-| `decode_r1_c2048.neff`, `seal_...` | `runtime/aws/step_program.py` | the plan traced through `neuron_ops.py`, one function per op |
-| `packet.json` | `devgen::neuron_step` | the home core of every tensor, and what each core binds |
+| `decode_r32_c2048_0.plan.json`, `_1`, `seal_...` | `devgen::neuron_step` | every op with its weight tiles, constants and the rewrite sites it relies on |
+| the same names, `.neff` | `runtime/aws/step_program.py` | the plan traced through `neuron_ops.py`, one function per op |
+| `packet.json` | `devgen::neuron_step` | the programs, the home core of every tensor, and what each core binds |
 | `*.bin` | `devgen::neuron_step` | packed weights, and the host's tables per position |
 
 - devgen decides and the Python only spells: a shape, offset or constant missing from the plan is an error
@@ -418,8 +419,26 @@ stops before the NEFFs and needs no Neuron SDK.
 - An op whose fusion egglog did not approve fails the emit with the node and the weight. Add a fusion as a
   rule in `crates/rewrite` first, then a kernel.
 - `near_bytes` must be 0 for every core: expert and embedding weights have one copy or share per HBM stack.
-- A new op takes a variant in `plow_asset::step_plan::Op`, a method in `neuron_ops.py` with its check in
-  `test_neuron_ops.py`, and a method of the same name in `step_program.py`.
+- Rungs share the weights and the position table. A rung of more than one row runs half of a stack's experts
+  per core, a slice of the tensors the 1-row rung reads by routed id. Each rung keeps its own caches, with
+  programs that seal a block, truncate a sequence and move one between rungs.
+- A step is cut at layer boundaries into NEFFs below `max_instructions`. devgen estimates from the products
+  an op issues; `step_program.py` counts and refuses a longer program. A cut hands on the residual and the
+  next layer's normed input, so the norm stays fused with the op before it.
+- A new op takes a variant in `plow_asset::step_plan::Op`, its arguments in `touches`
+  (`devgen::neuron_step::packet`), a method in `neuron_ops.py` with its check in `test_neuron_ops.py`, and a
+  method of the same name in `step_program.py`, which owns the loads. Replacing a kernel touches
+  `neuron_ops.py` alone.
+
+Decode of 32 rows, 96 queued steps on one chip [plow measured]:
+
+| context | HBM per stack, both rungs | instructions per NEFF | ms per step |
+|---|---|---|---|
+| 2048 | 9.47 GB | 176,856 and 178,499 | 17.72 |
+| 16384 | 10.70 GB | 194,874 and 205,526 | 21.00 |
+
+The prompts were the same short ones: a global layer reads every block it can hold, so the longer context
+costs its 3.3 ms whatever is cached.
 
 ## 7. What a kernel plan must name
 
