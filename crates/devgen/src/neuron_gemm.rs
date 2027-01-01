@@ -267,6 +267,23 @@ mod tests {
         assert!(lower(IsaLevel::Trn2, &spec).is_err());
     }
 
+    /// 212,984 bytes: neuronx-cc 2.29 accepts a pinned tile up to here and rejects one past it.
+    #[test]
+    fn tiles_may_fill_only_the_usable_sbuf() {
+        let isa = IsaLevel::Trn2.neuron().unwrap();
+        let mut p = lower(IsaLevel::Trn2, &gemma_mlp(Dtype::Bf16, Dtype::Bf16)).unwrap();
+        let last = p
+            .tiles
+            .iter()
+            .rposition(|t| t.space == Space::Sbuf)
+            .unwrap();
+        let bytes = p.tiles[last].bytes_per_partition() as u32;
+        p.tiles[last].addr = (212_984 - bytes) / 64 * 64;
+        p.check(isa).unwrap();
+        p.tiles[last].addr += 64;
+        assert!(p.check(isa).is_err());
+    }
+
     #[test]
     fn check_rejects_overlap_and_reads_before_writes() {
         let isa = IsaLevel::Trn2.neuron().unwrap();

@@ -20,9 +20,6 @@ pub struct TileProgram {
     pub insts: Vec<Inst>,
 }
 
-/// Top of every SBUF partition, kept by the compiler (docs/bringup/isa/trn2.md §1).
-const SBUF_RESERVED: u64 = 16 * 1024 + 8;
-
 /// What the program computes, for a checker that must not trust `insts`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,7 +66,8 @@ pub struct Tile {
     #[serde(with = "dtype_name")]
     pub dtype: Dtype,
     pub shape: Vec<u32>,
-    /// Byte offset inside every partition.
+    /// Byte offset inside every partition, from the first byte a kernel may use (the compiler adds
+    /// the reserved bytes below it).
     pub addr: u32,
 }
 
@@ -263,7 +261,7 @@ impl TileProgram {
                 u64::from(t.addr) + t.bytes_per_partition(),
             );
             let limit = match t.space {
-                Space::Sbuf => isa.sbuf.0 / u64::from(PARTITIONS) - SBUF_RESERVED,
+                Space::Sbuf => isa.sbuf_usable().0 / u64::from(PARTITIONS),
                 // A result may not cross a bank.
                 Space::Psum => ((start / bank + 1) * bank).min(isa.psum.0 / u64::from(PARTITIONS)),
             };
