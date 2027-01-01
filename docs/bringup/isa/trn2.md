@@ -177,6 +177,8 @@ Device timings to plan with (each includes its fixed cost):
 | FP8 to BF16 dequantize, `[128, 1024]` | 0.75 us Vector, 1.2 us Scalar, about 3x that on GpSimd | [AWS measured: GLM-5.3 `moe_expert.py`] |
 | GpSimd gather or copy | about 300 elements per partition per us | [AWS measured: `grouped_conv2d_kernels.py`] |
 | `nc_n_gather`, 512 indices from a table of 512 | 2.3 us | [AWS measured: `_bitonic_plan.py`] |
+| BF16 transpose of a 128 x 128 tile on Tensor, with its PSUM copy | 120 ns | [plow measured] |
+| all-reduce in SBUF over a chip's 8 separate cores, 2816 BF16 per row | 10.3 us for 1 row, 14.6 for 32, 28.8 for 128 | [plow measured] |
 | one-hot BF16 matmul that selects rows | 80 ns + 0.25 ns per column; FP32 1.7 ns per column | [AWS measured: `scatter_add_dedup.py`] |
 
 The guide's rule for short or dependent instructions is about 100 extra engine clocks (v2). A matmul
@@ -229,8 +231,13 @@ So store weights in HBM as `[K = 128, N]` chunks with N long, in the exact SBUF 
 `double_row` split). A load is then one contiguous copy with no transpose.
 
 A tuned kernel streaming expert weights reached about 435 GB/s per `LNC=2` pair, 218 per core or 60% of
-the datasheet share [AWS measured: GLM-5.3 `moe_expert.py`]. Plan with that until plow has its own
-number.
+the datasheet share [AWS measured: GLM-5.3 `moe_expert.py`]. plow's kernels do better with separate cores,
+3 or 4 buffers and 8 to 12 KiB per partition in each load: per core with all 8 running, 352 GB/s for BF16
+weights and 316 for FP8 [plow measured].
+
+Each load has a fixed cost near 0.7 us, so small ones do not reach these rates. Bytes that are not
+contiguous in a partition are far slower: a column of 1-byte elements reads at under 1 GB/s. An
+address that comes from a register costs about 2% [plow measured].
 
 ### Who builds the descriptor (`dge_mode`)
 
@@ -256,6 +263,9 @@ number.
   partition stride.
 * Start partition: 0 for more than 64 partitions, 0 or 64 for 33 to 64, a multiple of 32 up to 32.
 * Inner stride above 16 bytes halves the port bandwidth [vendor documented: base guide] (v2).
+* Cover several sequences with one Vector or Scalar instruction. A softmax over one sequence at a time
+  spent most of its time waiting on dependent short instructions; 4 to 8 at a time was 2.3x faster
+  [plow measured].
 * Cross-partition moves: whole halves or quadrants with a Vector or Scalar copy; any permutation inside
   32 partitions with `nc_stream_shuffle`; anything else is a transpose.
 
@@ -281,9 +291,12 @@ number.
 * A runtime loop waits for every engine at its back edge, about 9 us per iteration in one
   kernel and 15 us in a trn3 one, and nothing prefetches across it [AWS measured:
   `mla_vup_oproj_cte.py`, `all_expert_mx_impl.py`]. Use few,
-  around large bodies, and cover lengths with a small set of buckets.
+  around large bodies, and cover lengths with a small set of buckets. plow measured 15 us per pass, and
+  31 us per instruction for a resident interpreter that decodes ops in such a loop: compile whole steps.
 * Unrolled loops cost compile time instead: about 173k instructions took 14 minutes [AWS measured:
-  `mla_vup_oproj_cte.py`].
+  `mla_vup_oproj_cte.py`]; plow's 338k-matmul GEMM program took 3.5 minutes.
+* A queued NEFF launch costs about 20 us on top of its work; a blocking `nrt_execute` adds about 45 more
+  [plow measured].
 * Shapes are static. Start, stride and count of some operands can come from a register (§2, §4).
 
 ## 6. Toolchain
@@ -354,16 +367,17 @@ Write these down before code. They are what reviewers and the next agent check.
 
 **Dtypes and numerics**
 * `float8_e4m3fn` checkpoint bytes read as `float8_e4m3` turn every `0x78..0x7E` into inf or NaN. All
-  other bytes read the same. Halving the value and doubling the tensor's scale is exact except for odd
-  subnormals; rescaling by 448/240 re-rounds almost every code
+  other bytes read the same. Halving the value and doubling the tensor's scale is exact except for the odd
+  codes `0x01..0x0F` and their negatives (the subnormals and the first normal binade), which move by at
+  most 2^-9; rescaling by 448/240 re-rounds almost every code
   [vendor documented: `nc_matmul`; checked with `ml_dtypes`].
 * PyTorch's `torch.float8_e4m3fn` does not compile for trn2. The override
   `UNSAFE_FP8FNCAST=1` relabels it as `float8_e4m3` **without rescaling**: it is only right for weights
   rescaled beforehand [vendor documented: NKI 0.8.1 `_config.py`; archived Llama 3.1 405B tutorial].
 * One NEFF uses one FP8 convention: never mix `float8_e4m3` and `float8_e4m3fn` tensors in a program
   [vendor documented: `nki.isa` matmul validation].
-* Overflow when narrowing FP32 to `float8_e4m3`: the simulator writes bytes above `0x77`. What the
-  hardware writes is not documented (UNVERIFIED): clamp to +-240 until it is measured.
+* Narrowing FP32 to `float8_e4m3` gives inf from 248 up [plow measured]: clamp to +-240. The simulator
+  writes bytes above `0x77` instead.
 * FP8 KV and activations quantize against 240, not 448.
 * A per-output-channel weight scale multiplies after PSUM. A scale that varies along K (block or MX
   scales) cannot: dequantize the tile to BF16 on Scalar or Vector first.
@@ -405,8 +419,9 @@ Write these down before code. They are what reviewers and the next agent check.
 
 ## 9. Roofline numbers
 
-Per chip, documented peaks. **None is calibrated**: a percentage against these is not a plow
-efficiency figure ([target.md](../target.md) §3).
+Per chip, documented peaks. Only HBM is calibrated: 2818 GB/s, 8 cores streaming BF16 weights through a
+GEMM. A percentage against the others is not a plow efficiency figure ([target.md](../target.md) §3).
+Measured kernels: `perf-data/campaign/gemma26b-trn2-20270102/comparison.md`.
 
 | ceiling | value | source |
 |---|---|---|
@@ -423,9 +438,8 @@ clock that explains it; hwspec derives its rate from width and clock. `costmodel
 `scripts/campaign/roofline.py` carry the chip-page peaks and reject precisions the Tensor Engine does
 not multiply (INT8, and MX or FP4 on trn2).
 
-Calibrate before sizing anything, one core and then all eight: HBM read with 4 KiB per partition; a
-back-to-back full-tile matmul per mode; the FP8 byte map and overflow byte; the runtime-loop back
-edge. Register the HBM result in `TRAINIUM2.mem.bandwidth_measured`.
+`scripts/bench/calibrate_neuron.py` measures one core, a chip (`--chip`) and its collectives
+(`--collectives`). Its read-only HBM probe stops at 2510 GB/s, below what the GEMM stream reaches.
 
 ## 10. Decision checklist
 
