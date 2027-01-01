@@ -3,6 +3,7 @@
 //! the same shape as the single-GPU AMD engine, so it rides the mux's
 //! [`SeqEngine`] tick unchanged. Slot `i` of the mux IS engine slot `i`.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,6 +12,16 @@ use packet::dev::PrefillSpan;
 use super::engine::SeqEngine;
 use crate::exec::cpu::engine::{next_chunk, Chunk, CpuEngine, CpuEngineOpts, CpuModel, PackMember};
 use crate::{Result, RuntimeError};
+
+/// What a slot does in a queued decode step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotStep {
+    /// Feed `id` at `pos`. `None`: the token of the slot's step before, which may still be running.
+    Feed { pos: u32, id: Option<u32> },
+    /// Not stepped. The run may still write row `pos` of the slot's KV, the next one a sequence
+    /// that continues there rewrites.
+    Park { pos: u32 },
+}
 
 /// The slot-engine surface this serve engine drives: single-sequence prefill rebased onto a slot,
 /// one batched decode step on the narrowest rung. The CPU worker-pool and Metal engines load through
@@ -28,6 +39,23 @@ pub trait SlotEngine: Send {
         ids: &[u32],
         dp: usize,
     ) -> Result<Vec<u32>>;
+    /// Steps that may be queued while the host waits for an earlier one. 0: no
+    /// [`Self::submit_step`], every step is a [`Self::decode_step_batched_at`].
+    fn lookahead(&self) -> usize {
+        0
+    }
+    /// Queue a decode step of every slot, at most `lookahead() + 1` before the oldest is complete.
+    fn submit_step(&mut self, _slots: &[SlotStep]) -> Result<()> {
+        Err(RuntimeError::Rejected(
+            "queued steps are not supported by this engine".into(),
+        ))
+    }
+    /// Wait for the oldest queued step. `out`: a token per slot, arbitrary for a parked one.
+    fn complete_step(&mut self, _out: &mut [u32]) -> Result<()> {
+        Err(RuntimeError::Rejected(
+            "queued steps are not supported by this engine".into(),
+        ))
+    }
     /// Sequence slots.
     fn batch(&self) -> usize;
     /// Decode rung widths, ascending.
@@ -169,6 +197,17 @@ pub struct CpuServe {
     pend_seq: Vec<u64>,
     next_seq: u64,
     prefill_turn: usize,
+    /// Steps the engine has queued ([`SlotEngine::submit_step`]), oldest first: what each fed.
+    queued: VecDeque<Box<[Option<Fed>]>>,
+    /// Counts each slot's sequences, so a queued step's token cannot reach the slot's next one.
+    sequence: Vec<u64>,
+}
+
+/// A slot's sequence and the position a queued step feeds it at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fed {
+    sequence: u64,
+    pos: u32,
 }
 
 pub(crate) fn model_ring_slack(model: &CpuModel) -> u32 {
@@ -199,7 +238,8 @@ impl CpuServe {
         let batch = eng.batch();
         let decode_rungs = eng.decode_rungs().into_boxed_slice();
         let buckets = eng.prefill_buckets();
-        if buckets.is_empty() {
+        // A Trainium packet may be decode-only, which refuses each prompt instead.
+        if buckets.is_empty() && eng.host_model().is_some() {
             return Err(RuntimeError::Device(
                 "CPU serve blob has no prefill program".into(),
             ));
@@ -257,6 +297,8 @@ impl CpuServe {
             pend_seq: vec![0; batch],
             next_seq: 0,
             prefill_turn: 0,
+            queued: VecDeque::new(),
+            sequence: vec![0; batch],
         })
     }
 
@@ -339,6 +381,11 @@ impl CpuServe {
             self.hist[slot].clear();
             self.hist[slot].extend_from_slice(prompt);
         }
+        if self.buckets.is_empty() {
+            return Err(RuntimeError::Unavailable(
+                "this packet has no prefill program: it cannot take a prompt".into(),
+            ));
+        }
         let ch = next_chunk(&self.buckets, n, self.pf_pos[slot], cap.max(1));
         if let Err(e) = self.eng.prefill_slot_chunk(slot, prompt, ch) {
             self.pf_pos[slot] = 0;
@@ -365,37 +412,12 @@ impl CpuServe {
     /// slots carry `(pos 0, kvlen 1)`, and the rung is the narrowest covering
     /// the highest live slot — exactly the AMD `dispatch_all` protocol.
     fn dispatch(&mut self, feeds: &[(usize, u32)]) -> Result<Vec<(usize, u32)>> {
-        for &(s, id) in feeds {
-            self.check_slot(s)?;
-            if !self.live[s] {
-                return Err(RuntimeError::Rejected(format!(
-                    "step on slot {s} with no prefill"
-                )));
-            }
-            if self.pos[s] as usize >= self.max_ctx {
-                return Err(RuntimeError::Rejected(format!(
-                    "slot {s} position {} past max_ctx {}",
-                    self.pos[s], self.max_ctx
-                )));
-            }
-            self.next_id[s] = id;
-        }
+        self.take_feeds(feeds)?;
         for s in 0..self.batch {
-            // A slot mid-prefill is parked on its frontier row: the batched step's KV write
-            // for a non-fed slot lands on `pos`, and the frontier row is exactly the one the
-            // next chunk rewrites — rows `[0, pf_pos)` stay intact. Idle slots park the same way
-            // on `kept`, so rows `[0, kept)` survive for a session resume. A parked slot's output
-            // is discarded, so it attends over one row: a retained 16K session below the live
-            // extent would otherwise stream its whole KV every step.
-            let (p, k) = if self.live[s] {
-                (self.pos[s], self.pos[s] + 1)
-            } else if self.pf_pos[s] > 0 {
-                (self.pf_pos[s], 1)
-            } else {
-                (self.kept[s], 1)
-            };
-            self.pos_stage[s] = p;
-            self.kvlen_stage[s] = k;
+            // A parked slot's output is discarded, so it attends over one row: a retained 16K
+            // session below the live extent would otherwise stream its whole KV every step.
+            self.pos_stage[s] = self.frontier(s);
+            self.kvlen_stage[s] = if self.live[s] { self.pos[s] + 1 } else { 1 };
         }
         let rows = crate::sched::rungs::occupied_extent(self.live.iter().copied()).max(1);
         let (dp, rung) = self.eng.decode_prog_for(rows);
@@ -422,6 +444,121 @@ impl CpuServe {
         Ok(feeds.iter().map(|&(s, _)| (s, out[s])).collect())
     }
 
+    fn take_feeds(&mut self, feeds: &[(usize, u32)]) -> Result<()> {
+        for &(s, id) in feeds {
+            self.check_slot(s)?;
+            if !self.live[s] {
+                return Err(RuntimeError::Rejected(format!(
+                    "step on slot {s} with no prefill"
+                )));
+            }
+            if self.pos[s] as usize >= self.max_ctx {
+                return Err(RuntimeError::Rejected(format!(
+                    "slot {s} position {} past max_ctx {}",
+                    self.pos[s], self.max_ctx
+                )));
+            }
+            self.next_id[s] = id;
+        }
+        Ok(())
+    }
+
+    /// The first row of `slot` that nothing later reads: a batched step writes every slot's KV, and
+    /// for a slot it does not feed the write lands there. Mid-prefill that is the row the next chunk
+    /// rewrites, so rows `[0, pf_pos)` stay intact. Idle slots park the same way on `kept`, so rows
+    /// `[0, kept)` survive for a session resume.
+    fn frontier(&self, slot: usize) -> u32 {
+        if self.live[slot] {
+            self.pos[slot]
+        } else if self.pf_pos[slot] > 0 {
+            self.pf_pos[slot]
+        } else {
+            self.kept[slot]
+        }
+    }
+
+    /// [`Self::dispatch`] on an engine that queues steps. The oldest queued step answers the feeds it
+    /// was submitted with; a slot that came later gets its token from the next call. Before waiting,
+    /// queue the step after it: `more`'s slots feed themselves their own token. What a step samples
+    /// for a slot that stopped meanwhile is dropped.
+    fn dispatch_ahead(
+        &mut self,
+        feeds: &[(usize, u32)],
+        more: &[usize],
+    ) -> Result<Vec<(usize, u32)>> {
+        self.take_feeds(feeds)?;
+        let mut out = vec![0; self.batch];
+        let fed = |e: &Self, step: &[Option<Fed>], s: usize| {
+            let (sequence, pos) = (e.sequence[s], e.pos[s]);
+            step[s] == Some(Fed { sequence, pos })
+        };
+        while let Some(step) = self.queued.front() {
+            if feeds.iter().any(|&(s, _)| fed(self, step, s)) {
+                break;
+            }
+            self.queued.pop_front();
+            self.eng.complete_step(&mut out)?;
+        }
+        if self.queued.is_empty() {
+            let first = |s: usize, id| SlotStep::Feed {
+                pos: self.pos[s],
+                id: Some(id),
+            };
+            self.submit(feeds.iter().map(|&(s, id)| (s, first(s, id))).collect())?;
+        }
+        let answers: Vec<bool> = {
+            let step = self.queued.front().expect("just filled");
+            feeds.iter().map(|&(s, _)| fed(self, step, s)).collect()
+        };
+        if self.queued.len() <= self.eng.lookahead() {
+            let mut next = Vec::with_capacity(feeds.len());
+            for (&(s, id), &answered) in feeds.iter().zip(&answers) {
+                let pos = self.pos[s] + u32::from(answered);
+                let step = match (answered, more.contains(&s)) {
+                    (false, _) => SlotStep::Feed { pos, id: Some(id) },
+                    (true, true) if (pos as usize) < self.max_ctx => {
+                        SlotStep::Feed { pos, id: None }
+                    }
+                    (true, _) => SlotStep::Park { pos },
+                };
+                next.push((s, step));
+            }
+            if next.iter().any(|(_, n)| matches!(n, SlotStep::Feed { .. })) {
+                self.submit(next)?;
+            }
+        }
+        self.queued.pop_front();
+        self.eng.complete_step(&mut out)?;
+        let answered = feeds.iter().zip(&answers).filter(|(_, a)| **a);
+        let answered: Vec<_> = answered.map(|(&(s, _), _)| (s, out[s])).collect();
+        for &(s, token) in &answered {
+            self.pos[s] += 1;
+            self.next_id[s] = token;
+            self.lp_row[s] = s;
+        }
+        Ok(answered)
+    }
+
+    /// Queue a step of `steps`' slots; the others park.
+    fn submit(&mut self, steps: Vec<(usize, SlotStep)>) -> Result<()> {
+        let mut all: Vec<_> = (0..self.batch)
+            .map(|s| SlotStep::Park {
+                pos: self.frontier(s),
+            })
+            .collect();
+        let mut fed = vec![None; self.batch];
+        for (s, step) in steps {
+            all[s] = step;
+            if let SlotStep::Feed { pos, .. } = step {
+                let sequence = self.sequence[s];
+                fed[s] = Some(Fed { sequence, pos });
+            }
+        }
+        self.eng.submit_step(&all)?;
+        self.queued.push_back(fed.into());
+        Ok(())
+    }
+
     /// Free a slot: the KV block is fixed and preallocated, so this only stops the slot being
     /// fed. Its rows stay for a session resume; any other next request rewrites what it reads.
     pub fn release(&mut self, slot: usize) {
@@ -433,6 +570,7 @@ impl CpuServe {
                 self.pf_pos[slot]
             };
             self.live[slot] = false;
+            self.sequence[slot] += 1;
             self.pos[slot] = 0;
             self.pf_pos[slot] = 0;
             self.pend[slot] = 0;
@@ -889,13 +1027,28 @@ impl SeqEngine for CpuServe {
         if feeds.is_empty() {
             return Ok(Vec::new());
         }
+        if self.eng.lookahead() > 0 {
+            return self.dispatch_ahead(feeds, &[]);
+        }
         self.dispatch(feeds)
+    }
+
+    fn lookahead(&self) -> usize {
+        self.eng.lookahead()
+    }
+
+    fn step_batch_ahead(
+        &mut self,
+        feeds: &[(usize, u32)],
+        more: &[usize],
+    ) -> Result<Vec<(usize, u32)>> {
+        self.dispatch_ahead(feeds, more)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::token_batch_share;
+    use super::*;
 
     fn shares(waiting: &[(usize, u32, u64)], cap: u32) -> Vec<u32> {
         waiting
@@ -943,5 +1096,177 @@ mod tests {
     fn a_lone_prompt_takes_the_bucket() {
         assert_eq!(shares(&[(3, 5000, 7)], 1000), vec![1000]);
         assert_eq!(shares(&[(3, 50, 7)], 1000), vec![50]);
+    }
+
+    /// Queues one step ahead. A slot's token is its position and the token it was fed, so a wrong
+    /// feed, a lost step or another sequence's token shows.
+    #[derive(Default)]
+    struct Queue {
+        next: [u32; 4],
+        steps: VecDeque<[u32; 4]>,
+        /// `+` per submitted step, `-` per completed one.
+        log: Arc<std::sync::Mutex<String>>,
+    }
+
+    fn token(pos: u32, id: u32) -> u32 {
+        (pos * 31 + id * 7) % 1009
+    }
+
+    impl SlotEngine for Queue {
+        fn prefill_buckets(&self) -> Vec<(usize, u32)> {
+            vec![(0, 64)]
+        }
+        fn prefill_slot(&mut self, _: usize, _: &[u32]) -> Result<u32> {
+            unreachable!("prefill runs in chunks")
+        }
+        fn prefill_slot_chunk(&mut self, _: usize, _: &[u32], _: Chunk) -> Result<()> {
+            Ok(())
+        }
+        fn last_token(&self) -> Result<u32> {
+            Ok(5)
+        }
+        fn decode_step_batched_at(
+            &mut self,
+            _: &[u32],
+            _: &[u32],
+            _: &[u32],
+            _: usize,
+        ) -> Result<Vec<u32>> {
+            unreachable!("its steps are queued")
+        }
+        fn lookahead(&self) -> usize {
+            1
+        }
+        fn submit_step(&mut self, slots: &[SlotStep]) -> Result<()> {
+            assert!(self.steps.len() < 2);
+            for (next, slot) in self.next.iter_mut().zip(slots) {
+                *next = match *slot {
+                    SlotStep::Feed { pos, id } => token(pos, id.unwrap_or(*next)),
+                    SlotStep::Park { .. } => 9999,
+                };
+            }
+            self.steps.push_back(self.next);
+            self.log.lock().unwrap().push('+');
+            Ok(())
+        }
+        fn complete_step(&mut self, out: &mut [u32]) -> Result<()> {
+            out.copy_from_slice(&self.steps.pop_front().expect("a queued step"));
+            self.log.lock().unwrap().push('-');
+            Ok(())
+        }
+        fn batch(&self) -> usize {
+            4
+        }
+        fn decode_rungs(&self) -> Vec<u32> {
+            vec![4]
+        }
+        fn decode_prog_for(&self, _: usize) -> (usize, u32) {
+            (0, 4)
+        }
+        fn ring_slack(&self) -> u32 {
+            0
+        }
+        fn max_ctx(&self) -> usize {
+            64
+        }
+        fn describe(&self) -> String {
+            "queue".into()
+        }
+    }
+
+    fn queue() -> (CpuServe, Arc<std::sync::Mutex<String>>) {
+        let engine = Queue::default();
+        let log = engine.log.clone();
+        let serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+        (serve, log)
+    }
+
+    /// `n` tokens of a prompt of `len` tokens decoded alone.
+    fn alone(len: u32, n: usize) -> Vec<u32> {
+        let steps = (len..).scan(5, |id, pos| {
+            *id = token(pos, *id);
+            Some(*id)
+        });
+        steps.take(n).collect()
+    }
+
+    #[test]
+    fn slots_join_leave_and_are_reused_while_steps_are_queued() {
+        // (slot, prompt length, first step, tokens); slot 1 is reused at the same position.
+        let turns = [
+            (0, 8, 0, 20),
+            (1, 9, 0, 3),
+            (1, 9, 4, 6),
+            (2, 3, 2, 9),
+            (3, 30, 11, 1),
+        ];
+        for stop_is_known in [false, true] {
+            let (mut serve, _) = queue();
+            let mut ids: Vec<Vec<u32>> = vec![Vec::new(); turns.len()];
+            let mut feed = [None; 5];
+            for step in 0..40 {
+                for (i, &(slot, len, from, _)) in turns.iter().enumerate() {
+                    if from == step {
+                        feed[i] = Some(
+                            serve
+                                .prefill_chunk(slot, &vec![1; len], 64)
+                                .unwrap()
+                                .unwrap(),
+                        );
+                    }
+                }
+                let live: Vec<_> = (0..turns.len()).filter(|&i| feed[i].is_some()).collect();
+                let feeds: Vec<_> = live
+                    .iter()
+                    .map(|&i| (turns[i].0, feed[i].unwrap()))
+                    .collect();
+                if feeds.is_empty() {
+                    continue;
+                }
+                let owes = |i: &usize| !stop_is_known || turns[*i].3 - ids[*i].len() > 1;
+                let more: Vec<_> = (live.iter().copied().filter(owes))
+                    .map(|i| turns[i].0)
+                    .collect();
+                let got = serve.step_batch_ahead(&feeds, &more).unwrap();
+                assert!(!got.is_empty());
+                for (slot, id) in got {
+                    let i = live.iter().copied().find(|&i| turns[i].0 == slot).unwrap();
+                    ids[i].push(id);
+                    feed[i] = Some(id);
+                    if ids[i].len() == turns[i].3 {
+                        feed[i] = None;
+                        serve.release(slot);
+                    }
+                }
+            }
+            for (&(_, len, _, n), ids) in turns.iter().zip(&ids) {
+                assert_eq!(*ids, alone(len as u32, n), "prompt of {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_step_is_queued_before_the_host_waits() {
+        let (mut serve, log) = queue();
+        let mut id = serve.prefill_chunk(0, &[1; 8], 64).unwrap().unwrap();
+        for left in (0..4).rev() {
+            let more = if left > 0 { &[0][..] } else { &[] };
+            id = serve.step_batch_ahead(&[(0, id)], more).unwrap()[0].1;
+        }
+        assert_eq!(*log.lock().unwrap(), "++-+-+--");
+        // Without leave to look ahead, each step is waited for.
+        serve.step_batch(&[(0, id)]).unwrap();
+        assert!(log.lock().unwrap().ends_with("--+-"));
+    }
+
+    #[test]
+    fn no_step_is_queued_past_the_context() {
+        let (mut serve, log) = queue();
+        let mut id = serve.prefill_chunk(0, &[1; 62], 64).unwrap().unwrap();
+        for _ in 62..64 {
+            id = serve.step_batch_ahead(&[(0, id)], &[0]).unwrap()[0].1;
+        }
+        assert_eq!(*log.lock().unwrap(), "++--");
+        assert!(serve.step_batch_ahead(&[(0, id)], &[0]).is_err());
     }
 }

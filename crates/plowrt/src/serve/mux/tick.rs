@@ -2687,15 +2687,14 @@ pub(super) fn run_one_tick(
             // and not a sum of parts. One tick is one token on the TP path,
             // which is the only shape `PLOW_DECODE_BATCH=1` admits.
             let t_tick = crate::obs::dstep::begin_token();
+            let owed = |i: usize| {
+                let slot = slots[i].as_ref()?;
+                let tokens = slot.gen.max_tokens.saturating_sub(slot.out_ids.len());
+                Some(tokens.min(slot.chain_left()))
+            };
             let remaining = feeds
                 .iter()
-                .filter_map(|&(i, _)| slots[i].as_ref())
-                .map(|slot| {
-                    slot.gen
-                        .max_tokens
-                        .saturating_sub(slot.out_ids.len())
-                        .min(slot.chain_left())
-                })
+                .filter_map(|&(i, _)| owed(i))
                 .min()
                 .unwrap_or(1);
             // A device quantum feeds its own argmax and keeps no per-token logits row, so a row
@@ -2710,6 +2709,12 @@ pub(super) fn run_one_tick(
                 multi_step && !host_rows,
                 policy.decode_k(true, 1) as usize,
             );
+            // Slots whose next step can be queued before this one's token is known: one that stops
+            // without notice costs its row of one step.
+            let more: Option<Vec<usize>> = (e.lookahead() > 0).then(|| {
+                let fed = feeds.iter().map(|&(i, _)| i);
+                fed.filter(|&i| !host_rows && owed(i) > Some(1)).collect()
+            });
             let multi = e.multistep_quantum(&feeds, requested);
             let mut deferred = std::mem::take(&mut obs.host.slot_tokens);
             let t_dec = (crate::obs::tick::on() || slo_on).then(Instant::now);
@@ -2746,7 +2751,10 @@ pub(super) fn run_one_tick(
                 host_emit_done(t_emit, tokens_this_tick);
                 res
             } else {
-                let call_res = e.step_batch(&feeds);
+                let call_res = match &more {
+                    Some(more) => e.step_batch_ahead(&feeds, more),
+                    None => e.step_batch(&feeds),
+                };
                 crate::obs::tick::trace_launch_done(None, 0, 0, feeds.len() as u32);
                 let t_emit = host_engine_call(t_call, feeds.len(), tokens_this_tick);
                 let res = call_res.map(|out| {

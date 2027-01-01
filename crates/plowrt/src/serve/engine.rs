@@ -36,7 +36,7 @@ pub enum ServeEngine {
     /// The gfx950 engine (single sequence, optionally tensor-parallel).
     #[cfg(feature = "hsa")]
     Amd(AmdServe),
-    /// The CPU engine (single sequence, persistent pinned workers).
+    /// A slot engine: CPU (persistent pinned workers), Metal or Trainium.
     #[cfg(feature = "cpu")]
     Cpu(CpuServe),
 }
@@ -384,6 +384,20 @@ pub trait SeqEngine {
         ))
     }
     fn step_batch(&mut self, feeds: &[(usize, u32)]) -> crate::Result<Vec<(usize, u32)>>;
+    /// Steps [`Self::step_batch_ahead`] may leave queued. 0: only [`Self::step_batch`].
+    fn lookahead(&self) -> usize {
+        0
+    }
+    /// [`Self::step_batch`] that may leave the step after it running, in which the slots in `more`
+    /// feed themselves the token they get now. Answers at least one of `feeds`; the rest stay
+    /// pending.
+    fn step_batch_ahead(
+        &mut self,
+        feeds: &[(usize, u32)],
+        _more: &[usize],
+    ) -> crate::Result<Vec<(usize, u32)>> {
+        self.step_batch(feeds)
+    }
 }
 
 impl ServeEngine {
