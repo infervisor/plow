@@ -43,6 +43,8 @@ mod amd_rope;
 mod amd_sparse_mla;
 #[cfg(feature = "hsa")]
 pub(crate) use amd_sparse_mla::{skippable_unions, SPAN_MIN_PRIOR};
+#[cfg(feature = "neuron")]
+pub mod neuron;
 /// Core reservation and thread priority for the CPU prefill-head pool. Gated on
 /// `cpu` because a head runs on `exec::cpu`, so a build without it has no head
 /// to place — and that is also where `libc` enters the dependency set.

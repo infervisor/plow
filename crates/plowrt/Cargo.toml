@@ -180,8 +180,9 @@ dist = ["dep:ureq", "dep:serde_ignored", "dep:zstd", "dep:zip", "dep:toml", "dep
 # byte-fallback tokenizer produces silent garbage (a `--features cuda`-only
 # build did exactly that, 2026-07-19; see serve() 's byte-fallback refusal).
 cuda = ["dep:libloading", "dep:safetensors", "hf-tokenizer", "gguf"]
-# AWS Neuron runtime (dlopen of libnrt): loads and runs NEFFs on Trainium.
-neuron = ["dep:libloading"]
+# AWS Neuron runtime (dlopen of libnrt): loads and runs NEFFs on Trainium. Served by the slot engine,
+# so it implies `cpu`.
+neuron = ["cpu", "dep:libloading"]
 # HSA driver-API backend (dlopen of libhsa-runtime64 — direct ROCr, no HIP).
 # Pulls the same two extras as `cuda`, for the same two reasons: the AMD engine
 # (`exec::amd`) binds checkpoint weights by tensor name, which needs the
@@ -229,6 +230,10 @@ required-features = ["cuda"]
 # compiled. Undeclared, it broke `--features hsa` builds of the workspace.
 [[example]]
 name = "neuron_op_check"
+required-features = ["neuron"]
+
+[[example]]
+name = "neuron_decode"
 required-features = ["neuron"]
 
 [[example]]
