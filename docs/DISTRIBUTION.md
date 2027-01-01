@@ -215,8 +215,9 @@ exported bundle must be portable.
 
 **Runtime binaries** (`<semver>+<commit>`, the semver saying what changed and the
 commit saying which source produced the bytes). A merge to `main` that changes
-what `plowrt` or `plowc` is built from is a release, made by the `release` job
-in `.github/workflows/build.yml`:
+what `plowrt` or `plowc` is built from is a release, made by
+`.github/workflows/release.yml` once CI (`.github/workflows/ci.yml`) passes on
+that commit:
 
 1. `scripts/ci/next-release.sh` compares the last release's source with the
    merge: the workspace crates either binary links (from `cargo tree`),
@@ -233,9 +234,9 @@ in `.github/workflows/build.yml`:
 4. It pushes the tag `v<version>`, then runs `plowrt push-runtime`, with the
    registry credentials from the `pdist` environment's secrets.
 
-A failed upload is retried by re-running the workflow: it takes the next
-version. Darwin has no CI builder yet; a Mac publishes its own triple of a
-tagged version by hand with the commands below.
+A failed upload is retried by re-running the Release workflow: it takes the
+next version. Darwin has no CI builder yet; a Mac publishes its own triple of
+a tagged version by hand with the commands below.
 
 ```
 nix build .#plowrt-release --no-link --print-out-paths
