@@ -223,6 +223,8 @@ pub trait PacketSpeech: Send + Sync {
         reference: Option<&[f32]>,
         seed: u64,
     ) -> Result<SpeechChunks, String>;
+    /// Count launches and admission into the model's serve metrics.
+    fn observe(&self, _metrics: &Arc<crate::obs::Metrics>) {}
 }
 
 pub fn host_packet_model(
@@ -238,6 +240,7 @@ pub fn host_packet_model(
     {
         return Err(format!("model {name:?} is already registered"));
     }
+    engine.observe(&state.model_metrics(&name));
     packets.insert(name, engine);
     Ok(())
 }

@@ -5,224 +5,173 @@
 //! runway) is how long the stream can wait. The pacer spends that runway on prefills and on wider
 //! steps, from the measured time of each step and prefill rung.
 
-/// Auto-measured real-time burst pacer for the continuous batching of a stepped speech model.
-///
-/// Tracks per-rung step latency and packed-prefill latency online so admission adapts to any GPU
-/// without hardcoded hardware limits:
-/// - Scales smoothly up the step ladder while `step_ms <= chunk_ms` (faster than real time).
-/// - Interleaves at most one packed prefill wave per decode step, sized to active playback runway
-///   so incoming bursts do not stall playing callers.
-/// - Absorbs short burst peaks above the real-time rung when playing streams have banked playback
-///   buffer, then cools back down the ladder automatically as active streams retire.
+use std::num::NonZeroUsize;
+
+use super::admission::Ewma;
+use super::rungs::{DecodeRungs, MeasuredRungs, RungDecision, RungPolicy, RungReason};
+
+/// What [`StepPacer`] decides on.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackLoad {
+    /// Streams in the batch.
+    pub active: usize,
+    /// The least audio any of them has sent beyond what has played; `None` while none plays.
+    pub runway_ms: Option<f64>,
+}
+
+/// Real-time admission for the continuous batching of a stepped speech model, from the measured
+/// time of every step rung, so it adapts to any GPU:
+/// - Climbs the step ladder while a step keeps real time.
+/// - Takes at most one packed prefill a step, sized to the runway of the streams that play.
+/// - Goes past the real-time rung for a burst while playing streams have audio banked, and comes
+///   back down as streams end.
 pub struct StepPacer {
     chunk_ms: f64,
     realtime: bool,
-    step_rungs: Vec<usize>,
-    step_ema_ms: Vec<Option<f64>>,
-    step_samples: Vec<u32>,
+    steps: MeasuredRungs,
     pf_rungs: Vec<usize>,
-    pf_ema_ms: Vec<Option<f64>>,
-    single_pf_ema_ms: Option<f64>,
+    pf_ms: Vec<Ewma>,
+    single_pf_ms: Ewma,
     defer_steps: u32,
+}
+
+/// The average, once it has a sample.
+fn measured(ms: &Ewma) -> Option<f64> {
+    (ms.get() > 0.0).then(|| ms.get())
+}
+
+impl RungPolicy for StepPacer {
+    type Load = PlaybackLoad;
+
+    fn rungs(&self) -> &MeasuredRungs {
+        &self.steps
+    }
+
+    fn rungs_mut(&mut self) -> &mut MeasuredRungs {
+        &mut self.steps
+    }
+
+    /// The widest rung whose measured step keeps real time, or spends banked audio well.
+    fn decide(&mut self, load: PlaybackLoad) -> RungDecision {
+        let steps = &self.steps;
+        let actual = steps.covering(load.active);
+        let decision = |admission, reason| RungDecision {
+            actual,
+            admission,
+            reason,
+        };
+        // While nothing plays, nothing can fall behind.
+        if !self.realtime || load.active == 0 {
+            return decision(steps.len() - 1, RungReason::Backlog);
+        }
+        let known = |rung: usize| steps.samples(rung) >= Self::MIN_RUNG_SAMPLES;
+        let explored = (0..steps.len()).rev().find(|&i| known(i));
+        // A rung past real time spends the streams' runway, so it must also decode more a second
+        // (a step's cost rises in waves: a wider rung can be the slower one).
+        let worth_deficit = |best: usize, rung: usize, ms: f64| {
+            let deficit = ms - self.chunk_ms;
+            let banked = load.runway_ms.is_some_and(|r| {
+                r >= Self::PEAK_RUNWAY_GUARD_MS + deficit * Self::PEAK_DEFICIT_HORIZON
+            });
+            let rate = |rung: usize, ms: f64| steps.width(rung) as f64 / ms;
+            banked
+                && steps
+                    .step_ms(best)
+                    .is_none_or(|b| rate(rung, ms) >= rate(best, b) * 1.05)
+        };
+        let (mut best, mut reason) = (actual, RungReason::Occupied);
+        for rung in actual + 1..steps.len() {
+            // At most one rung past the widest measured one.
+            if !known(rung) && explored.is_some_and(|w| rung > w + 1) {
+                break;
+            }
+            let ms = steps.step_ms(rung).unwrap_or(0.0);
+            if ms <= self.realtime_ms() {
+                (best, reason) = (rung, RungReason::Throughput);
+            } else if worth_deficit(best, rung, ms) {
+                (best, reason) = (rung, RungReason::Playback);
+            } else if !known(rung) {
+                break;
+            }
+        }
+        decision(best, reason)
+    }
 }
 
 impl StepPacer {
     const EMA_ALPHA: f64 = 0.25;
-    pub const MIN_RUNG_SAMPLES: u32 = 2;
+    /// The first run of a rung may also upload its launch graph.
+    pub const MIN_RUNG_SAMPLES: u64 = 2;
     const PREFILL_GUARD_MS: f64 = 0.0;
     /// What the widest token-batched tail adds to a step (512 rows on an L4: 17 ms), rounded up.
     const RIDE_GUARD_MS: f64 = 25.0;
     const PEAK_RUNWAY_GUARD_MS: f64 = 140.0;
     const PEAK_DEFICIT_HORIZON: f64 = 6.0;
 
-    pub fn new(
-        chunk_ms: f64,
-        realtime: bool,
-        step_rungs: Vec<usize>,
-        pf_rungs: Vec<usize>,
-    ) -> Self {
-        let ns = step_rungs.len();
-        let np = pf_rungs.len();
+    pub fn new(chunk_ms: f64, realtime: bool, steps: DecodeRungs, pf_rungs: Vec<usize>) -> Self {
         Self {
             chunk_ms,
             realtime,
-            step_rungs,
-            step_ema_ms: vec![None; ns],
-            step_samples: vec![0; ns],
+            steps: MeasuredRungs::new(steps),
+            pf_ms: vec![Ewma::new(Self::EMA_ALPHA); pf_rungs.len()],
             pf_rungs,
-            pf_ema_ms: vec![None; np],
-            single_pf_ema_ms: None,
+            single_pf_ms: Ewma::new(Self::EMA_ALPHA),
             defer_steps: 0,
         }
     }
 
-    pub fn record_step(&mut self, b_cap: usize, ms: f64) {
-        if let Some(i) = self.step_rungs.iter().position(|&c| c == b_cap) {
-            self.step_ema_ms[i] = Some(match self.step_ema_ms[i] {
-                Some(prev) => (1.0 - Self::EMA_ALPHA) * prev + Self::EMA_ALPHA * ms,
-                None => ms,
-            });
-            self.step_samples[i] = self.step_samples[i].saturating_add(1);
+    /// A step of the rung `width` streams wide took `ms`.
+    pub fn record_step(&mut self, width: usize, ms: f64) {
+        let rung = self.steps.covering(width);
+        if self.steps.width(rung) == width {
+            self.steps.observe(rung, ms, NonZeroUsize::MIN);
         }
     }
 
     pub fn record_packed_prefill(&mut self, t_cap: usize, ms: f64) {
         if let Some(i) = self.pf_rungs.iter().position(|&c| c == t_cap) {
-            self.pf_ema_ms[i] = Some(match self.pf_ema_ms[i] {
-                Some(prev) => (1.0 - Self::EMA_ALPHA) * prev + Self::EMA_ALPHA * ms,
-                None => ms,
-            });
+            self.pf_ms[i].update(ms);
         }
     }
 
     pub fn record_single_prefill(&mut self, ms: f64) {
-        self.single_pf_ema_ms = Some(match self.single_pf_ema_ms {
-            Some(prev) => (1.0 - Self::EMA_ALPHA) * prev + Self::EMA_ALPHA * ms,
-            None => ms,
-        });
+        self.single_pf_ms.update(ms);
     }
 
-    fn rung_index(&self, batch: usize) -> Option<usize> {
-        self.step_rungs.iter().position(|&c| c >= batch)
-    }
-
+    /// The step `batch` streams take.
     fn predict_step_ms(&self, batch: usize) -> Option<f64> {
-        let idx = self.rung_index(batch)?;
-        if let Some(ms) = self.step_ema_ms[idx] {
-            if self.step_samples[idx] >= Self::MIN_RUNG_SAMPLES {
-                return Some(ms);
-            }
-        }
-        // Extrapolate conservatively from the two widest measured rungs below `idx`, or return
-        // `None` if not enough rungs are measured yet so the engine explores smoothly upward.
-        let mut measured: Vec<(f64, f64)> = self
-            .step_rungs
-            .iter()
-            .zip(self.step_ema_ms.iter())
-            .zip(self.step_samples.iter())
-            .filter_map(|((&cap, &ema), &n)| {
-                (n >= Self::MIN_RUNG_SAMPLES)
-                    .then(|| ema.map(|m| (cap as f64, m)))
-                    .flatten()
-            })
-            .collect();
-        if measured.len() < 2 {
-            return measured.last().map(|&(_, m)| m);
-        }
-        let (x2, y2) = measured.pop().unwrap();
-        let (x1, y1) = measured.pop().unwrap();
-        let slope = if x2 > x1 {
-            ((y2 - y1) / (x2 - x1)).max(0.0)
-        } else {
-            0.0
-        };
-        let cap = self.step_rungs[idx] as f64;
-        Some((y2 + slope * (cap - x2)).max(y2))
+        self.steps.step_ms(self.steps.covering(batch))
     }
 
     fn est_packed_pf_ms(&self, t_cap: usize) -> f64 {
-        if let Some(i) = self.pf_rungs.iter().position(|&c| c == t_cap) {
-            if let Some(ms) = self.pf_ema_ms[i] {
-                return ms;
-            }
-        }
+        let rung = self.pf_rungs.iter().position(|&c| c == t_cap);
         // Calibrated BF16 Ada prior (12 ms fixed + 0.08 ms/token: t64=17ms, t256=32ms, t512=53ms, t1024=94ms).
-        12.0 + (t_cap as f64) * 0.08
+        rung.and_then(|i| measured(&self.pf_ms[i]))
+            .unwrap_or(12.0 + (t_cap as f64) * 0.08)
     }
 
     fn est_single_pf_ms(&self, tokens: usize) -> f64 {
-        self.single_pf_ema_ms
-            .unwrap_or_else(|| (tokens.max(32) as f64 * 0.25).min(60.0))
+        measured(&self.single_pf_ms).unwrap_or_else(|| (tokens.max(32) as f64 * 0.25).min(60.0))
     }
 
-    /// The longest step that still banks playback.
+    /// The longest step that still banks playback: 5 % short of a chunk, so real-time rungs bank
+    /// audio instead of drifting into stalls under the power cap.
     fn realtime_ms(&self) -> f64 {
         self.chunk_ms * 0.95
     }
 
-    /// The largest batch whose measured step keeps real time (or spends banked runway well).
-    fn target_batch(
-        &self,
-        active_len: usize,
-        min_runway_ms: Option<f64>,
-        max_step_batch: usize,
-    ) -> usize {
-        // Compute target batch ceiling from measured step latency vs real-time budget.
-        // Require a small positive runway margin (5% of chunk_ms = 8 ms for 160 ms patches) so
-        // real-time rungs actively bank playback buffer rather than drifting into stalls under TDP.
-        let rt_ceil_ms = self.realtime_ms();
-        let widest_measured_idx = self
-            .step_samples
-            .iter()
-            .rposition(|&n| n >= Self::MIN_RUNG_SAMPLES);
-        let mut best = self
-            .rung_index(active_len)
-            .map(|i| self.step_rungs[i])
-            .unwrap_or(active_len)
-            .min(max_step_batch);
-        for (idx, &cap) in self.step_rungs.iter().enumerate() {
-            if cap > max_step_batch {
-                break;
-            }
-            if cap <= best {
-                continue;
-            }
-            // Allow stepping at most one rung past the widest measured rung for smooth exploration.
-            let is_next_explore = widest_measured_idx.is_none_or(|w| idx <= w + 1);
-            let best_tput = self
-                .predict_step_ms(best)
-                .filter(|&m| m > 0.0)
-                .map(|m| best as f64 / m);
-            let worth_deficit = |ms: f64| -> bool {
-                let deficit = ms - self.chunk_ms;
-                let runway_ok = min_runway_ms.is_some_and(|r| {
-                    r >= Self::PEAK_RUNWAY_GUARD_MS + deficit * Self::PEAK_DEFICIT_HORIZON
-                });
-                // Only spend banked playback runway on a deficit rung if it materially beats
-                // the real-time rung's aggregate throughput (avoids wave-quantization dips).
-                let tput_ok = best_tput.is_none_or(|bt| (cap as f64 / ms) >= bt * 1.05);
-                runway_ok && tput_ok
-            };
-            match self.step_ema_ms[idx].filter(|_| self.step_samples[idx] >= Self::MIN_RUNG_SAMPLES)
-            {
-                Some(ms) if ms <= rt_ceil_ms => best = cap,
-                Some(ms) => {
-                    if worth_deficit(ms) {
-                        best = cap;
-                    }
-                }
-                None if is_next_explore => {
-                    let pred = self.predict_step_ms(cap).unwrap_or(0.0);
-                    if pred <= rt_ceil_ms {
-                        best = cap;
-                    } else if worth_deficit(pred) {
-                        best = cap;
-                    } else {
-                        break;
-                    }
-                }
-                None => break,
-            }
-        }
-        best
-    }
-
     /// `(requests, rows)` that may join the live streams' own step tail. Their text adds little to
-    /// a pass that runs anyway, so only the batch ceiling and, when a stream's playback is about
-    /// to catch up, the narrowest tail limit it: never the budget of a prefill pass.
+    /// a pass that runs anyway, so only the batch `ceiling` ([`RungPolicy::decide`]) and, when a
+    /// stream's playback is about to catch up, the narrowest tail limit it: never the budget of a
+    /// prefill pass.
     pub fn plan_ride(
         &self,
         active_len: usize,
         min_runway_ms: Option<f64>,
-        max_step_batch: usize,
+        ceiling: usize,
         free_slots: usize,
     ) -> (usize, usize) {
-        let target = if self.realtime {
-            self.target_batch(active_len, min_runway_ms, max_step_batch)
-        } else {
-            max_step_batch
-        };
-        let room = target.saturating_sub(active_len).min(free_slots);
+        let room = ceiling.saturating_sub(active_len).min(free_slots);
         let next = self
             .predict_step_ms(active_len + room)
             .unwrap_or(self.chunk_ms * 0.5);
@@ -231,18 +180,19 @@ impl StepPacer {
         (room, if tight { 128 } else { usize::MAX })
     }
 
-    /// Decide `(max_admit_reqs, max_packed_toks)` for this tick before the next decode step.
+    /// Decide `(max_admit_reqs, max_packed_toks)` for this tick before the next decode step, up to
+    /// the batch `ceiling` of [`RungPolicy::decide`].
     /// Returns `(0, 0)` when active streams need a decode step first to protect playback runway.
     pub fn plan_admission(
         &mut self,
         active_len: usize,
         min_runway_ms: Option<f64>,
-        max_step_batch: usize,
+        ceiling: usize,
         free_slots: usize,
         head_tokens: usize,
         has_packed: bool,
     ) -> (usize, usize) {
-        if free_slots == 0 || active_len >= max_step_batch {
+        if free_slots == 0 || active_len >= ceiling {
             self.defer_steps = 0;
             return (0, 0);
         }
@@ -258,22 +208,15 @@ impl StepPacer {
                 .filter(|&c| c <= 512)
                 .last()
                 .unwrap_or(max_pk_cap);
-            return (free_slots.min(max_step_batch), init_tok_cap);
+            return (free_slots.min(ceiling), init_tok_cap);
         }
 
-        // Non-realtime (max-throughput) mode: fill up to `max_step_batch` without playback-runway
+        // Non-realtime (max-throughput) mode: fill up to the ceiling without playback-runway
         // deferral, using the largest packed prefill rung to amortize prefill overhead.
+        let room = ceiling.saturating_sub(active_len).min(free_slots);
         if !self.realtime {
             self.defer_steps = 0;
-            let room = max_step_batch.saturating_sub(active_len).min(free_slots);
             return (room, max_pk_cap);
-        }
-
-        let target_b = self.target_batch(active_len, min_runway_ms, max_step_batch);
-        let room = target_b.saturating_sub(active_len).min(free_slots);
-        if room == 0 {
-            self.defer_steps = 0;
-            return (0, 0);
         }
 
         // If no active stream has emitted audio yet, admit one wave up to 512 tokens.
@@ -347,6 +290,44 @@ pub(crate) fn gathers_burst(
 mod tests {
     use super::*;
 
+    fn pacer(realtime: bool, steps: &[u32], pf: &[usize]) -> StepPacer {
+        let widest = *steps.last().unwrap() as usize;
+        let steps = DecodeRungs::new(steps, widest).unwrap();
+        StepPacer::new(160.0, realtime, steps, pf.to_vec())
+    }
+
+    fn ceiling(p: &mut StepPacer, active: usize, runway_ms: Option<f64>) -> usize {
+        let rung = p.decide(PlaybackLoad { active, runway_ms }).admission;
+        p.rungs().width(rung)
+    }
+
+    fn ride(p: &mut StepPacer, active: usize, runway: Option<f64>, free: usize) -> (usize, usize) {
+        let ceiling = ceiling(p, active, runway);
+        p.plan_ride(active, runway, ceiling, free)
+    }
+
+    fn admission(
+        p: &mut StepPacer,
+        active: usize,
+        runway: Option<f64>,
+        free: usize,
+        head: usize,
+    ) -> (usize, usize) {
+        let ceiling = ceiling(p, active, runway);
+        p.plan_admission(active, runway, ceiling, free, head, true)
+    }
+
+    #[test]
+    fn an_unmeasured_rung_is_priced_by_the_measured_one_below_it() {
+        let mut p = pacer(true, &[8, 16, 24, 32, 64], &[]);
+        for (batch, ms) in [(8, 45.0), (16, 60.0), (64, 400.0)] {
+            p.record_step(batch, ms);
+            p.record_step(batch, ms);
+        }
+        // 24 and 32 by the 16-stream step (90 and 120 ms), not by the 64-stream one.
+        assert_eq!(ceiling(&mut p, 9, Some(100.0)), 32);
+    }
+
     #[test]
     fn a_burst_starts_together_and_never_holds_a_playing_stream() {
         assert!(gathers_burst(1, false, 15, 64));
@@ -360,29 +341,29 @@ mod tests {
 
     #[test]
     fn a_ride_is_limited_by_the_batch_ceiling_not_by_a_prefill_budget() {
-        let mut p = StepPacer::new(160.0, true, vec![8, 16, 32, 48], vec![64, 128, 256, 512]);
+        let mut p = pacer(true, &[8, 16, 32, 48], &[64, 128, 256, 512]);
         for (batch, ms) in [(8, 45.0), (16, 61.0), (32, 104.0), (48, 170.0)] {
             p.record_step(batch, ms);
             p.record_step(batch, ms);
         }
         // 48 streams would miss real time without banked audio.
-        assert_eq!(p.plan_ride(16, Some(135.0), 48, 100), (16, usize::MAX));
+        assert_eq!(ride(&mut p, 16, Some(135.0), 100), (16, usize::MAX));
         // A stream about to run dry: a separate prefill waits, the narrowest tail still takes text.
-        assert_eq!(p.plan_ride(16, Some(110.0), 48, 100), (16, 128));
-        assert_eq!(p.plan_admission(16, Some(110.0), 48, 100, 90, true), (0, 0));
+        assert_eq!(ride(&mut p, 16, Some(110.0), 100), (16, 128));
+        assert_eq!(admission(&mut p, 16, Some(110.0), 100, 90), (0, 0));
         // The step to come is the one these three join (16 wide), not the widest allowed.
-        assert_eq!(p.plan_ride(8, Some(110.0), 48, 3), (3, usize::MAX));
-        assert_eq!(p.plan_admission(1, Some(155.0), 48, 9, 90, true), (9, 512));
+        assert_eq!(ride(&mut p, 8, Some(110.0), 3), (3, usize::MAX));
+        assert_eq!(admission(&mut p, 1, Some(155.0), 9, 90), (9, 512));
     }
 
     #[test]
     fn step_pacer_protects_runway_and_absorbs_burst_peaks() {
-        let rungs = vec![1, 2, 4, 8, 16, 24, 32, 40, 48, 64];
-        let pf = vec![64, 128, 256, 512, 1024];
-        let mut p = StepPacer::new(160.0, true, rungs, pf);
+        let rungs = [1, 2, 4, 8, 16, 24, 32, 40, 48, 64];
+        let pf = [64, 128, 256, 512, 1024];
+        let mut p = pacer(true, &rungs, &pf);
 
         // Cold idle admits immediately without delay.
-        assert_eq!(p.plan_admission(0, None, 64, 512, 80, true), (64, 512));
+        assert_eq!(admission(&mut p, 0, None, 512, 80), (64, 512));
 
         // Calibrate measured rungs up to b=64 (where b=40 is <160ms, b=48 is a wave dip, b=64 is 200ms).
         for &(b, ms) in &[
@@ -400,32 +381,21 @@ mod tests {
         p.record_packed_prefill(1024, 96.0);
 
         // At active=32 with tight runway (160 ms), t512 (52 ms) + b40 (146 ms) = 198 > 160 -> defer!
-        assert_eq!(p.plan_admission(32, Some(160.0), 64, 480, 80, true), (0, 0));
+        assert_eq!(admission(&mut p, 32, Some(160.0), 480, 80), (0, 0));
 
         // Once active=32 banks 185 ms runway, b40 (146 ms <= 152 ms) fits t256 (185-146=39ms >= 28ms).
-        assert_eq!(
-            p.plan_admission(32, Some(185.0), 64, 480, 80, true),
-            (8, 256)
-        );
+        assert_eq!(admission(&mut p, 32, Some(185.0), 480, 80), (8, 256));
 
         // At active=40 with 260 ms runway, b=48 is skipped (48/180 < 40/146) and b=64 needs 380 ms -> hold!
-        assert_eq!(p.plan_admission(40, Some(260.0), 64, 472, 80, true), (0, 0));
+        assert_eq!(admission(&mut p, 40, Some(260.0), 472, 80), (0, 0));
 
         // With 400 ms banked runway (>= 140 + 6*40 = 380) and +17% higher throughput at b=64, absorb peak burst!
-        let (admit, tok_cap) = p.plan_admission(40, Some(400.0), 64, 472, 80, true);
+        let (admit, tok_cap) = admission(&mut p, 40, Some(400.0), 472, 80);
         assert_eq!(admit, 24);
         assert!(tok_cap >= 1024, "tok_cap={tok_cap}");
 
-        // Non-realtime mode fills up to max_step_batch immediately without runway deferral.
-        let mut p_tput = StepPacer::new(
-            160.0,
-            false,
-            vec![1, 16, 32, 40, 64],
-            vec![64, 256, 512, 1024],
-        );
-        assert_eq!(
-            p_tput.plan_admission(32, Some(50.0), 64, 480, 80, true),
-            (32, 1024)
-        );
+        // Non-realtime mode fills up to the widest rung immediately without runway deferral.
+        let mut p_tput = pacer(false, &[1, 16, 32, 40, 64], &[64, 256, 512, 1024]);
+        assert_eq!(admission(&mut p_tput, 32, Some(50.0), 480, 80), (32, 1024));
     }
 }

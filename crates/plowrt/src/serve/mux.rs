@@ -1981,7 +1981,7 @@ fn spawn_scoped(
                     .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1e3)
                     .unwrap_or(25.0)
                     .max(1.0);
-                let decision = controller.decide_at(
+                let rung_load = (
                     RungLoad {
                         occupied_extent,
                         queued,
@@ -1996,12 +1996,9 @@ fn spawn_scoped(
                     },
                     dt_ms,
                 );
-                let admission = controller.admission_limit();
-                metrics
-                    .decode_rung_admission
-                    .store(admission as u64, Ordering::Relaxed);
+                let (admission, decision) =
+                    crate::sched::rungs::admit(controller, rung_load, before, &metrics);
                 if admission != before {
-                    Metrics::inc(&metrics.decode_rung_switches);
                     tracing::info!(
                         from = before,
                         to = admission,

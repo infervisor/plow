@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use plow_asset::packet_pipeline::PacketPipeline;
@@ -19,7 +19,9 @@ use super::voice_prefix::VoicePrefixes;
 use crate::exec::packet_runtime::{
     load_packet_runtime_on, PacketAsset, PacketData, PacketRuntime, PacketTensor, PacketWrite,
 };
-use crate::sched::playback::{gathers_burst, StepPacer};
+use crate::obs::{bucket::Family, Metrics};
+use crate::sched::playback::{gathers_burst, PlaybackLoad, StepPacer};
+use crate::sched::rungs::{admit, DecodeRungs, RungPolicy};
 use crate::{Result, RuntimeError};
 
 pub const PACKET: &str = "voxcpm2.pkt";
@@ -51,6 +53,8 @@ pub struct VoxCpmEngine {
     queued: Arc<AtomicUsize>,
     max_queued: usize,
     dead: Arc<AtomicBool>,
+    /// Where the worker counts, once the engine serves a model.
+    metrics: Arc<OnceLock<Arc<Metrics>>>,
     #[cfg(feature = "hf-tokenizer")]
     tokenizer: Arc<tokenizers::Tokenizer>,
     audio_start_token: u32,
@@ -546,6 +550,10 @@ impl super::serving::PacketSpeech for VoxCpmEngine {
             max_len: sampling.max_tokens.unwrap_or(self.spec.max_tokens),
         })
     }
+
+    fn observe(&self, metrics: &Arc<Metrics>) {
+        let _ = self.metrics.set(Arc::clone(metrics));
+    }
 }
 
 impl VoxCpmEngine {
@@ -700,6 +708,8 @@ impl VoxCpmEngine {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let dead = Arc::new(AtomicBool::new(false));
         let dead_w = Arc::clone(&dead);
+        let metrics = Arc::<OnceLock<Arc<Metrics>>>::default();
+        let metrics_w = Arc::clone(&metrics);
         let packet = packet.to_path_buf();
         let vae_path_w = vae_path.clone();
 
@@ -882,6 +892,7 @@ impl VoxCpmEngine {
                     rx,
                     &dead_w,
                     &rung_ms,
+                    &metrics_w,
                 );
             })
             .map_err(|e| RuntimeError::Msg(format!("voxcpm worker spawn failed: {e}")))?;
@@ -929,6 +940,7 @@ impl VoxCpmEngine {
                 .filter(|&n| n > 0)
                 .unwrap_or(QUEUED_PER_STREAM * widest_step),
             dead,
+            metrics,
             #[cfg(feature = "hf-tokenizer")]
             tokenizer,
             audio_start_token,
@@ -1237,6 +1249,7 @@ fn worker_loop(
     rx: mpsc::Receiver<Job>,
     dead: &Arc<AtomicBool>,
     rung_ms: &[(usize, f64)],
+    served: &OnceLock<Arc<Metrics>>,
 ) {
     let user_slots = lm.scratch_slot.map_or(lm.max_slots as u32, |s| s);
     let mut free_slots: BTreeSet<u32> = (0..user_slots).collect();
@@ -1297,12 +1310,30 @@ fn worker_loop(
     let mut vae_pcm_buf = vec![0f32; max_b * chunk_samples];
 
     let realtime = crate::config::RuntimeConfig::get().tts_realtime;
+    let step_rungs: Vec<u32> = lm
+        .steps
+        .iter()
+        .map(|&(c, _)| c as u32)
+        .filter(|&c| c as usize <= max_b)
+        .collect();
+    let ladder = match DecodeRungs::new(&step_rungs, max_b) {
+        Ok(ladder) => ladder,
+        Err(error) => {
+            tracing::error!(?error, ?step_rungs, max_b, "voxcpm: bad step ladder");
+            dead.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
     let mut pacer = StepPacer::new(
         chunk_ms,
         realtime,
-        lm.steps.iter().map(|&(c, _)| c).collect(),
+        ladder,
         lm.prefill_packed.iter().map(|&(c, _)| c).collect(),
     );
+    // Warm-up speech runs before the engine serves a model: nobody reads its counts.
+    let mut metrics = Arc::new(Metrics::default());
+    let mut counted = false;
+    let mut ceiling = 0;
     for &(batch, ms) in rung_ms {
         for _ in 0..StepPacer::MIN_RUNG_SAMPLES {
             pacer.record_step(batch, ms);
@@ -1413,6 +1444,17 @@ fn worker_loop(
             }
         }
 
+        if let (false, Some(m)) = (counted, served.get()) {
+            counted = true;
+            metrics = Arc::clone(m);
+            let caps = |rungs: &[(usize, usize)]| rungs.iter().map(|r| r.0).collect::<Vec<_>>();
+            let b = &metrics.buckets;
+            b.declare(Family::Decode, caps(&lm.steps));
+            b.declare(Family::Prefill, caps(&lm.prefill_packed));
+            let groups = vae.steps.iter().filter(|s| s.0 <= VAE_MAX_BATCH);
+            b.declare(Family::Codec, groups.map(|s| s.0));
+        }
+
         let settled = active.len();
         // Admit at most ONE prefill wave per decode step, paced by live playback runway so
         // incoming bursts never stall currently playing audio streams.
@@ -1428,10 +1470,15 @@ fn worker_loop(
                     || (pending.len() >= 2
                         && pending[1].packable(&voices)
                         && free_slots.len() >= 2));
+            let load = PlaybackLoad {
+                active: active.len(),
+                runway_ms: min_runway_ms,
+            };
+            (ceiling, _) = admit(&mut pacer, load, ceiling, &metrics);
             let (max_admit, tok_budget) = pacer.plan_admission(
                 active.len(),
                 min_runway_ms,
-                max_b,
+                ceiling,
                 free_slots.len().min(pending.len()),
                 pending[0].tokens.len(),
                 has_packed,
@@ -1507,10 +1554,10 @@ fn worker_loop(
                                 None,
                             ) {
                                 Ok((t_cap, slots)) => {
-                                    pacer.record_packed_prefill(
-                                        t_cap,
-                                        t_pf.elapsed().as_secs_f64() * 1000.0,
-                                    );
+                                    let ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+                                    pacer.record_packed_prefill(t_cap, ms);
+                                    let us = Some((ms * 1000.0) as u64);
+                                    metrics.buckets.record(Family::Prefill, tot_toks, t_cap, us);
                                     active.extend(slots);
                                 }
                                 Err(e) => {
@@ -1654,11 +1701,12 @@ fn worker_loop(
 
         for (n_steps, mut grp) in by_steps {
             let k = grp.len();
-            let Some(&(b_cap, lm_prog)) = lm.steps.iter().find(|&&(cap, _)| cap >= k) else {
+            let (b_cap, lm_prog) = lm.steps[pacer.rungs().covering(k)];
+            if b_cap < k {
                 tracing::error!(k, "voxcpm: no step rung covers active batch");
                 dead.store(true, Ordering::Relaxed);
                 return;
-            };
+            }
 
             for (idx, s) in grp.iter_mut().enumerate() {
                 st_lm_buf[idx * lm_bytes..(idx + 1) * lm_bytes].copy_from_slice(&s.lm_hidden);
@@ -1841,7 +1889,11 @@ fn worker_loop(
                             as_bytes_mut(&mut vae_pcm_buf[..n * chunk_samples]),
                         )),
                     )?;
-                    gpu_us += vae_rt.last_run_us();
+                    let vae_us = vae_rt.last_run_us();
+                    gpu_us += vae_us;
+                    metrics
+                        .buckets
+                        .record(Family::Codec, n, cap, Some(vae_us as u64));
                     let now_emit = Instant::now();
                     for (idx, s) in grp[at..at + n].iter_mut().enumerate() {
                         let pcm =
@@ -1921,10 +1973,15 @@ fn worker_loop(
                     .filter(|(_, finished)| !**finished)
                     .filter_map(|(s, _)| s.runway_ms(now_emit, chunk_ms))
                     .reduce(f64::min);
+                let load = PlaybackLoad {
+                    active: staying,
+                    runway_ms: min_runway_ms,
+                };
+                (ceiling, _) = admit(&mut pacer, load, ceiling, &metrics);
                 let (max_admit, max_rows) = pacer.plan_ride(
                     staying,
                     min_runway_ms,
-                    max_b,
+                    ceiling,
                     free_slots.len().min(pending.len()),
                 );
                 let ride_cap = ride_cap.min(max_rows.saturating_sub(b_cap));
@@ -1960,7 +2017,7 @@ fn worker_loop(
                             out_lm: &mut st_lm_buf[..k * lm_bytes],
                             out_res: &mut st_res_buf[..k * lm_bytes],
                         };
-                        let (_, joined) = run_prefill_packed(
+                        let (rows, joined) = run_prefill_packed(
                             lm_rt,
                             lm,
                             pk,
@@ -1970,6 +2027,9 @@ fn worker_loop(
                             ride_toks,
                             Some(live),
                         )?;
+                        metrics
+                            .buckets
+                            .record(Family::Prefill, b_cap + ride_toks, rows, None);
                         next_active.extend(joined);
                         return Ok(());
                     }
@@ -2001,9 +2061,13 @@ fn worker_loop(
                     }
                 }
                 gpu_us += lm_rt.last_run_us();
+                let ms = t_step.elapsed().as_secs_f64() * 1000.0;
                 if use_fused {
-                    pacer.record_step(b_cap, t_step.elapsed().as_secs_f64() * 1000.0);
+                    pacer.record_step(b_cap, ms);
                 }
+                metrics
+                    .buckets
+                    .record(Family::Decode, k, b_cap, Some((ms * 1000.0) as u64));
             }
 
             tracing::debug!(
