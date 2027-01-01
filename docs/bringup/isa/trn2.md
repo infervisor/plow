@@ -212,12 +212,34 @@ against a one-hot matrix beats GpSimd for most row selections from SBUF.
 | PSUM eviction + scale + bias + activation | one `nisa.activation(op, data=psum, scale, bias)` on Scalar, or `tensor_scalar` on Vector | fuse: the combination costs the same as the bare op |
 | RMSNorm | `tensor_scalar_reduce` / `activation_reduce` (free axis) or a Tensor ones-vector matmul (partition axis) | pick by the neighbours' layout |
 | softmax | max: Vector `tensor_reduce`; exp with sum: Scalar `activation_reduce`; divide: Vector or Scalar | trn3 has one instruction for exp and sum |
+| softmax over a long KV stream | `exp` on the PSUM eviction with the K scale as `scale` and log(V scale) + mask as `bias`; row sum as a product or on Vector | see the attention pipeline below |
 | QK, PV | Tensor. hd 256 = 2 x 128 K steps, hd 512 = 4 x 128; halve both with `double_row` | rows are the contraction axis of PV: a `[rows, hd]` V loads without a transpose |
 | RoPE | Vector `scalar_tensor_tensor` / `tensor_tensor` on precomputed sin, cos | |
 | router top-k | GpSimd `topk`, or Vector `max8` + `nc_find_index8` for k <= 8 | |
 | gather / scatter rows | DMA `swdge` from HBM; one-hot matmul or GpSimd in SBUF | compute instructions have no indirection (trn3 does) |
 | causal / sliding mask | GpSimd `affine_select`, or Vector `range_select` | |
 | argmax | Vector `max8` + `nc_find_index8` per partition, then reduce over partitions | |
+
+### Attention pipeline
+
+The order of work follows FlashAttention, with block sizes set by these costs [plow measured]:
+
+| instruction | cost |
+|---|---|
+| product, 128 x 128 stationary, N moving columns (128 to 512) | 0.42 ns x N + 4 ns; M = 1 costs the same |
+| `exp` from PSUM with scale and bias, N columns | 245 ns + 0.83 ns x N |
+| any product with an SBUF operand at a run-time address | at least 265 ns |
+| Vector or Scalar instruction with one operand at a run-time address | 100 to 200 ns more, less when it is long |
+
+* Make one instruction cover two query tiles (N = 512, the limit of a product). At N = 256 `exp` costs nearly as much as a block's products.
+* If the scores are bounded, drop the max. Gemma 4 normalises q and k, so `exp` in FP32 is safe and every block's P is
+  final at once. Then run PV a few blocks behind QK instead of after the whole softmax.
+* Do not let the product that broadcasts 1/sum wait in the Tensor queue for its inputs: issue it a few blocks later.
+* Skip blocks outside the window, and never by giving products run-time addresses. Load the blocks a tile needs to fixed
+  places with run-time HBM offsets.
+* Keep one FP8 scale per token. One scale for all tokens raised the attention error by up to 2x on real data, because a
+  per-token scale keeps each token's largest entry exact. FP8 queries raised it by up to 2.4x; FP8 attention weights cost
+  almost nothing, but need the max.
 
 ## 4. Memory movement
 

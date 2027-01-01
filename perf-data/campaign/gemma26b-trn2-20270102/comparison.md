@@ -203,6 +203,16 @@ prompt's cache changed no bit of the others. Kernel sums put prefill near 11600,
 512 and 1024 rows. That leaves out norms, RoPE, KV quantising, the router and the exchanges; the layer as assembled gives
 about 4400 at 128.
 
+Sliding attention after FlashAttention's pipeline, per 128-row tile and KV head, 512-row chunk, real q, k and v. The error is
+against FP32 and equals that of the FP8 cache alone (0.031) in both versions:
+
+| | One core | All 8 cores |
+|---|---|---|
+| The kernel in the assembled prefill layer | 10.05 us | 10.43 us |
+| Blocks outside the window skipped, PV behind QK, two tiles per instruction, row sum on Vector | 6.23 us | **6.95 us** |
+
+It is not in the assembled layer yet, where this step is 37 of 1722 us at 512 rows. The experts are about 73%.
+
 Prompt rows added to a 32-row decode step, everything except attention: 32 more rows cost 3% in the experts and 11% in
 all; 96 more cost 45%.
 
