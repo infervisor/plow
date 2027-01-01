@@ -15,6 +15,8 @@ Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Dat
 | One expert, BF16 rows | 1 / 32 / 128 | 19.4 / 19.5 / 28.8 us | 307 / 305 / 207 | 87% / 87% / 59% |
 | One expert, FP8 rows into gate/up | 128 | 21.0 us | 283 | 80% |
 | Sliding attention, one head of one sequence, 1152 rows | 2 queries | 2.06 us | 286 | 81% |
+| Global attention, one head of one sequence, 4K context | 8 queries | 19.2 us | 219 | 62% |
+| Global attention, one head of one sequence, 16K context | 8 queries | 65.1 us | 258 | 73% |
 
 One core alone: router top 8 with renormalised weights 1.4 to 2.6 us; an expert chosen by a run-time id loads within 2% of
 a fixed address; a BF16 128 x 128 transpose 120 ns. All-reduce over 8 cores: 10.3 us at 1 row, 28.8 us at 128.
@@ -31,14 +33,15 @@ A queued launch costs about 20 us on top of its work.
 ## Projected decode step, 4K context
 
 Sums of the kernel times above, not a measured step. Norms, RoPE, KV append and embedding are not included.
+Batch 1 uses 1K context and assumes each global head's rows are split over 4 cores, which has not been run.
 
 | Part | Batch 1 | Batch 128 |
 |---|---|---|
 | Experts | 0.58 ms | 10.1 ms |
 | Sliding attention KV | 0.05 ms | 6.6 ms |
-| Global attention KV (not measured, taken at 73% of the ceiling) | 0.02 ms | 2.6 ms |
+| Global attention KV | 0.02 ms | 3.1 ms |
 | Attention and dense MLP weights | 0.65 ms | 0.8 ms |
 | Output head | 0.50 ms | 0.5 ms |
 | 61 all-reduces | 0.63 ms | 1.8 ms |
-| **Sum** | **2.4 ms** | **22.4 ms** |
+| **Sum** | **2.4 ms** | **22.8 ms** |
 | Memory floor | 1.7 ms | 15.9 ms |
