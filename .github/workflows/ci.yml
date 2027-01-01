@@ -68,20 +68,24 @@ jobs:
           python3 scripts/render_recipe.py recipes/*/*/*.toml --check
 
   # The Rust workspace and the C runtime on Linux and macOS, in the `ci` shell.
-  # No GPU toolchain or driver required.
+  # No GPU toolchain or driver required. Each OS runs as two parallel jobs:
+  # `workspace` (type-check and test the whole workspace) and `plowrt` (the
+  # runtime's feature sets, linkage checks and the C kernel oracles). As one
+  # job per OS, macOS took 47 minutes; split, the longer half is about 30.
   rust-tests:
-    name: Rust tests (${{ matrix.os }})
+    name: Rust tests (${{ matrix.os }}, ${{ matrix.part }})
     if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
+        os: [Linux, macOS]
+        part: [workspace, plowrt]
         include:
           - os: Linux
             runner: ubuntu-24.04
           - os: macOS
             runner: macos-15
     runs-on: ${{ matrix.runner }}
-    # The workspace tests alone take 45 minutes on these runners.
     timeout-minutes: 90
     defaults:
       run:
@@ -96,10 +100,12 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
         with:
-          cargo-cache-key: hosted-${{ matrix.runner }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          cargo-cache-key: rust-${{ matrix.part }}-${{ matrix.runner }}-${{ hashFiles('flake.lock', 'flake.nix') }}
       - name: Type-check workspace
+        if: matrix.part == 'workspace'
         run: cargo check --locked --workspace --all-targets
       - name: Test workspace
+        if: matrix.part == 'workspace'
         run: |
           cargo test --locked --workspace --no-fail-fast 2>&1 | awk '
             { print }
@@ -107,8 +113,10 @@ jobs:
             /panicked at .*\.rs:[0-9]+/ { print "::error::" $0 }
           '
       - name: Test CPU runtime (scalar fallbacks)
+        if: matrix.part == 'plowrt'
         run: cargo test --locked -p plowrt --no-default-features --features cpu
       - name: Test CPU runtime (default host optimizations)
+        if: matrix.part == 'plowrt'
         run: cargo test --locked -p plowrt --features cpu
       # `serve` performs no network I/O, and that is the property the whole
       # producer/consumer split rests on: the CLI fetches, in a separate
@@ -119,10 +127,12 @@ jobs:
       # The store, the reference grammar, the selector and the pull pipeline all
       # run against a `file://` fixture, so this needs no network and no GPU.
       - name: Test distribution (dist)
+        if: matrix.part == 'plowrt'
         # Quoted: a plain scalar ending in `::` is a YAML mapping indicator, and
         # GitHub then refuses the whole workflow before any job starts.
         run: "cargo test --locked -p plowrt --no-default-features --features cpu,dist --lib dist::"
       - name: Check serve links no HTTP/TLS crate
+        if: matrix.part == 'plowrt'
         run: |
           tree=$(cargo tree --locked -p plowrt --features cuda,hsa,cpu -e normal)
           for crate in ureq rustls hyper-tls native-tls reqwest openssl; do
@@ -141,10 +151,10 @@ jobs:
       # tried the documented build. Neither driver is linked (both are
       # `dlopen`ed), so this needs no CUDA or ROCm on the runner.
       - name: Type-check GPU backends (cuda,hsa)
-        if: runner.os == 'Linux'
+        if: matrix.part == 'plowrt' && runner.os == 'Linux'
         run: cargo check --locked -p plowrt --all-targets --features cuda,hsa
       - name: Check plowrt links only libc/libm/libgcc_s (CUDA/ROCm dlopen-only)
-        if: runner.os == 'Linux'
+        if: matrix.part == 'plowrt' && runner.os == 'Linux'
         run: |
           check_linkage() {
             cargo build --locked -p plowrt --bin plowrt "$@"
@@ -159,12 +169,13 @@ jobs:
           check_linkage --no-default-features --features cuda,hsa,cpu,dist
           check_linkage --features cuda,hsa,cpu,dist
       - name: Test runtime host paths (cuda,hsa)
-        if: runner.os == 'Linux'
+        if: matrix.part == 'plowrt' && runner.os == 'Linux'
         run: cargo test --locked -p plowrt --features cuda,hsa --lib
       - name: Type-check Apple backends (metal,ane)
-        if: runner.os == 'macOS'
+        if: matrix.part == 'plowrt' && runner.os == 'macOS'
         run: cargo check --locked -p plowrt --all-targets --features metal,ane
       - name: Test CPU kernel oracles (CMake)
+        if: matrix.part == 'plowrt'
         run: |
           cmake -S runtime -B build-cpu -DCMAKE_BUILD_TYPE=Release
           cmake --build build-cpu --parallel 2
