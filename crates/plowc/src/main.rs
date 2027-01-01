@@ -24,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 
 mod fusion_coverage;
 mod neuron_op;
+mod neuron_step;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -161,6 +162,11 @@ struct Cli {
     /// devblob only: max context tokens the program is compiled for.
     #[arg(long, default_value_t = 131072)]
     max_ctx: u32,
+
+    /// Trainium devblob+cubin only: Python with the Neuron SDK's `nki` and `neuronx-cc`, which
+    /// compiles the step plans to NEFFs.
+    #[arg(long)]
+    neuron_python: Option<PathBuf>,
 
     /// devblob only: target executor (SM/CU) count. 0 = use the `--gpu`
     /// spec's `sm_count`.
@@ -1175,9 +1181,24 @@ fn main() -> ExitCode {
         };
     }
 
-    if let Err(e) = refuse_target_without_codegen(&cli.gpu, &cli.arch) {
-        error!(error = %e, "compile refused");
-        return ExitCode::FAILURE;
+    let neuron = match neuron_step::target(&cli.gpu, &cli.arch) {
+        Ok(level) => level,
+        Err(e) => {
+            error!(error = %e, "compile refused");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(level) = neuron {
+        return match run_neuron_step(level, &cli) {
+            Ok(out) => {
+                info!(out = %out.display(), "trainium emit completed");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                error!(error = %e, "trainium emit failed");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if matches!(cli.emit(), EmitKind::Devblob | EmitKind::DevblobCubin) {
@@ -1206,19 +1227,32 @@ fn main() -> ExitCode {
     }
 }
 
-/// Trainium is described in `hwspec` but has no code generator. An emit would otherwise take the
-/// NVIDIA opcode arm, which is what devgen selects for any vendor it does not name.
-fn refuse_target_without_codegen(gpu: &str, arch: &str) -> Result<(), String> {
-    let aws = hwspec::registry::lookup(gpu).is_some_and(|s| s.vendor == hwspec::Vendor::Aws)
-        || hwspec::IsaLevel::from_arch_flag(arch)
-            .is_some_and(|l| l.vendor() == hwspec::Vendor::Aws);
-    if aws {
-        return Err(format!(
-            "no Trainium code generator yet (--gpu {gpu} --arch {arch}); only the hardware \
-             description exists"
-        ));
+fn run_neuron_step(
+    level: hwspec::IsaLevel,
+    cli: &Cli,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let checkpoint = cli.hf_dir.as_deref().ok_or("pass --hf-dir <checkpoint>")?;
+    let compile = match cli.emit() {
+        EmitKind::Devblob => false,
+        EmitKind::DevblobCubin => true,
+        EmitKind::Packets => return Err("packet streams have no Trainium form".into()),
+    };
+    if compile && cli.neuron_python.is_none() {
+        return Err("--emit devblob+cubin for Trainium needs --neuron-python".into());
     }
-    Ok(())
+    let slug = plowc::hf_config::dir_slug(checkpoint);
+    let out = cli.out.clone();
+    neuron_step::run(
+        level,
+        &neuron_step::Request {
+            checkpoint,
+            out: out.unwrap_or_else(|| PathBuf::from("plow-out").join(slug)),
+            batch: &cli.batch,
+            context: cli.max_ctx,
+            rewrite: cli.emit_cfg.emit_rewrite,
+            neuron_python: cli.neuron_python.as_deref().filter(|_| compile),
+        },
+    )
 }
 
 fn fusion_coverage_hook(
@@ -4129,26 +4163,6 @@ mod cli_tests {
     }
     use super::*;
     use clap::Parser;
-
-    #[test]
-    fn trainium_emits_are_refused_by_gpu_and_by_arch() {
-        for (gpu, arch) in [
-            ("trn2", "sm_120a"),
-            ("Trainium3", "sm_120a"),
-            ("h100", "trn2"),
-        ] {
-            assert!(
-                refuse_target_without_codegen(gpu, arch).is_err(),
-                "{gpu} {arch}"
-            );
-        }
-        for (gpu, arch) in [("h100", "sm_90a"), ("mi350x", "gfx950"), ("xeon6", "amx")] {
-            assert!(
-                refuse_target_without_codegen(gpu, arch).is_ok(),
-                "{gpu} {arch}"
-            );
-        }
-    }
 
     #[test]
     fn emit_rewrite_falls_back_by_default_and_refuses_only_when_explicit() {

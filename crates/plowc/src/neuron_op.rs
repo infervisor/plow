@@ -64,19 +64,22 @@ pub fn run(cli: &NeuronOpCli) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = out.join(format!("{}.json", program.name));
     std::fs::write(&path, serde_json::to_vec(&program)?)?;
     if let Some(python) = &cli.neuron_python {
-        build_neff(&path, &std::path::absolute(python)?)?;
+        build_neffs(&[path.clone()], &std::path::absolute(python)?)?;
     }
     Ok(path)
 }
 
-fn build_neff(program: &Path, python: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let build = program.with_extension("neff-build");
+/// Compile tile programs or step plans of one directory, each to a `.neff` beside it.
+pub fn build_neffs(programs: &[PathBuf], python: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let build = programs[0].with_extension("neff-build");
+    let list: Vec<_> = programs.iter().map(|p| p.display().to_string()).collect();
+    let list = list.join(";");
     let cmake = |args: &mut std::process::Command| -> Result<(), Box<dyn std::error::Error>> {
         let status = args.status()?;
         status
             .success()
             .then_some(())
-            .ok_or_else(|| format!("cmake failed for {} ({status})", program.display()).into())
+            .ok_or_else(|| format!("cmake failed for {list} ({status})").into())
     };
     cmake(
         std::process::Command::new("cmake")
@@ -84,14 +87,14 @@ fn build_neff(program: &Path, python: &Path) -> Result<(), Box<dyn std::error::E
             .arg(crate::repo_runtime_dir()?)
             .arg("-B")
             .arg(&build)
-            .arg(format!("-DPLOW_NEFF_PROGRAMS={}", program.display()))
+            .arg(format!("-DPLOW_NEFF_PROGRAMS={list}"))
             .arg(format!("-DPLOW_NEURON_PYTHON={}", python.display())),
     )?;
     cmake(
         std::process::Command::new("cmake")
             .arg("--build")
             .arg(&build)
-            .args(["--target", "neuron_neffs"]),
+            .args(["--target", "neuron_neffs", "--parallel"]),
     )?;
     std::fs::remove_dir_all(&build)?;
     Ok(())

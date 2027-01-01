@@ -355,7 +355,8 @@ address that comes from a register costs about 2% [plow measured].
 | NEFF | the executable: every engine's stream plus static DMA descriptors, for a fixed LNC degree |
 | `libnrt.so` | loads and executes NEFFs (`nrt_load`, `nrt_execute`); inputs may alias outputs, so KV updates in place |
 
-None of it is in `flake.nix`, and plow has no build step for it.
+None of it is in `flake.nix`. plowc runs it through `runtime/CMakeLists.txt` from a Python given with
+`--neuron-python`.
 
 ```bash
 export NEURON_PLATFORM_TARGET_OVERRIDE=trn2   # compile for trn2 on any x86-64 Linux host
@@ -394,6 +395,31 @@ def fp8_tile(w, x):                       # HBM: w [128, 2, 128] e4m3, x [128, 2
 Inspect with Neuron Explorer's per-engine timeline. Read, in order, the idle gaps of the limiting
 engine, the semaphore it waits on (an engine name, or `q...` for a DMA), spill save/reload bytes, and the
 load repeat factor per tensor.
+
+### The decode step plowc emits
+
+```bash
+plowc --hf-dir CKPT --gpu trn2 --arch trn2 --batch 1 --max-ctx 2048 --emit devblob+cubin \
+      --neuron-python VENV/bin/python --out DIR
+```
+
+It covers one thing, the one-row step of Gemma 4 26B-A4B in FP8, and refuses the rest. Without `+cubin` it
+stops before the NEFFs and needs no Neuron SDK.
+
+| file | written by | holds |
+|---|---|---|
+| `decode_r1_c2048.plan.json`, `seal_...` | `devgen::neuron_step` | every op with its weight tiles, constants and the rewrite sites it relies on |
+| `decode_r1_c2048.neff`, `seal_...` | `runtime/aws/step_program.py` | the plan traced through `neuron_ops.py`, one function per op |
+| `packet.json` | `devgen::neuron_step` | the home core of every tensor, and what each core binds |
+| `*.bin` | `devgen::neuron_step` | packed weights, and the host's tables per position |
+
+- devgen decides and the Python only spells: a shape, offset or constant missing from the plan is an error
+  there, not a default.
+- An op whose fusion egglog did not approve fails the emit with the node and the weight. Add a fusion as a
+  rule in `crates/rewrite` first, then a kernel.
+- `near_bytes` must be 0 for every core: expert and embedding weights have one copy or share per HBM stack.
+- A new op takes a variant in `plow_asset::step_plan::Op`, a method in `neuron_ops.py` with its check in
+  `test_neuron_ops.py`, and a method of the same name in `step_program.py`.
 
 ## 7. What a kernel plan must name
 
