@@ -459,6 +459,14 @@ def price(prog, ctx, wb, kvb, bw, tflops, fp8_tflops=None, prefill_past=None, ro
     return out
 
 
+def registry_gpu(a):
+    """The registry part behind --gpu, or None where the ceilings file or overrides already give
+    every number."""
+    if getattr(a, "ceilings", None) or (a.bw and a.tflops and a.fp8_tflops):
+        return None
+    return lookup_gpu(a.gpu)
+
+
 def ceilings(a, hw):
     """(GB/s, BF16 TFLOP/s, FP8 TFLOP/s, provenance). A ceilings file from
     calibrate_ceilings.py is measured on the box; the registry is a datasheet hypothesis."""
@@ -470,6 +478,8 @@ def ceilings(a, hw):
             raise ValueError(f"{a.ceilings}: missing {', '.join(missing)}")
         bw, tf, f8 = cal["bw_gbps"], cal["bf16_tflops"], cal["fp8_tflops"]
         source = f"calibrated {cal.get('device', '?')} {cal.get('date', '')}".strip()
+    elif hw is None:
+        return a.bw, a.tflops, a.fp8_tflops, "explicit overrides"
     else:
         bw, tf, f8 = hw.bandwidth_for_bound_gbps, hw.bf16_tflops_dense, hw.fp8_tflops_dense
         source = f"registry {hw.name}, NOT calibrated"
@@ -713,8 +723,7 @@ def main():
         return
     if a.ctx is None:
         ap.error("--ctx is required for theoretical roofline analysis")
-    hw = lookup_gpu(a.gpu)
-    bw, tf, fp8_tf, source = ceilings(a, hw)
+    bw, tf, fp8_tf, source = ceilings(a, registry_gpu(a))
     progs = parse(open(a.disasm).read())
     router = load_router(a.router_table, progs)
     if not progs:

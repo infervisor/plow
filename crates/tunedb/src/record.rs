@@ -172,8 +172,14 @@ impl KernelMeasurement {
     ) -> Vec<String> {
         let mut blockers = Vec::new();
         let latency_secs = self.stats.median_ns * 1e-9;
-        let efficiency = contract.empirical_efficiency(gpu, latency_secs);
-        if !contract.satisfies_certification(gpu, latency_secs) {
+        let verdict = contract.satisfies_certification(gpu, latency_secs);
+        let (certified, efficiency) = match verdict
+            .and_then(|ok| Ok((ok, contract.empirical_efficiency(gpu, latency_secs)?)))
+        {
+            Ok(result) => result,
+            Err(error) => return vec![error.to_string()],
+        };
+        if !certified {
             let threshold = match contract.bound_category {
                 kernelcaps::BoundCategory::MemoryBoundHbm
                 | kernelcaps::BoundCategory::MemoryBoundL2 => 0.80,
@@ -416,7 +422,7 @@ mod tests {
             4096 * 4096 * 2,
         );
 
-        let t_min = contract.theoretical_min_latency_secs(gpu);
+        let t_min = contract.theoretical_min_latency_secs(gpu).unwrap();
         // Fast enough: 1.1x t_min -> ~91% efficiency >= 80%
         record.stats.median_ns = t_min * 1.1 * 1e9;
         assert!(record.contract_blockers(&contract, gpu).is_empty());
@@ -426,5 +432,36 @@ mod tests {
         let blockers = record.contract_blockers(&contract, gpu);
         assert_eq!(blockers.len(), 1);
         assert!(blockers[0].contains("certification threshold"));
+    }
+
+    /// A prefill GEMM is judged against the peak of the part it ran on, not an H100's.
+    #[test]
+    fn compute_certification_uses_the_measured_part() {
+        let flops = 2 * 4096 * 4096 * 4096_u64;
+        let contract = kernelcaps::BlockContract::new(
+            "gemm_test",
+            kernelcaps::BoundCategory::ComputeBoundTensorCore,
+            hwspec::MmaDtype::Bf16,
+            flops,
+            0,
+        );
+        // (part, TFLOP/s attained, certified)
+        for (gpu, attained, certified) in [
+            ("H100 SXM5", 800.0, true),
+            ("H100 PCIe", 600.0, true),
+            ("MI350X", 1200.0, false),
+            ("MI350X", 1800.0, true),
+            ("RTX 5090", 200.0, true),
+        ] {
+            let mut record = measurement(Correctness::Pass);
+            record.stats.median_ns = flops as f64 / (attained * 1e12) * 1e9;
+            let gpu = hwspec::registry::lookup(gpu).unwrap();
+            let blockers = record.contract_blockers(&contract, gpu);
+            assert_eq!(blockers.is_empty(), certified, "{}: {blockers:?}", gpu.name);
+        }
+        // No published or measured peak: refused, not certified.
+        let b200 = hwspec::registry::lookup("B200").unwrap();
+        let blockers = measurement(Correctness::Pass).contract_blockers(&contract, b200);
+        assert!(blockers[0].contains("estimate"), "{blockers:?}");
     }
 }

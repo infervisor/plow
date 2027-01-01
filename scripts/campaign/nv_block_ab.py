@@ -100,8 +100,8 @@ def score(out, ceilings=None, router_table=None, gpu="h100"):
         raise ValueError("arms measured different point sets")
     text, desc = block_roofline.disassemble(out / "treatment", str(out / "plowrt"))
     progs = block_roofline.op_roof.parse(text)
-    ns = argparse.Namespace(ceilings=ceilings, bw=None, tflops=None, fp8_tflops=None)
-    bw, tf, f8, source = block_roofline.op_roof.ceilings(ns, block_roofline.lookup_gpu(gpu))
+    ns = argparse.Namespace(ceilings=ceilings, gpu=gpu, bw=None, tflops=None, fp8_tflops=None)
+    bw, tf, f8, source = block_roofline.op_roof.ceilings(ns, block_roofline.op_roof.registry_gpu(ns))
     router = block_roofline.op_roof.load_router(router_table, progs)
     m = {arm: arms[arm][0] for arm in ARMS}
     treat = {k: (m["treat"][k] + m["treat2"][k]) / 2 for k in points}

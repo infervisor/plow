@@ -2365,6 +2365,7 @@ dependencies = [
 name = "kernelcaps"
 version = "0.1.4"
 dependencies = [
+ "costmodel",
  "hwspec",
  "packet",
 ]

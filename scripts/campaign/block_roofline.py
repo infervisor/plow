@@ -232,7 +232,7 @@ def main():
     progs = op_roof.parse(text)
     if not progs:
         sys.exit(f"{a.block}: no programs in the disassembly")
-    bw, tf, f8, source = op_roof.ceilings(a, lookup_gpu(a.gpu))
+    bw, tf, f8, source = op_roof.ceilings(a, op_roof.registry_gpu(a))
     router = op_roof.load_router(a.router_table, progs)
     plow, current = load_sweep(a.plow), load_sweep(a.current)
     for spec in a.point:

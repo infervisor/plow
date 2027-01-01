@@ -414,7 +414,7 @@ sm90_wg_commit(); sm90_wg_wait<0>();
 | quantity | datasheet (H100 SXM) | plow-calibrated | where it lives |
 |---|---|---|---|
 | HBM read | 3352 GB/s (3.35 TB/s) | **3094 GB/s** (92%); copy 3043 GB/s | datasheet: `h100.rs` `bandwidth: GBps(3352.0)` (`bandwidth_measured: None`), `roofline.py`; calibrated: `ceilings.json` 2026-10-29 (scratch, `block-harness/validate/`) cited in `recipes/infervisor/qwen3.8-27b/sm90a-h100-tp1-fp8.toml` header |
-| BF16 dense | 989 TF (1979 sparse / 2) | **771.3 TF** (78%; 8192³ torch.matmul) | `crates/costmodel/src/roofline.rs:peak_compute_tflops`, `roofline.py`; calibrated: `ceilings.json` |
+| BF16 dense | 989 TF (1979 sparse / 2) | **771.3 TF** (78%; 8192³ torch.matmul) | `crates/costmodel/src/roofline.rs:compute_peak`, `roofline.py`; calibrated: `ceilings.json` |
 | FP8 e4m3 dense | 1979 TF (3958 sparse / 2) | **1407 TF** (71%; `_scaled_mm`) | same; recipe comment "ceilings 3094 GB/s / 1407 FP8 TFLOP/s" |
 | INT8 dense | 1979 TOPS | not calibrated | vendor page |
 | practical stream (doc folklore) | — | "~2.9 TB/s practical" | `docs/runtime/attention-roofline.md` |
