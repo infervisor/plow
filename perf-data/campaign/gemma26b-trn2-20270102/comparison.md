@@ -36,7 +36,20 @@ BF16 model's layer outputs. The current token's own key and value are used, but 
 | 3 | 0.99998 | 0.6% | 7.97 | 3.80 ms |
 | 4 | 0.99999 | 0.4% | 8.00 | 3.80 ms |
 
-Not run yet: a global layer, the split over 8 cores, and layers fed by each other's output.
+Split over 8 cores (one KV head and 16 experts each, two all-reduces), layer 0 gives the same output at 32 rows and
+0.999997 at 1 row, and all cores end with identical values.
+
+Layers 0 to 4 in one program, each fed by the one before, on 8 cores (host clock, launch included):
+
+| Exchange | Rows | 5 layers | Output cosine after layer 4 |
+|---|---|---|---|
+| none (timing only) | 32 | 2.53 ms | |
+| FP32 | 32 | 3.60 ms | 0.99995 |
+| BF16 | 32 | 3.04 ms | 0.99995 |
+| BF16, second exchange in two parts | 32 | 2.94 ms | 0.99995 |
+| FP32 | 1 | 2.41 ms | 0.99999 |
+
+The 1-row program still runs all 128 experts. Not run yet: a global layer, and experts loaded by route.
 
 ## What changed a kernel
 
