@@ -41,9 +41,9 @@ pub const TRAINIUM2: GpuSpec = GpuSpec {
         capacity: Bytes::gib(96),
         // Chip page and instance table (46.4 TB/s over 16 chips). The NKI guide rounds to 3 TB/s.
         bandwidth: GBps(2900.0),
-        // `calibrate_neuron.py --chip`, 32 KiB per partition, 8 cores reading at once: 2500 to 2523
-        // over 13 chips of a trn2.48xlarge. One core alone reads 433.
-        bandwidth_measured: Some(GBps(2510.0)),
+        // 8 cores streaming BF16 weights through a 32-row GEMM together: 352 each on average. The
+        // read-only `calibrate_neuron.py --chip` probe stops at 2510.
+        bandwidth_measured: Some(GBps(2818.0)),
         // Four stacks at the 1024-bit HBM stack width; the documentation states no bus width.
         bus_width_bits: 4096,
     },
