@@ -29,7 +29,7 @@ Three things decide whether a family is tunable at all:
 | MLA / latent | 4 | decode≡gather (GATHER flag) | GF ladder | AMD yes (DSA bench) | partial |
 | DSA / sparse select | 3 | distinct | fixed `<128,32>` | **AMD yes, strongest** | tunable on AMD |
 | Norm / elementwise | 13 | all distinct | few | NV oracle exists, untimed | low value |
-| Convolution (speech codecs) | 2 | Hopper arms per shape; Ada direct entries (`speech_gemm_conv_node`) | Hopper `codec_conv_arms.jsonl`; Ada `gemm_conv_tile` | none: a kernel swap can change a layer's precision unseen | measured by hand, per part |
+| Convolution (speech codecs) | 2 | Hopper arms per shape; Ada direct entries (`speech_conv_*`) | Hopper `codec_conv_arms.jsonl`; Ada `CONV_TILES` | none: a kernel swap can change a layer's precision unseen | measured by hand, per part |
 | Token | 3 | distinct | none | — | low value |
 | Collectives | 6 | 2 real, 2 stubs, 2 absent | `PLOW_XR_CUS` | AMD yes (2-GPU) | **needs N≥2 GPUs** |
 | Recurrence (Mamba) | 1 | 1 | none | **none, never run on GPU** | **not tunable** |

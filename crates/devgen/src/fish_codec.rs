@@ -1972,6 +1972,7 @@ fn program_for(
             },
         )?;
     }
+    p.isolate_direct_convs();
     Ok((p.finish(n), pos))
 }
 
@@ -2474,6 +2475,7 @@ fn mimi_program_for(
         "state.codec.dec.out".into(),
         scales - 1,
     )?;
+    p.isolate_direct_convs();
     Ok((p.finish(n), pos))
 }
 

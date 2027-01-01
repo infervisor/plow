@@ -9049,20 +9049,28 @@ extern "C" __global__ void __launch_bounds__(256) speech_depthwise_node(const Pl
 #endif
 
 #if PLOW_NV_SPEECH && PLOW_SPEECH_CONV_TF32_1X && defined(PLOW_NV_ADA)
-/* ---- Direct entry of the convs that are plain GEMMs: pointwise Conv1d and phase-major
- * ConvTranspose1d. Same products, accumulation order and bits as `sp_tf32_1x_conv_ada`, without
- * what a tile paid there around its GEMM: a division a row, arguments reread from the stack, scalar
- * loads of every fragment, and 128-row tiles half empty under a few streams. ---- */
+/* ---- Direct entries of the convs that are plain GEMMs: Conv1d (tap-major when it has taps, dilated,
+ * unpadded) and phase-major ConvTranspose1d. Same products, accumulation order and bits as
+ * `sp_tf32_1x_conv_ada`, whatever the tile, without what one paid there around its GEMM: a division
+ * a row, arguments reread from the stack, scalar loads of every fragment, and a tile so large that
+ * few streams left most of it, or most SMs, empty. ---- */
 __device__ __forceinline__ void sp_tf32_ldsm4(unsigned (&r)[4], const float* s) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((unsigned)__cvta_generic_to_shared(s)));
 }
 
-template <unsigned BM, unsigned BN, unsigned NS>
-static __device__ __forceinline__ void sp_tf32_gemm_node(const SpConvArgs& a, bool transpose) {
-    constexpr unsigned BK = 32u, LD = BK + 4u, SA = BM * LD, ST = SA + BN * LD, LDO = BN + 4u;
-    constexpr unsigned RM = BM / 4u, RN = BN / 2u, MI = RM / 16u, NI = RN / 8u, AP = BM / 32u;
+__device__ __forceinline__ void sp_tf32_ldsm2(unsigned (&r)[4], const float* s) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"((unsigned)__cvta_generic_to_shared(s)));
+}
+/* One GEMM a phase: BM rows x BN outputs a tile, its inputs in BK-wide slices, NS of them in flight. */
+template <unsigned BM, unsigned BN, unsigned BK, unsigned NS>
+static __device__ __forceinline__ void sp_tf32_conv_tile(const SpConvArgs& a, bool transpose) {
+    constexpr unsigned LD = BK + 4u, SA = BM * LD, ST = SA + BN * LD, LDO = BN + 4u;
+    constexpr unsigned WM = BM / 16u < 4u ? BM / 16u : 4u, WN = BN / 8u < 8u / WM ? BN / 8u : 8u / WM;
+    constexpr unsigned RM = BM / WM, RN = BN / WN, MI = RM / 16u, NI = RN / 8u;
+    constexpr unsigned KP = BK / 4u, RS = PLOW_NV_THREADS / KP, AP = BM > RS ? BM / RS : 1u, TR = BN / 4u;
     const float* __restrict__ const x = a.x;
     const float* __restrict__ const w = (const float*)a.w;
     const float* __restrict__ const bias = a.bias;
@@ -9071,13 +9079,13 @@ static __device__ __forceinline__ void sp_tf32_gemm_node(const SpConvArgs& a, bo
     float* const sm = sp_smem;
     const unsigned batch = a.batch, in_rows = a.in_rows, out_rows = a.out_rows, cin = a.cin, cout = a.cout;
     const unsigned S = transpose ? a.stride : 1u, before = transpose ? a.before : 0u, kernel = a.kernel;
-    const unsigned w_stride = (transpose ? a.ptaps : 1u) * cin, tn = cout / BN;
+    const int step = transpose ? -1 : (int)a.dil;
+    const unsigned w_stride = a.ptaps * cin, tn = cout / BN;
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g = lane >> 2, t = lane & 3u;
-    const unsigned wm = (warp >> 1) * RM, wn = (warp & 1u) * RN, r0 = tid >> 3, c4 = (tid & 7u) * 4u;
-    /* ldmatrix: a lane names one 16-byte row of one of four 8 x 4 tiles. */
+    const unsigned wm = warp / WN * RM, wn = warp % WN * RN, r0 = tid / KP, c4 = tid % KP * 4u;
+    const bool active = warp < WM * WN;
     const unsigned la = (lane & 15u) * LD + (lane >> 4) * 4u;
     const unsigned lb = ((lane & 7u) + (lane >> 4) * 8u) * LD + ((lane >> 3) & 1u) * 4u;
-    /* Phase p's rows: the inputs q in [lo, lo + n) whose output q * S + p - before exists. */
     auto phase = [&](unsigned p, unsigned& lo, unsigned& n) {
         lo = before > p ? (before - p + S - 1u) / S : 0u;
         const unsigned hi = (out_rows + before - p + S - 1u) / S;
@@ -9091,30 +9099,35 @@ static __device__ __forceinline__ void sp_tf32_gemm_node(const SpConvArgs& a, bo
         for (unsigned c; rem >= (c = phase(p, lo, n)); p++) rem -= c;
         const unsigned M = batch * n, m0 = rem / tn * BM, n0 = rem % tn * BN;
         const unsigned taps = (kernel - p + S - 1u) / S, nk = taps * cin / BK;
-        /* m / n for m < 2^32 / n. */
+        /* m / n: the high product is one too many at some rows once m * n passes 2^32. */
         const unsigned inv = 0xffffffffu / n + 1u;
-        auto item = [&](unsigned m) { return n == 1u ? m : __umulhi(m, inv); };
+        auto item = [&](unsigned m) {
+            const unsigned b = n == 1u ? m : __umulhi(m, inv);
+            return b * n > m ? b - 1u : b;
+        };
         const float* const wb = w + ((size_t)p * cout + n0) * w_stride + c4;
         const float* xa[AP];
         int q[AP];
 #pragma unroll
         for (unsigned i = 0u; i < AP; i++) {
-            const unsigned m = m0 + r0 + i * 32u, b = item(m);
+            const unsigned m = m0 + r0 + i * RS, b = item(m);
             q[i] = m < M ? (int)(lo + m - b * n) : INT_MIN / 2;
             xa[i] = x + (size_t)(b * in_rows) * cin + c4;
         }
         auto issue = [&](unsigned kt) {
             float* const as = sm + (kt % NS) * ST;
             const unsigned k = kt * BK, tap = k >= cin ? k / cin : 0u, ci = k - tap * cin;
+            const int off = (int)tap * step;
 #pragma unroll
             for (unsigned i = 0u; i < AP; i++) {
-                const unsigned u = (unsigned)(q[i] - (int)tap);
-                float* const d = as + (r0 + i * 32u) * LD + c4;
+                if (r0 + i * RS >= BM) break;
+                const unsigned u = (unsigned)(q[i] + off);
+                float* const d = as + (r0 + i * RS) * LD + c4;
                 if (u < in_rows) sp_cp16(d, xa[i] + (size_t)u * cin + ci, true);
                 else *(float4*)d = make_float4(0.f, 0.f, 0.f, 0.f);
             }
 #pragma unroll
-            for (unsigned r = r0; r < BN; r += 32u) sp_cp16(as + SA + r * LD + c4, wb + (size_t)r * w_stride + k, true);
+            for (unsigned r = r0; r < BN; r += RS) sp_cp16(as + SA + r * LD + c4, wb + (size_t)r * w_stride + k, true);
             asm volatile("cp.async.commit_group;\n" ::);
         };
         float acc[MI][NI][4];
@@ -9130,42 +9143,46 @@ static __device__ __forceinline__ void sp_tf32_gemm_node(const SpConvArgs& a, bo
             if (kt + NS - 1u < nk) issue(kt + NS - 1u);
             const float* const as = sm + (kt % NS) * ST + wm * LD + la;
             const float* const bs = sm + (kt % NS) * ST + SA + wn * LD + lb;
+            if (active) {
 #pragma unroll
-            for (unsigned ks = 0u; ks < BK; ks += 8u) {
-                unsigned ah[MI][4];
+                for (unsigned ks = 0u; ks < BK; ks += 8u) {
+                    unsigned ah[MI][4];
 #pragma unroll
-                for (unsigned i = 0u; i < MI; i++) sp_tf32_ldsm4(ah[i], as + i * 16u * LD + ks);
+                    for (unsigned i = 0u; i < MI; i++) sp_tf32_ldsm4(ah[i], as + i * 16u * LD + ks);
 #pragma unroll
-                for (unsigned j = 0u; j < NI; j += 2u) {
-                    unsigned bh[4];
-                    sp_tf32_ldsm4(bh, bs + j * 8u * LD + ks);
+                    for (unsigned j = 0u; j < NI; j += 2u) {
+                        unsigned bh[4];
+                        if (NI == 1u) sp_tf32_ldsm2(bh, bs + ks);
+                        else sp_tf32_ldsm4(bh, bs + j * 8u * LD + ks);
 #pragma unroll
-                    for (unsigned i = 0u; i < MI; i++) {
-                        sp_mma_tf32(acc[i][j], ah[i], bh[0], bh[1]);
-                        sp_mma_tf32(acc[i][j + 1u], ah[i], bh[2], bh[3]);
+                        for (unsigned i = 0u; i < MI; i++) {
+                            sp_mma_tf32(acc[i][j], ah[i], bh[0], bh[1]);
+                            if (j + 1u < NI) sp_mma_tf32(acc[i][(j + 1u) % NI], ah[i], bh[2], bh[3]);
+                        }
                     }
                 }
             }
-            /* The next round's copies overwrite this stage, or the epilogue does. */
             if (NS == 2u || kt + 1u == nk) __syncthreads();
         }
+        if (active) {
 #pragma unroll
-        for (unsigned j = 0u; j < NI; j++)
+            for (unsigned j = 0u; j < NI; j++)
 #pragma unroll
-            for (unsigned i = 0u; i < 2u * MI; i++)
-                *(float2*)(sm + (wm + i * 8u + g) * LDO + wn + j * 8u + 2u * t) =
-                    make_float2(acc[i >> 1][j][(i & 1u) * 2u], acc[i >> 1][j][(i & 1u) * 2u + 1u]);
+                for (unsigned i = 0u; i < 2u * MI; i++)
+                    *(float2*)(sm + (wm + i * 8u + g) * LDO + wn + j * 8u + 2u * t) =
+                        make_float2(acc[i >> 1][j][(i & 1u) * 2u], acc[i >> 1][j][(i & 1u) * 2u + 1u]);
+        }
         __syncthreads();
-        constexpr unsigned TR = BN / 4u;
-        const unsigned ec = (tid % TR) * 4u;
-        const float4 bv = bias ? *(const float4*)(bias + n0 + ec) : make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-        for (unsigned r = tid / TR; r < BM; r += PLOW_NV_THREADS / TR) {
-            const unsigned m = m0 + r, b = item(m);
-            if (m >= M) continue;
+        for (unsigned e4 = tid; e4 < BM * TR; e4 += PLOW_NV_THREADS) {
+            const unsigned r = e4 / TR, ec = e4 % TR * 4u, m = m0 + r;
+            if (m >= M) break;
+            const unsigned b = item(m);
             const size_t e = ((size_t)b * out_rows + (lo + m - b * n) * S + p - before) * cout + n0 + ec;
             float4 v = *(const float4*)(sm + r * LDO + ec);
-            v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
+            if (bias) {
+                const float4 bv = *(const float4*)(bias + n0 + ec);
+                v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
+            }
             if (res) {
                 const float4 rv = *(const float4*)(res + e);
                 v.x += rv.x; v.y += rv.y; v.z += rv.z; v.w += rv.w;
@@ -9182,17 +9199,222 @@ extern "C" __global__ void __launch_bounds__(256) speech_fp32_conv_node(const Pl
     d_conv1d_f32(in, T, in->op == PLOW_DOP_CONV_TRANSPOSE1D_F32, blockIdx.x, gridDim.x, nullptr);
 }
 
-/* Tile shapes as `speech_flag_layout::gemm_conv_tile` sizes their shared memory. */
-extern "C" __global__ void __launch_bounds__(256) speech_gemm_conv_node(const PlowDevInst* in, void* const* T) {
-    const bool transpose = in->op == PLOW_DOP_CONV_TRANSPOSE1D_F32;
-    SpConvArgs a;
-    if (!sp_conv_args(in, T, transpose, a)) { __trap(); return; }
-    if (a.cout == 32u) sp_tf32_gemm_node<128u, 32u, 2u>(a, transpose);
-    else if (transpose && a.cout > 512u) sp_tf32_gemm_node<64u, 32u, 3u>(a, transpose);
-    else if (a.cout % 128u == 0u && a.batch > 8u) sp_tf32_gemm_node<128u, 128u, 2u>(a, transpose);
-    else if (transpose && a.cout % 128u == 0u) sp_tf32_gemm_node<64u, 128u, 2u>(a, transpose);
-    else sp_tf32_gemm_node<128u, 64u, 3u>(a, transpose);
+/* The tiles of `speech_flag_layout::CONV_TILES`, which picks one per shape and stream count. */
+#define SP_CONV_TILE(BM, BN, BK, NS)                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) speech_conv_##BM##x##BN##x##BK##x##NS(                \
+        const PlowDevInst* in, void* const* T) {                                                            \
+        const bool transpose = in->op == PLOW_DOP_CONV_TRANSPOSE1D_F32;                                     \
+        SpConvArgs a;                                                                                       \
+        if (!sp_conv_args(in, T, transpose, a)) { __trap(); return; }                                       \
+        sp_tf32_conv_tile<BM##u, BN##u, BK##u, NS##u>(a, transpose);                                        \
+    }
+SP_CONV_TILE(16, 16, 128, 3)
+SP_CONV_TILE(16, 32, 64, 3)
+SP_CONV_TILE(64, 32, 32, 3)
+SP_CONV_TILE(128, 32, 32, 2)
+SP_CONV_TILE(128, 64, 32, 2)
+SP_CONV_TILE(128, 96, 32, 2)
+SP_CONV_TILE(128, 128, 32, 2)
+#undef SP_CONV_TILE
+
+/* acc = a[16 MI][taps * C] * w^T: slice `kt` of the A operand is BK columns of the window, `step` rows
+ * further down a tap. Two stages of BN weight rows in flight. */
+template <unsigned C, unsigned BN, unsigned BK, unsigned MI, unsigned NI>
+static __device__ __forceinline__ void sp_unit_gemm(float (&acc)[MI][NI][4], const float* a, const float* w, float* bs,
+                                                    unsigned taps, unsigned step, unsigned la, unsigned lb) {
+    constexpr unsigned LDX = C + 4u, LD = BK + 4u, ST = BN * LD, SL = C / BK;
+    const unsigned r0 = threadIdx.x >> 3, c4 = (threadIdx.x & 7u) * 4u, stride = taps * C, nk = taps * SL;
+#pragma unroll
+    for (unsigned i = 0u; i < MI; i++)
+#pragma unroll
+        for (unsigned j = 0u; j < NI; j++) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+    auto issue = [&](unsigned kt) {
+#pragma unroll
+        for (unsigned r = r0; r < BN; r += 32u)
+            sp_cp16(bs + (kt & 1u) * ST + r * LD + c4, w + (size_t)r * stride + kt * BK + c4, true);
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    issue(0u);
+    for (unsigned kt = 0u; kt < nk; kt++) {
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        if (kt + 1u < nk) issue(kt + 1u);
+        const unsigned tap = kt / SL;
+        const float* const as = a + tap * step * LDX + (kt - tap * SL) * BK + la;
+        const float* const bt = bs + (kt & 1u) * ST + lb;
+#pragma unroll
+        for (unsigned ks = 0u; ks < BK; ks += 8u) {
+            unsigned ah[MI][4];
+#pragma unroll
+            for (unsigned i = 0u; i < MI; i++) sp_tf32_ldsm4(ah[i], as + i * 16u * LDX + ks);
+#pragma unroll
+            for (unsigned j = 0u; j < NI; j += 2u) {
+                unsigned bh[4];
+                if (j + 1u < NI) sp_tf32_ldsm4(bh, bt + j * 8u * LD + ks);
+                else sp_tf32_ldsm2(bh, bt + j * 8u * LD + ks);
+#pragma unroll
+                for (unsigned i = 0u; i < MI; i++) {
+                    sp_mma_tf32(acc[i][j], ah[i], bh[0], bh[1]);
+                    if (j + 1u < NI) sp_mma_tf32(acc[i][(j + 1u) % NI], ah[i], bh[2], bh[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
 }
+
+/* One residual unit of a stateful SnakeBeta codec decoder in one launch: the six ops in[0..6)
+ *   z = [state ; x], state' = tail(z), z = snake(z), c = conv(z) (dilated taps), c = snake(c),
+ *   out = x + pointwise(c)
+ * without z and c ever reaching memory (`speech_stream_store_node` then keeps state', from x). All C channels of BM
+ * rows share a tile: the window of z is activated once into shared memory, and the activated c
+ * takes its place. Same products, order and bits as the ops one by one. C = NH * 96 outputs, a
+ * half at a time. */
+template <unsigned C, unsigned BM>
+static __device__ __forceinline__ void sp_codec_unit(const PlowDevInst* in0, void* const* T) {
+    constexpr unsigned BN = 96u, NH = C / BN, BK = 32u, LDX = C + 4u, LD = BK + 4u;
+    constexpr unsigned WM = BM < 64u ? 2u : 4u, WN = 8u / WM, RM = BM / WM, RN = BN / WN, MI = RM / 16u, NI = RN / 8u, C4 = C / 4u;
+    const PlowDevInst *in = in0, *const sn1 = in0 + 2, *const c7 = in0 + 3, *const sn2 = in0 + 4, *const c1 = in0 + 5;
+    const float* const x = (const float*)T[in->t[1]];
+    const float* const state = (const float*)T[in->t[2]];
+    const unsigned* const slot = (const unsigned*)T[in->t[3]];
+    const unsigned* const pos = (const unsigned*)T[in->t[5]];
+    const unsigned B = in->i[0], L = in->i[1], N = in->i[2], taps = c7->i[4], dil = c7->i[6];
+    const float *const pa = (const float*)T[sn1->t[2]], *const qa = (const float*)T[sn2->t[2]];
+    const float *const w7 = (const float*)T[c7->t[2]], *const b7 = (const float*)T[c7->t[3]];
+    const float *const w1 = (const float*)T[c1->t[2]], *const b1 = (const float*)T[c1->t[3]];
+    float* const out = (float*)T[c1->t[0]];
+    float *const xs = sp_smem, *const bs = xs + (BM + L) * LDX;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g = lane >> 2, t = lane & 3u;
+    const unsigned wm = warp / WN * RM, wn = warp % WN * RN;
+    const unsigned la = (wm + (lane & 15u)) * LDX + (lane >> 4) * 4u;
+    const unsigned lb = (wn + (lane & 7u) + (lane >> 4) * 8u) * LD + ((lane >> 3) & 1u) * 4u;
+    const unsigned per = (N + BM - 1u) / BM;
+    for (unsigned tile = blockIdx.x; tile < B * per; tile += gridDim.x) {
+        const unsigned b = tile / per, t0 = (tile - b * per) * BM;
+        if (slot[b] >= in->fj[1].u) __trap();
+        const float* const xb = x + (size_t)b * N * C;
+        const float* const sb = pos[b] ? state + (size_t)slot[b] * L * C : nullptr;
+        /* L2 loads: x and the state may be written earlier in the same graph. */
+        for (unsigned e0 = tid; e0 < (BM + L) * C4; e0 += 8u * PLOW_NV_THREADS) {
+            float4 v[8];
+#pragma unroll
+            for (unsigned q = 0u; q < 8u; q++) {
+                const unsigned e = e0 + q * PLOW_NV_THREADS, r = e / C4, c = (e - r * C4) * 4u, u = t0 + r;
+                v[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (e >= (BM + L) * C4 || u >= L + N) continue;
+                if (u >= L) v[q] = __ldcg((const float4*)(xb + (size_t)(u - L) * C + c));
+                else if (sb) v[q] = __ldcg((const float4*)(sb + (size_t)u * C + c));
+            }
+#pragma unroll
+            for (unsigned q = 0u; q < 8u; q++) {
+                const unsigned e = e0 + q * PLOW_NV_THREADS, r = e / C4, c = (e - r * C4) * 4u;
+                if (e >= (BM + L) * C4) break;
+                const float4 a = __ldg((const float4*)(pa + c)), f = __ldg((const float4*)(pa + C + c));
+                *(float4*)(xs + r * LDX + c) =
+                    make_float4(sp_snake_beta(v[q].x, a.x, f.x), sp_snake_beta(v[q].y, a.y, f.y),
+                                sp_snake_beta(v[q].z, a.z, f.z), sp_snake_beta(v[q].w, a.w, f.w));
+            }
+        }
+        float acc[NH][MI][NI][4];
+#pragma unroll
+        for (unsigned h = 0u; h < NH; h++)
+            sp_unit_gemm<C, BN, BK, MI, NI>(acc[h], xs, w7 + (size_t)h * BN * taps * C, bs, taps, dil, la, lb);
+#pragma unroll
+        for (unsigned h = 0u; h < NH; h++)
+#pragma unroll
+            for (unsigned j = 0u; j < NI; j++) {
+                const unsigned n = h * BN + wn + j * 8u + 2u * t;
+                const float2 bv = b7 ? *(const float2*)(b7 + n) : make_float2(0.f, 0.f);
+                const float2 a = *(const float2*)(qa + n), f = *(const float2*)(qa + C + n);
+#pragma unroll
+                for (unsigned i = 0u; i < 2u * MI; i++) {
+                    const float* const v = acc[h][i >> 1][j] + (i & 1u) * 2u;
+                    *(float2*)(xs + (wm + i * 8u + g) * LDX + n) =
+                        make_float2(sp_snake_beta(v[0] + bv.x, a.x, f.x), sp_snake_beta(v[1] + bv.y, a.y, f.y));
+                }
+            }
+#pragma unroll
+        for (unsigned h = 0u; h < NH; h++)
+            sp_unit_gemm<C, BN, BK, MI, NI>(acc[h], xs, w1 + (size_t)h * BN * C, bs, 1u, 0u, la, lb);
+#pragma unroll
+        for (unsigned h = 0u; h < NH; h++)
+#pragma unroll
+            for (unsigned j = 0u; j < NI; j++)
+#pragma unroll
+                for (unsigned i = 0u; i < 2u * MI; i++)
+                    *(float2*)(xs + (wm + i * 8u + g) * LDX + h * BN + wn + j * 8u + 2u * t) =
+                        make_float2(acc[h][i >> 1][j][(i & 1u) * 2u], acc[h][i >> 1][j][(i & 1u) * 2u + 1u]);
+        __syncthreads();
+        for (unsigned e0 = tid; e0 < BM * C4; e0 += PLOW_NV_THREADS) {
+            const unsigned r = e0 / C4, c = (e0 - r * C4) * 4u, u = t0 + r;
+            if (u >= N) break;
+            float4 v = *(const float4*)(xs + r * LDX + c);
+            const float4 bv = b1 ? *(const float4*)(b1 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 rv = __ldcg((const float4*)(xb + (size_t)u * C + c));
+            v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
+            v.x += rv.x; v.y += rv.y; v.z += rv.z; v.w += rv.w;
+            *(float4*)(out + ((size_t)b * N + u) * C + c) = v;
+        }
+        __syncthreads();
+    }
+}
+
+/* z = snake([state ; x]) for in[0] (StreamTailF32 gather) and in[2] (its SnakeBeta in place) in one
+ * pass: the gather's rows through the activation's expression. */
+extern "C" __global__ void __launch_bounds__(256) speech_stream_snake_node(const PlowDevInst* in, void* const* T) {
+    float* const z = (float*)T[in->t[0]];
+    const float *const x = (const float*)T[in->t[1]], *const state = (const float*)T[in->t[2]];
+    const unsigned *const slot = (const unsigned*)T[in->t[3]], *const pos = (const unsigned*)T[in->t[5]];
+    const float* const pa = (const float*)T[in[2].t[2]];
+    const unsigned B = in->i[0], L = in->i[1], N = in->i[2], C = in->i[3], C4 = C / 4u, R = L + N;
+    const unsigned total = B * R * C4, step = gridDim.x * PLOW_NV_THREADS;
+    for (unsigned e0 = blockIdx.x * PLOW_NV_THREADS + threadIdx.x; e0 < total; e0 += 8u * step) {
+        float4 v[8];
+#pragma unroll
+        for (unsigned q = 0u; q < 8u; q++) {
+            const unsigned e = e0 + q * step, rr = e / C4, c = (e - rr * C4) * 4u, b = rr / R, u = rr - b * R;
+            v[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (e >= total) continue;
+            if (u >= L) v[q] = __ldcg((const float4*)(x + ((size_t)b * N + u - L) * C + c));
+            else if (pos[b]) {
+                if (slot[b] >= in->fj[1].u) __trap();
+                v[q] = __ldcg((const float4*)(state + ((size_t)slot[b] * L + u) * C + c));
+            }
+        }
+#pragma unroll
+        for (unsigned q = 0u; q < 8u; q++) {
+            const unsigned e = e0 + q * step, rr = e / C4, c = (e - rr * C4) * 4u;
+            if (e >= total) break;
+            const float4 a = __ldg((const float4*)(pa + c)), f = __ldg((const float4*)(pa + C + c));
+            *(float4*)(z + (size_t)rr * C + c) =
+                make_float4(sp_snake_beta(v[q].x, a.x, f.x), sp_snake_beta(v[q].y, a.y, f.y),
+                            sp_snake_beta(v[q].z, a.z, f.z), sp_snake_beta(v[q].w, a.w, f.w));
+        }
+    }
+}
+
+/* The store in[1] of the gather in[0]'s tail, from the gather's own source: z is activated or was
+ * never written. After every reader of the old state. */
+extern "C" __global__ void __launch_bounds__(256) speech_stream_store_node(const PlowDevInst* in, void* const* T) {
+    PlowDevInst s = in[1];
+    s.t[1] = in->t[1];
+    s.t[5] = in->t[5];
+    s.i[6] = s.i[3];
+    s.i[7] = 4u;
+    d_stream_tail_f32(&s, T, blockIdx.x, gridDim.x);
+}
+
+#define SP_CODEC_UNIT(C, BM)                                                                                 \
+    extern "C" __global__ void __launch_bounds__(256) speech_codec_unit_##C##x##BM(const PlowDevInst* in,    \
+                                                                                   void* const* T) {         \
+        sp_codec_unit<C##u, BM##u>(in, T);                                                                   \
+    }
+SP_CODEC_UNIT(96, 64)
+SP_CODEC_UNIT(96, 128)
+SP_CODEC_UNIT(192, 32)
+SP_CODEC_UNIT(192, 64)
+#undef SP_CODEC_UNIT
 #endif
 
 /* ---- AttentionF32 (203): fp32 flash attention. Optional key prefix (t6, t7, i7): item b's keys

@@ -438,15 +438,21 @@ struct LibrarySegment {
     gemm: plow_asset::speech_flag_layout::LibraryGemm,
 }
 
-/// One op on its own kernel entry of the speech object ([`speech_node`]).
+/// One op on its own kernel entry of the speech object ([`speech_node`]), or the consecutive ops one
+/// entry computes together ([`codec_unit`], [`stream_snake`]).
 ///
 /// [`speech_node`]: plow_asset::speech_flag_layout::speech_node
+/// [`codec_unit`]: plow_asset::speech_flag_layout::codec_unit
+/// [`stream_snake`]: plow_asset::speech_flag_layout::stream_snake
 #[derive(Clone, Copy)]
 struct NodeSegment {
     function: KernelFn,
     inst: u64,
+    /// 0: an earlier segment's kernel computes this one's op.
     grid: u32,
     smem: u32,
+    /// The kernel and blocks that follow on the same instructions.
+    then: Option<(KernelFn, u32)>,
 }
 
 /// `Program::_tables` index of the wait list.
@@ -1619,7 +1625,7 @@ impl CudaPacketRuntime {
         use plow_asset::speech_flag_layout::library_gemm;
         let metadata = packet::devbuild::SECT_METADATA;
         let Some(bytes) = blob.section_data_named(raw, metadata, SECTION) else {
-            return self.route_direct(blob);
+            return self.route_direct(blob, raw);
         };
         let roles = SegmentRoles::from_bytes(bytes).map_err(RuntimeError::Rejected)?;
         let reject = |index: usize, what: &str| {
@@ -1750,7 +1756,28 @@ impl CudaPacketRuntime {
     }
 
     /// Direct kernel entries for the one-op segments of a packet without library segments.
-    fn route_direct(&mut self, blob: &DevBlob) -> Result<()> {
+    fn route_direct(&mut self, blob: &DevBlob, raw: &[u8]) -> Result<()> {
+        use plow_asset::packet_pipeline::{PacketPipelines, SECTION};
+        let metadata = packet::devbuild::SECT_METADATA;
+        let pipelines = blob
+            .section_data_named(raw, metadata, SECTION)
+            .map(serde_json::from_slice::<PacketPipelines>)
+            .transpose()
+            .map_err(|e| RuntimeError::Rejected(format!("{SECTION}: {e}")))?;
+        let host: std::collections::HashSet<_> = pipelines
+            .iter()
+            .flat_map(|p| &p.pipelines)
+            .flat_map(|p| p.tensors.values().map(|t| t.name.as_str()))
+            .collect();
+        // A value only the ops of one program run see, whichever program ran before.
+        let scratch = |t: u16| {
+            !host.is_empty()
+                && !host.contains(blob.tensors[usize::from(t)].name.as_str())
+                && blob
+                    .progs
+                    .iter()
+                    .all(|p| plow_asset::speech_flag_layout::rewritten(t, &p.insts))
+        };
         for (index, p) in blob
             .progs
             .iter()
@@ -1758,9 +1785,10 @@ impl CudaPacketRuntime {
             .filter(|(_, p)| p.gq_seg_ofs.len() > 2)
         {
             let mut routed = vec![None; p.gq_seg_ofs.len() - 1];
+            let fused = self.route_streams(p, index, &scratch, &mut routed)?;
             self.route_nodes(p, index, &mut routed)?;
             if routed.iter().any(Option::is_some) {
-                let waits = super::cublaslt::ordered_waits_for(p, &routed, &[])?;
+                let waits = super::cublaslt::ordered_waits_for(p, &routed, &fused)?;
                 self.be.upload(
                     &self.programs[index]._tables[WAITS_TABLE],
                     0,
@@ -1771,6 +1799,100 @@ impl CudaPacketRuntime {
         Ok(())
     }
 
+    /// Gives the streamed activations of program `index` their fused kernels, where the object has
+    /// them: a whole residual unit, or the gather, store and activation of one segment. Names one op
+    /// of each segment in `routed` and returns the others. `scratch` tells the tensors a unit may
+    /// leave unwritten.
+    fn route_streams(
+        &mut self,
+        p: &crate::asset::devblob::DevProg,
+        index: usize,
+        scratch: &dyn Fn(u16) -> bool,
+        routed: &mut [Option<usize>],
+    ) -> Result<Vec<(usize, usize)>> {
+        use plow_asset::speech_flag_layout::{
+            codec_unit, rewritten, stream_snake, CODEC_UNIT_TILES, STREAM_SNAKE, STREAM_STORE,
+        };
+        let entry = |name| self.be.get_function(&self.module, name).ok();
+        let (Some(snake), Some(store)) = (entry(STREAM_SNAKE), entry(STREAM_STORE)) else {
+            return Ok(Vec::new());
+        };
+        let units = CODEC_UNIT_TILES.each_ref().map(|t| entry(t.entry));
+        for f in units.into_iter().flatten() {
+            self.be.set_max_dynamic_smem(f, self.smem)?;
+        }
+        let sms = self.be.sm_count();
+        // The ops of a segment, when they are consecutive.
+        let ops = |seg: usize| {
+            let (from, to) = (*p.gq_seg_ofs.get(seg)?, *p.gq_seg_ofs.get(seg + 1)?);
+            let insts = || {
+                p.gq_stream[from as usize..to as usize]
+                    .iter()
+                    .map(|e| e.inst as usize)
+            };
+            let run = insts().min()?..insts().max()? + 1;
+            run.clone().all(|i| insts().any(|j| i == j)).then_some(run)
+        };
+        let mut fused = Vec::new();
+        for seg in 0..routed.len() {
+            let Some(run) = ops(seg).filter(|r| r.len() == 3) else {
+                continue;
+            };
+            let Some(stream) = stream_snake(&p.insts[run.clone()]) else {
+                continue;
+            };
+            let at = run.start;
+            let unit = (1..4)
+                .all(|k| ops(seg + k) == Some(at + 2 + k..at + 3 + k))
+                .then(|| codec_unit(&p.insts[at..at + 6]))
+                .flatten()
+                .filter(|(_, unwritten)| {
+                    unwritten
+                        .iter()
+                        .all(|&t| scratch(t) && rewritten(t, &p.insts[at + 6..]))
+                })
+                .and_then(|(unit, _)| {
+                    let tile = unit.tile(sms, self.smem)?;
+                    let i = CODEC_UNIT_TILES.iter().position(|t| t == tile)?;
+                    Some((units[i]?, unit.tiles(tile), unit.smem(tile)))
+                });
+            // 256 quads a block; the activation waits for memory, which three blocks an SM cover.
+            let (function, grid, smem, covered) = match unit {
+                Some((f, tiles, smem)) => {
+                    let blocks = sms * 2.min(self.smem / smem).max(1);
+                    (f, tiles.clamp(1, blocks), smem, 3)
+                }
+                None => (
+                    snake,
+                    stream.quads().div_ceil(BLOCK).clamp(1, 3 * sms),
+                    0,
+                    0,
+                ),
+            };
+            let size = std::mem::size_of::<packet::dev::DevInst64>() as u64;
+            let stored = stream.stored_quads().div_ceil(BLOCK).clamp(1, sms);
+            let node = NodeSegment {
+                function,
+                inst: self.programs[index].kernarg.insts + at as u64 * size,
+                grid,
+                smem,
+                then: Some((store, stored)),
+            };
+            self.programs[index].node_segments[seg] = Some(node);
+            routed[seg] = Some(at);
+            fused.extend([(seg, at + 1), (seg, at + 2)]);
+            for k in 1..=covered {
+                self.programs[index].node_segments[seg + k] = Some(NodeSegment {
+                    grid: 0,
+                    then: None,
+                    ..node
+                });
+                routed[seg + k] = Some(at + 2 + k);
+            }
+        }
+        Ok(fused)
+    }
+
     /// Gives each one-op segment left to the interpreter between `routed` library segments of
     /// program `index` its direct kernel entry, when the object has one, and names it in `routed`.
     fn route_nodes(
@@ -1779,7 +1901,7 @@ impl CudaPacketRuntime {
         index: usize,
         routed: &mut [Option<usize>],
     ) -> Result<()> {
-        use plow_asset::speech_flag_layout::{speech_node, SpeechNode};
+        use plow_asset::speech_flag_layout::{speech_node, SpeechNode, CONV_TILES};
         // Q, K and V of one attention group (`sp_ada_bf16_gqa_bidir`): ten 16 x 136 BF16 tiles.
         const ATTENTION_SMEM: u32 = 10 * 16 * 136 * 2;
         // Each warp's partial sum and its norm (`sp_ada_bf16_gqa_decode_kv`).
@@ -1789,7 +1911,7 @@ impl CudaPacketRuntime {
         let attention = entry("speech_bidir_attention_node");
         let decode = entry("speech_decode_attention_node");
         let depthwise = entry("speech_depthwise_node");
-        let gemm_conv = entry("speech_gemm_conv_node");
+        let conv_tiles = CONV_TILES.each_ref().map(|t| entry(t.entry));
         let fp32_conv = entry("speech_fp32_conv_node");
         if let Some(f) = decode {
             self.be.set_max_dynamic_smem(f, DECODE_SMEM)?;
@@ -1797,7 +1919,7 @@ impl CudaPacketRuntime {
         if let Some(f) = attention {
             self.be.set_max_dynamic_smem(f, ATTENTION_SMEM)?;
         }
-        for f in [depthwise, gemm_conv].into_iter().flatten() {
+        for f in conv_tiles.into_iter().chain([depthwise]).flatten() {
             self.be.set_max_dynamic_smem(f, self.smem)?;
         }
         let sms = self.be.sm_count();
@@ -1815,7 +1937,15 @@ impl CudaPacketRuntime {
                 Some(SpeechNode::BidirAttention { groups }) => (attention, groups, ATTENTION_SMEM),
                 Some(SpeechNode::DecodeAttention { heads }) => (decode, heads, DECODE_SMEM),
                 Some(SpeechNode::Depthwise { tiles, smem }) => (depthwise, tiles, smem),
-                Some(SpeechNode::GemmConv { tiles, smem }) => (gemm_conv, tiles, smem),
+                Some(SpeechNode::GemmConv(conv)) => {
+                    let tile = conv.tile(sms);
+                    let at = CONV_TILES.iter().position(|t| std::ptr::eq(t, tile));
+                    (
+                        at.and_then(|i| conv_tiles[i]),
+                        conv.tiles(tile),
+                        tile.smem(),
+                    )
+                }
                 Some(SpeechNode::Fp32Conv { blocks }) => (fp32_conv, blocks, 0),
                 None => continue,
             };
@@ -1831,6 +1961,7 @@ impl CudaPacketRuntime {
                 inst: self.programs[index].kernarg.insts + u64::from(inst) * size,
                 grid: grid.clamp(1, blocks),
                 smem,
+                then: None,
             });
             *slot = Some(inst as usize);
         }
@@ -1843,14 +1974,15 @@ impl CudaPacketRuntime {
             &mut inst as *mut u64 as *mut std::ffi::c_void,
             &mut tensors as *mut u64 as *mut std::ffi::c_void,
         ];
-        self.be.launch_kernel(
-            node.function,
-            node.grid,
-            BLOCK,
-            node.smem,
-            &mut params,
-            Some(stream),
-        )
+        for (function, grid, smem) in [(node.function, node.grid, node.smem)]
+            .into_iter()
+            .chain(node.then.map(|(f, blocks)| (f, blocks, 0)))
+            .filter(|(_, grid, _)| *grid > 0)
+        {
+            self.be
+                .launch_kernel(function, grid, BLOCK, smem, &mut params, Some(stream))?;
+        }
+        Ok(())
     }
 
     fn launch_library(&self, s: &LibrarySegment, stream: &CudaStream) -> Result<()> {
@@ -1944,6 +2076,7 @@ impl CudaPacketRuntime {
                         let g = s.gemm;
                         format!("library {}x{}x{} glu={}", g.m, g.n, g.k, g.glu)
                     }
+                    (None, Some(n)) if n.grid == 0 => "fused above".into(),
                     (None, Some(n)) => format!("node grid={} smem={}", n.grid, n.smem),
                     (None, None) => "interpreter".into(),
                 };
