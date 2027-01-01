@@ -99,11 +99,10 @@ pub fn build(cfg: &Gemma4MultimodalConfig) -> Graph {
         // --- MLP block (pre-norm, post-norm, residual) ---
         let residual = x;
         let normed = nn.rmsnorm(&format!("{p}.pre_feedforward_layernorm"), x, h_text, eps);
-        let mlp = if text_cfg.layer_is_moe(layer) {
-            moe_ffn(&mut nn, text_cfg, &p, normed, h_text)
-        } else {
-            geglu_mlp(&mut nn, text_cfg, &p, normed, h_text)
-        };
+        let mut mlp = geglu_mlp(&mut nn, text_cfg, &p, normed, h_text);
+        if text_cfg.enable_moe_block {
+            mlp = super::gemma::moe_block(&mut nn, text_cfg, &p, x, mlp);
+        }
         let mlp = nn.rmsnorm(&format!("{p}.post_feedforward_layernorm"), mlp, h_text, eps);
         x = nn.add(residual, mlp);
     }
@@ -207,33 +206,6 @@ fn geglu_mlp(nn: &mut Nn, cfg: &GemmaConfig, prefix: &str, x: TensorId, h: i64) 
     let gate = nn.act(ActKind::GeluTanh, gate);
     let hidden = nn.mul(gate, up);
     nn.linear(&format!("{prefix}.mlp.down_proj"), hidden, inter, h, false)
-}
-
-/// Single expert GeGLU FFN.
-fn expert_geglu(nn: &mut Nn, prefix: &str, x: TensorId, h: i64, inter: i64) -> TensorId {
-    let gate = nn.linear(&format!("{prefix}.gate_proj"), x, h, inter, false);
-    let up = nn.linear(&format!("{prefix}.up_proj"), x, h, inter, false);
-    let gate = nn.act(ActKind::GeluTanh, gate);
-    let hidden = nn.mul(gate, up);
-    nn.linear(&format!("{prefix}.down_proj"), hidden, inter, h, false)
-}
-
-/// MoE FFN: router + representative expert.
-fn moe_ffn(nn: &mut Nn, cfg: &GemmaConfig, prefix: &str, x: TensorId, h: i64) -> TensorId {
-    let _logits = nn.moe_router(
-        &format!("{prefix}.mlp.gate"),
-        x,
-        h,
-        cfg.num_local_experts,
-        cfg.num_experts_per_tok,
-    );
-    expert_geglu(
-        nn,
-        &format!("{prefix}.mlp.experts.0"),
-        x,
-        h,
-        cfg.intermediate_size,
-    )
 }
 
 // =============================================================================

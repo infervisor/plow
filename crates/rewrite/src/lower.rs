@@ -299,6 +299,20 @@ fn term_for(
             num_experts,
             top_k,
             group: None,
+            scoring: nn_graph::op::MoeScoring::Softmax,
+            norm_topk: true,
+            ..
+        } => format!(
+            "(MoeRouterSoftmaxNorm {} {} {} {})",
+            e(0)?,
+            e(1)?,
+            num_experts,
+            top_k
+        ),
+        Op::MoeRouter {
+            num_experts,
+            top_k,
+            group: None,
             ..
         } => {
             format!("(MoeRouter {} {} {} {})", e(0)?, e(1)?, num_experts, top_k)
@@ -352,6 +366,22 @@ fn term_for(
             top_k,
             intermediate_size,
             i64::from(*block_fp8),
+        ),
+        Op::MoeStackedExperts {
+            num_experts,
+            top_k,
+            intermediate_size,
+            act: kind,
+        } => format!(
+            "(MoeStackedExperts {} {} {} {} {} {} {} {})",
+            e(0)?,
+            e(1)?,
+            e(2)?,
+            e(3)?,
+            num_experts,
+            top_k,
+            intermediate_size,
+            quote(&act(*kind)),
         ),
         Op::DsaIndexer {
             num_heads,

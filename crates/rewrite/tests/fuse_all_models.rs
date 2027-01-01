@@ -188,7 +188,7 @@ fn fuse_gemma4() {
     );
 }
 
-// --- Gemma 4 MoE (gemma-4-26B-A4B style: sparse MoE layers) ---
+// --- Gemma 4 MoE (gemma-4-26B-A4B style: experts beside the dense MLP) ---
 
 const GEMMA4_MOE: &str = r#"{
     "model_type": "gemma4_unified_text",
@@ -205,9 +205,11 @@ const GEMMA4_MOE: &str = r#"{
     "use_qk_norm": true,
     "query_pre_attn_scalar": 128.0,
     "sliding_window": 512,
-    "num_local_experts": 8,
-    "num_experts_per_tok": 2,
-    "layer_types": ["moe_sliding_attention", "moe_full_attention"],
+    "enable_moe_block": true,
+    "num_experts": 8,
+    "top_k_experts": 2,
+    "moe_intermediate_size": 128,
+    "layer_types": ["sliding_attention", "full_attention"],
     "rope_parameters": {
         "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
         "sliding_attention": {"rope_theta": 10000.0}
@@ -215,15 +217,34 @@ const GEMMA4_MOE: &str = r#"{
 }"#;
 
 #[test]
-fn gemma4_moe_fails_closed_before_rewrite() {
-    let error = build_from_config_json(GEMMA4_MOE)
+fn fuse_gemma4_moe() {
+    let g = build_from_config_json(GEMMA4_MOE).expect("build gemma4 moe");
+    let (fused, _) = rewrite::rewrite_graph(&g).expect("rewrite gemma4 moe");
+    for op in [
+        "FusedNormResidualNorm",
+        "FusedNormPairAdd",
+        "MoeRouterSoftmaxNorm",
+        "MoeStackedExperts",
+    ] {
+        assert!(
+            fused.contains(op),
+            "{op} missing from the Gemma 4 MoE graph"
+        );
+    }
+    assert_eq!(
+        fused_weights(&fused),
+        graph_weights(&g),
+        "fusion dropped or duplicated weight leaves"
+    );
+}
+
+#[test]
+fn incomplete_gemma4_moe_fails_closed_before_rewrite() {
+    let config = GEMMA4_MOE.replace("\"moe_intermediate_size\": 128,", "");
+    let error = build_from_config_json(&config)
         .expect_err("Gemma4 MoE must not use a dense or representative-expert fallback")
         .to_string();
     assert!(error.contains("Gemma 4 MoE"), "{error}");
-    assert!(
-        error.contains("exhaustive expert checkpoint binding"),
-        "{error}"
-    );
     assert!(error.contains("refusing"), "{error}");
 }
 

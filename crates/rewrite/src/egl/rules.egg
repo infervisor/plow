@@ -94,6 +94,12 @@
 (rewrite (Scale (Rope (RmsNorm ?x ?w ?eps) ?dim ?theta) ?factor)
          (FusedNormRopeScale ?x ?w ?eps ?dim ?theta ?factor))
 
+; rmsnorm-proportional-rope-fuse: Gemma 4's full-attention layers rotate part of the head at
+; frequencies spaced over all of it, a distinct base op.
+; rule: rmsnorm-proportional-rope-fuse
+(rewrite (ProportionalRope (RmsNorm ?x ?w ?eps) ?dim ?theta ?freq)
+         (FusedNormProportionalRope ?x ?w ?eps ?dim ?theta ?freq))
+
 ; === Residual-add + Norm fusions (every LLM block boundary) ===
 
 ; residual-rmsnorm-fuse: RmsNorm consuming an add → single-pass kernel.
@@ -141,6 +147,12 @@
 ; rule: norm-residual-scale-rmsnorm-fuse
 (rewrite (RmsNorm (Ew "mul" (Ew "add" ?a (RmsNorm ?b ?w1 ?e1)) ?s) ?w2 ?e2)
          (FusedNormResidualScaleNorm ?a ?b ?w1 ?e1 ?s ?w2 ?e2))
+
+; norm-pair-add-fuse: Gemma 4's MoE join, the post-norms of the dense MLP and of the routed
+; experts summed in the pass that computes them.
+; rule: norm-pair-add-fuse
+(rewrite (Ew "add" (RmsNorm ?a ?w1 ?e1) (RmsNorm ?b ?w2 ?e2))
+         (FusedNormPairAdd ?a ?w1 ?e1 ?b ?w2 ?e2))
 
 ; === GroupNorm + Activation + Conv3d fusion (VAE resnet inner loop) ===
 

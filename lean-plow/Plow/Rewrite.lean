@@ -38,6 +38,7 @@ inductive Op
   | LinearBias (x w b : Op)
   | Act        (kind : String) (x : Op)
   | Rope       (x : Op) (dim theta : Nat)
+  | ProportionalRope (x : Op) (dim theta freq : Nat)
   | Scale      (x : Op) (factor : Nat)
   | Reshape    (x : Op) (shape : String)
   | Slice      (x : Op) (axis : Int) (start len : String)
@@ -77,12 +78,15 @@ inductive Op
   | FusedNormResidualNorm   (a b w1 w2 : Op) (eps1 eps2 : Nat)
   /-- Sandwich seam with the layer scalar: `RmsNorm((a + RmsNorm(b, w1)) * s, w2)`. -/
   | FusedNormResidualScaleNorm (a b w1 s w2 : Op) (eps1 eps2 : Nat)
+  /-- Two post-normed branches summed: `RmsNorm(a, w1) + RmsNorm(b, w2)`. -/
+  | FusedNormPairAdd        (a w1 : Op) (eps1 : Nat) (b w2 : Op) (eps2 : Nat)
   | FusedGroupNormAct       (x w b : Op) (g eps : Nat) (kind : String)
   | FusedAdaLN              (x scale shift : Op)
   | FusedGatedResidual      (x y gate : Op)
   | FusedNormRope           (x w : Op) (eps dim theta : Nat)
   | FusedZeroCenteredNormRope (x w : Op) (eps dim theta : Nat)
   | FusedNormRopeScale      (x w : Op) (eps dim theta factor : Nat)
+  | FusedNormProportionalRope (x w : Op) (eps dim theta freq : Nat)
   | FusedGroupNormActConv3d (x w b cw : Op) (g eps : Nat) (kind : String)
       (stride pad : Nat)
   | FusedGroupNormActConv3dBias (x w b cw cb : Op) (g eps : Nat) (kind : String)
@@ -160,6 +164,10 @@ def expand : Op → Op
       Op.Rope (Op.ZeroCenteredRmsNorm (expand x) (expand w) eps) dim theta
   | Op.FusedNormRopeScale x w eps dim theta factor =>
       Op.Scale (Op.Rope (Op.RmsNorm (expand x) (expand w) eps) dim theta) factor
+  | Op.FusedNormProportionalRope x w eps dim theta freq =>
+      Op.ProportionalRope (Op.RmsNorm (expand x) (expand w) eps) dim theta freq
+  | Op.FusedNormPairAdd a w1 eps1 b w2 eps2 =>
+      Op.Ew "add" (Op.RmsNorm (expand a) (expand w1) eps1) (Op.RmsNorm (expand b) (expand w2) eps2)
   | Op.FusedGroupNormActConv3d x w b cw g eps kind stride pad =>
       Op.Conv3d (Op.Act kind (Op.GroupNorm (expand x) (expand w) (expand b) g eps))
         (expand cw) stride pad
@@ -220,6 +228,7 @@ def expand : Op → Op
   | Op.LinearBias x w b => Op.LinearBias (expand x) (expand w) (expand b)
   | Op.Act k x => Op.Act k (expand x)
   | Op.Rope x d t => Op.Rope (expand x) d t
+  | Op.ProportionalRope x d t f => Op.ProportionalRope (expand x) d t f
   | Op.Scale x f => Op.Scale (expand x) f
   | Op.Reshape x shape => Op.Reshape (expand x) shape
   | Op.Slice x axis start len => Op.Slice (expand x) axis start len
@@ -323,6 +332,17 @@ theorem rule_norm_residual_scale_rmsnorm_fuse (a b w1 s w2 : Op) (eps1 eps2 : Na
       Op.RmsNorm
         (Op.Ew "mul" (Op.Ew "add" (expand a) (Op.RmsNorm (expand b) (expand w1) eps1)) (expand s))
         (expand w2) eps2 := rfl
+
+/-- `norm-pair-add-fuse` -/
+theorem rule_norm_pair_add_fuse (a w1 b w2 : Op) (eps1 eps2 : Nat) :
+    expand (Op.FusedNormPairAdd a w1 eps1 b w2 eps2) =
+      Op.Ew "add" (Op.RmsNorm (expand a) (expand w1) eps1)
+        (Op.RmsNorm (expand b) (expand w2) eps2) := rfl
+
+/-- `rmsnorm-proportional-rope-fuse` -/
+theorem rule_rmsnorm_proportional_rope_fuse (x w : Op) (eps dim theta freq : Nat) :
+    expand (Op.FusedNormProportionalRope x w eps dim theta freq) =
+      Op.ProportionalRope (Op.RmsNorm (expand x) (expand w) eps) dim theta freq := rfl
 
 /-- `groupnorm-act-fuse` -/
 theorem rule_groupnorm_act_fuse (x w b : Op) (g eps : Nat) (k : String) :
@@ -513,6 +533,8 @@ def soundRules : List String :=
    "residual3-rmsnorm-fuse",
    "norm-residual-rmsnorm-fuse",
    "norm-residual-scale-rmsnorm-fuse",
+   "norm-pair-add-fuse",
+   "rmsnorm-proportional-rope-fuse",
    "groupnorm-act-fuse",
    "adaln-modulate-fuse",
    "gated-residual-fuse",

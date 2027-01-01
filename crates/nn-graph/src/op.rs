@@ -221,6 +221,16 @@ pub enum Op {
         post_expert_norm: Option<f32>,
     },
 
+    /// Gemma 4's routed experts: `Σ_e routes[e] · down_e(act(gate_e(x)) · up_e(x))`. One checkpoint
+    /// tensor per projection holds every expert, so they are inputs:
+    /// `[x, routes, gate_up [E, 2·I, H], down [E, H, I]]`.
+    MoeStackedExperts {
+        num_experts: u32,
+        top_k: u32,
+        intermediate_size: u32,
+        act: ActKind,
+    },
+
     /// GLM DSA indexer. Inputs are hidden state, normalized query latent,
     /// wq_b, wk, k_norm weight/bias, and per-head weights projection.
     DsaIndexer {
@@ -429,6 +439,7 @@ impl Op {
             Op::Reduce { .. } => "reduce",
             Op::MoeRouter { .. } => "moe_router",
             Op::MoeExperts { .. } => "moe_experts",
+            Op::MoeStackedExperts { .. } => "moe_stacked_experts",
             Op::DsaIndexer { .. } => "dsa_indexer",
             Op::DsaAttention { .. } => "dsa_attention",
             Op::Conv1dDepthwise { .. } => "conv1d_depthwise",
