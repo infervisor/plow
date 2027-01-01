@@ -1,0 +1,44 @@
+# Gemma 4 26B FP8 on one Trainium2 chip: decode blocks against the roofline
+
+Kernel experiments on a trn2.48xlarge, NKI 0.8.1, neuronx-cc 2.29, 8 separate cores per chip. Random weights in the
+checkpoint's shapes, FP8 KV with one scale per token and head, every output compared with NumPy. These are standalone
+kernels: plow does not emit them yet, and no full layer has run.
+
+Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Datasheet: 2900.
+
+## Kernels, all 8 cores running
+
+| Kernel | Rows | Time per core | GB/s per core | Share of ceiling |
+|---|---|---|---|---|
+| Output head + top 8, 32768 x 2816 BF16 | 1 / 128 | 498 / 520 us | 370 / 355 | 105% / 101% |
+| FP8 weight stream, BF16 rows | 32 / 128 | | 316 / 255 | 90% / 72% |
+| One expert, BF16 rows | 1 / 32 / 128 | 19.4 / 19.5 / 28.8 us | 307 / 305 / 207 | 87% / 87% / 59% |
+| One expert, FP8 rows into gate/up | 128 | 21.0 us | 283 | 80% |
+| Sliding attention, one head of one sequence, 1152 rows | 2 queries | 2.06 us | 286 | 81% |
+
+One core alone: router top 8 with renormalised weights 1.4 to 2.6 us; an expert chosen by a run-time id loads within 2% of
+a fixed address; a BF16 128 x 128 transpose 120 ns. All-reduce over 8 cores: 10.3 us at 1 row, 28.8 us at 128.
+A queued launch costs about 20 us on top of its work.
+
+## What changed a kernel
+
+| Change | Before | After |
+|---|---|---|
+| Sliding attention: one softmax instruction covers 4 to 8 sequences (one core) | 4.4 us | 1.9 us |
+| Expert at 128 rows: FP8 rows and double-rate gate/up (8 cores) | 28.8 us | 21.0 us |
+| GEMM at 32 rows: 3 buffers of 4 tiles instead of 2 of 1 (one core, per weight column) | 2.4 us | 1.1 us |
+
+## Projected decode step, 4K context
+
+Sums of the kernel times above, not a measured step. Norms, RoPE, KV append and embedding are not included.
+
+| Part | Batch 1 | Batch 128 |
+|---|---|---|
+| Experts | 0.58 ms | 10.1 ms |
+| Sliding attention KV | 0.05 ms | 6.6 ms |
+| Global attention KV (not measured, taken at 73% of the ceiling) | 0.02 ms | 2.6 ms |
+| Attention and dense MLP weights | 0.65 ms | 0.8 ms |
+| Output head | 0.50 ms | 0.5 ms |
+| 61 all-reduces | 0.63 ms | 1.8 ms |
+| **Sum** | **2.4 ms** | **22.4 ms** |
+| Memory floor | 1.7 ms | 15.9 ms |
