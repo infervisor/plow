@@ -46,7 +46,8 @@ instructions.
 
 ## Using these files in the harness
 
-1. Fill the parameter block in [target.md](../target.md); `$ISA` names the file to read here.
+1. Fill the parameter block in [target.md](../target.md); `plowc --list-gpus` prints the file to read here for
+   each target (`IsaLevel::reference()`).
 2. Before a kernel change, read the target file's checklist and pitfalls, then follow the
    single-block HARD RULE in [agent-tools.md](../agent-tools.md) and the native-kernel inner-loop
    contract in [05-single-block-sweep.md](../05-single-block-sweep.md#native-kernel-inner-loop-contract).

@@ -124,6 +124,24 @@ impl IsaLevel {
         .find(|l| l.arch_flag().eq_ignore_ascii_case(base))
     }
 
+    /// Kernel-author reference for this level, relative to `docs/bringup/isa/`. `None` where none
+    /// is written yet: a neighbouring level's file describes other instructions.
+    pub fn reference(self) -> Option<&'static str> {
+        Some(match self {
+            IsaLevel::Sm89 => "sm89.md",
+            IsaLevel::Sm90a => "sm90a.md",
+            IsaLevel::Sm100a => return None,
+            IsaLevel::Sm120a => "sm120.md",
+            IsaLevel::Gfx942 => "gfx942.md",
+            IsaLevel::Gfx950 => "gfx950.md",
+            IsaLevel::Gfx1201 => "gfx1201.md",
+            IsaLevel::Metal3 => "apple-gpu.md",
+            IsaLevel::Avx512 | IsaLevel::Amx | IsaLevel::CpuRef => "x86-avx512-amx.md",
+            IsaLevel::Trn2 => "trn2.md",
+            IsaLevel::Trn3 => "trn3.md",
+        })
+    }
+
     /// Levels the plowrt CPU engine executes (host ISAs, no device object).
     pub fn is_cpu(self) -> bool {
         matches!(self, IsaLevel::Avx512 | IsaLevel::Amx | IsaLevel::CpuRef)
@@ -903,6 +921,26 @@ mod tests {
                     spec.name
                 );
             }
+        }
+    }
+
+    /// An agent picks the file by `$ISA`, so each one must exist and be listed in the index.
+    #[test]
+    fn every_registered_isa_reference_exists_and_is_indexed() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/bringup/isa");
+        let index = std::fs::read_to_string(dir.join("README.md")).unwrap();
+        for spec in registry::ALL {
+            let isa = IsaLevel::from_spec(spec).unwrap();
+            let Some(file) = isa.reference() else {
+                assert_eq!(isa, IsaLevel::Sm100a, "{}: no ISA reference", spec.name);
+                continue;
+            };
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            assert!(index.contains(&format!("({file})")), "{file} not in README");
+            assert!(
+                text.contains(isa.arch_flag()),
+                "{file} is not about {isa:?}"
+            );
         }
     }
 

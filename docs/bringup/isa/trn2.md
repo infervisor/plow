@@ -10,10 +10,16 @@
 
 trn3 shares this programming model: read this file first, then [trn3.md](trn3.md) for what changes.
 
-**Nothing here is measured in plow on hardware.** Sources: the public Neuron SDK documentation at
-`aws-neuron/aws-neuron-sdk` commit `1468de8b` (Dec 28 2026) and the NKI 0.8.1 API reference (§9).
-`[compiled in plow]` = compiled to a trn2 NEFF with neuronx-cc 2.29.40821, or run in the NKI CPU
-simulator, without a device. Figures the documents give only for NeuronCore-v2 are marked `(v2)`.
+**Nothing here is measured in plow on hardware.** Every figure carries its kind of evidence:
+
+| tag | meaning |
+|---|---|
+| `[vendor documented: …]` | AWS documentation, named in §11 |
+| `[AWS measured: …]` | a device timing AWS recorded in its open kernel library (`aws-neuron/nki-library`). One kernel, one compiler version: a planning hint, not a ceiling |
+| `[compiled in plow]` | compiled to a trn2 NEFF with neuronx-cc 2.29.40821, or run in the NKI CPU simulator. No device |
+| `derived` | arithmetic on the rows above |
+| `(v2)` | documented for NeuronCore-v2 only; later guides list just their differences |
+| `(UNVERIFIED)` | no primary source: a hypothesis |
 
 AWS publishes no machine encoding. `nki.isa` (`nisa`) is the lowest documented level; `nki.language`
 is `nl` below.
@@ -27,15 +33,15 @@ compiler turns it into one instruction stream per engine.
 |---|---|---|
 | NeuronCores per chip | 8, independent | [vendor documented: chip page] |
 | partitions | 128. A tile is `[P <= 128, F...]`: P is parallel lanes, F is time | [vendor documented: base guide] |
-| sequencers | Tensor, Vector, Scalar, GpSimd, Sync; asynchronous, ordered by hardware semaphores the compiler inserts | [vendor documented: base guide] |
+| sequencers | Tensor, Vector, Scalar, GpSimd, Sync; asynchronous, each in order, joined by hardware semaphores the compiler inserts | [vendor documented: base guide] |
 | scalar registers | 64 x 32-bit per sequencer. neuronx-cc cannot spill them (`NCC_IGCA094`) | [vendor documented: `nki.isa.VirtualRegister`; compile-config troubleshooting] |
-| SBUF | 28 MiB = 128 x 224 KiB. Every engine reads it; software-managed, no cache | [vendor documented: trn2 guide] |
+| SBUF | 28 MiB = 128 x 224 KiB, **of which 212,984 B per partition are usable** (16 KiB + 8 B reserved). Every engine reads it; software-managed, no cache | [vendor documented: trn2 guide; `nl.tile_size.sbuf_fmax_bytes`] |
 | PSUM | 2 MiB = 128 x 16 KiB = 8 banks x 2 KiB per partition (512 FP32). Tensor's only destination | [vendor documented: trn2 guide, base guide] |
 | HBM | 96 GiB, 4 stacks; 2.9 TB/s (chip page, instance table) or 3 TB/s (trn2 guide). hwspec uses 2.9 | the documents disagree |
 | HBM share per core | 362 GB/s, or 151 B per Tensor clock | derived: 2.9 TB/s / 8 |
-| DMA | 16 engines per core. Aggregate 368 GB/s per core (23 B/ns per engine); another page gives 27.2 GB/s per engine | [vendor documented: DMA bandwidth guide; DMA overview] the documents disagree |
+| DMA | 16 engines per core, 16 in-order queues each, served round robin. 368 GB/s per core (23 B/ns per engine); another page gives 27.2 GB/s per engine | [vendor documented: DMA bandwidth guide; DMA overview] the documents disagree |
 | LNC | `LNC=2` pairs two cores that share an HBM stack into one logical core: two programs (`nl.program_id()`) in one NEFF. 1 and 2 are the only values | [vendor documented: LNC page] |
-| chip to chip | NeuronLink-v3, 1024 GB/s per chip inside the instance (4x4 torus), 256 GB/s more across an UltraServer | [vendor documented: EC2 Trn2 page] |
+| chip to chip | NeuronLink-v3, 1280 GB/s per chip (chip page). EC2 table: 1024 GiB/s in the instance (4x4 torus) and 256 GiB/s across an UltraServer | the documents disagree on GB or GiB |
 | HBM generation, bus width | not stated. hwspec: `MemKind::Hbm`, 4 x 1024 bits from the stack count | |
 
 Engines (elements per clock):
@@ -46,7 +52,7 @@ Engines (elements per clock):
 | Vector | 0.96 GHz | 512 BF16/FP16, 256 other | SBUF, PSUM | reductions, two-tensor math, copies |
 | Scalar | 1.2 GHz | 128 | SBUF, PSUM | nonlinear functions with scale and bias, copies |
 | GpSimd | 1.2 GHz | 8 x 512-bit processors; no width stated | SBUF only | gather, top-k, masks, integer math |
-| DMA | | §3 | any memory | copy, transpose, cast, reduce |
+| DMA | | §4 | any memory | copy, transpose, cast, reduce |
 
 [vendor documented: trn2 guide "Compute Engine Specifications"; `nisa.tensor_copy` (GpSimd and PSUM)]
 
@@ -68,10 +74,10 @@ It issues two instructions: LoadStationary (LS), then MultiplyMoving (MM).
 |---|---|---|---|---|
 | `Standard` | BF16, FP16, FP8 in any mix; TF32 x TF32 | 128 x 128 x 512 | 16384 | 79 |
 | `DoubleFp8` (`perf_mode=nisa.matmul_perf_mode.double_row`) | FP8 x FP8 | 128 x 256 x 512 | 32768 | 158 |
-| `Fp32` | FP32 x FP32 | 128 x 128 x 512 | 4096 | 20 |
+| `Fp32` | FP32 x FP32, TF32 x FP32 | 128 x 128 x 512 | 4096 | 20 |
 
 [vendor documented: trn2 guide, `nc_matmul`]. MACs = 128 x K (FP32: a quarter) reproduce the stated
-TFLOPS at 2.4 GHz within 2%. FP8 x BF16 at the `Standard` rate and TF32 x FP32 at the `Fp32` rate are
+TFLOPS at 2.4 GHz within 2%. FP8 x BF16 and TF32 x FP32 are documented as legal; their rates are
 inferred from the mode rules (UNVERIFIED).
 
 Operand legality (ask `neuron().matmul(a, b)`):
@@ -85,33 +91,96 @@ Operand legality (ask `neuron().matmul(a, b)`):
 | int8 and other integers | **no** | no integer matmul on Tensor |
 | MX (`*_x4`) | no | trn3 |
 
-* Accumulation is FP32, inside the array and in PSUM. `dst` must be FP32.
-* `accumulate`: the first matmul into a PSUM tile overwrites (`False`), the rest add (`True`). K > 128
-  is a chain of them: a *matmul accumulation group*.
-* `double_row` layout: split K in halves and stack them on the first free axis: `[128, 2, M]` and
-  `[128, 2, N]`, K index `k = 128*h + p`. Pad an odd K with zeros. It excludes column tiling and
-  transpose.
-* Row/column tiling (`tile_position`, `tile_size` in {32, 64, 128}) runs several small matmuls in
-  parallel. NKI derives the real tile size from the stationary shape, so pass the same value.
-* Transpose: `nisa.nc_transpose(engine=tensor)` up to 128 x 128, bit-accurate. FP8 input gives 16-bit
-  PSUM output with a zero high byte.
+Operand rules [vendor documented: `nc_matmul`]:
+
+| rule | detail |
+|---|---|
+| destination | PSUM, FP32, inside one bank per partition: N <= 512. At most 8 full results are live |
+| `accumulate` | the first matmul into a PSUM tile overwrites (`False`), the rest add (`True`). K > 128 is a chain of them: a *matmul accumulation group* |
+| free axes | up to 3 on `moving` and `dst`. Counts and strides of `moving` and `dst` may come from a register; `stationary` is fully static |
+| `double_row` layout | split K in halves, stacked on the first free axis: `[128, 2, M]` and `[128, 2, N]`, K index `k = 128*h + p`. Pad an odd K with zeros |
+| `double_row` excludes | column tiling, runtime-sized operands, transpose |
+| row/column tiling | `tile_position`, `tile_size` in {32, 64, 128} run several small matmuls in parallel. NKI derives the real tile size from the stationary shape, so pass the same value |
+| one-hot operand | `is_stationary_onezero` / `is_moving_onezero` promise values 0 or 1. An FP32 operand can then run up to twice as fast; other dtypes gain nothing |
+
+* Transpose: `nisa.nc_transpose(engine=tensor)` up to 128 x 128, bit-accurate, SBUF to PSUM. FP8 input
+  gives 16-bit PSUM output with a zero high byte. Vector transposes up to 32 x 32.
 * Structured sparsity (4:16 up to 1:2) exists in hardware. No `nki.isa` argument exposes it.
 
-### Cost model for planning
+### Cost model
 
 | item | clocks | source |
 |---|---|---|
 | MM | `max(N, 64)` Tensor clocks: 512 for a full tile | [vendor documented: base guide "Performance Consideration"] (v2) |
 | LS | `M / 4` Tensor clocks, in the background of the previous MM | same (v2) |
 | full tile (N = 512) | 512 clocks = 213 ns | derived |
-| Vector, Scalar | F engine clocks for one input tile, 2F for two (divide by 4 or 2 in Vector's wide mode) | [vendor documented: base guide, trn2 guide] |
-| any short or dependent instruction | add about 100 engine clocks | [vendor documented: base guide] (v2) |
-| runtime-loop back edge | waits for every engine; about 8 to 22 us reported | [third party: AWS `nki-library` GLM-5.3 kernel comments] (UNVERIFIED) |
+| small tile | passes under about 96 moving columns ran at half rate | [AWS measured: `grouped_conv2d_kernels.py`] |
+| FP32 against BF16 | 4x slower | documented, and [AWS measured: same file] |
+
+Two balances decide most kernels:
+
+* **Weights from HBM (decode).** At 151 B per Tensor clock a 128 x 128 weight tile takes 108 clocks to
+  arrive in FP8, 217 in BF16, and a 128 x 256 `double_row` tile 217. The matmul that uses it takes
+  `max(N, 64)`. So streamed weights are HBM-bound until N is about 108 (FP8), or 217 (BF16,
+  `double_row`) tokens or rows (derived). Below that, more compute does not help: smaller weights do.
+* **PSUM eviction (prefill).** trn2's PSUM is FP32, so the eviction never gets Vector's wide mode
+  (§3). A 128 x 512 result takes 427 ns on Scalar or 533 ns on Vector, against 213 ns per matmul. To
+  stay Tensor-bound, accumulate at least K = 256 per eviction (two `Standard` steps) on Scalar, 384 on
+  Vector, or split evictions over both (derived, UNVERIFIED).
+
+Operand order:
 
 * Put the operand with the **long** free axis in `stationary` when the other one is short. A decode
   GEMV is weights stationary, activations moving [vendor documented: perf guide Opt #7].
 * Swapping stationary and moving also transposes the result for free. Choose the order that puts the
   next op's reduction or contraction axis where it needs to be (Opt #8).
+
+## 3. Vector, Scalar and GpSimd instructions
+
+| instruction | engine | does | limits |
+|---|---|---|---|
+| `tensor_copy` | Vector, Scalar, GpSimd | copy, cast, PSUM eviction | GpSimd: SBUF only |
+| `tensor_scalar` | Vector, Scalar, GpSimd | `(x op0 a) op1 b`; operands scalar or one per partition | Scalar on trn2: only mul, add, mul then add, and `rsqrt` alone, operands FP32. Two ops cost the same as one |
+| `tensor_tensor` | Vector, GpSimd | `x op y` | GpSimd: integer and bitwise work |
+| `scalar_tensor_tensor` | Vector | `(x op0 a) op1 y`, at about the cost of `tensor_tensor` | `data` and `operand1` not both in PSUM |
+| `activation` | Scalar, GpSimd | `f(x * scale + bias)` | reduction: add only |
+| `activation_reduce` | Scalar | the same plus a running sum along F | |
+| `tensor_reduce` | Vector, GpSimd | sum, max, min along F or P | GpSimd: int32, uint32 only |
+| `tensor_scalar_reduce` | Vector | `x op a` and its reduction in one pass | |
+| `range_select`, `select_reduce` | Vector | keep values inside bounds / by predicate, with a reduction | `range_select`: give `reduce_res` as FP32 when `dst` is 16-bit, or it can return NaN |
+| `max8`, `nc_find_index8` | Vector | top 8 values per partition, then their positions | F from 8 to 16384 |
+| `bn_stats`, `bn_aggr` | Vector | mean and variance | F <= 512 per `bn_stats` |
+| `nc_stream_shuffle` | Vector | any permutation of partitions | inside each quadrant of 32 partitions |
+| `topk` | GpSimd | top k with indices, over groups of 16 partitions | BF16 in SBUF; 8 <= n < 65536; k <= 16384 (8192 sorted); about `4n + k` GpSimd clocks; NaN input undefined |
+| `local_gather` | GpSimd | gather inside SBUF by uint16 index | 4096 indices per core and call; each group of 16 partitions reads its own group |
+| `nc_n_gather` | GpSimd | gather along F by uint32 index | keep to 512 indices a call (§8) |
+| `affine_select`, `iota` | GpSimd | masks and index ramps from an affine pattern | |
+
+[vendor documented: `nki.isa` API reference]. `neuron().engines(name)` covers every instruction.
+
+Throughput. One input tile costs F engine clocks, two cost 2F (v2). Vector's wide modes divide that
+[vendor documented: trn2 guide]:
+
+| factor | needs |
+|---|---|
+| 4x | `tensor_copy`, `tensor_scalar`: SBUF to SBUF, both BF16/FP16, inner axis contiguous |
+| 2x | the same two with another dtype or a strided inner axis, SBUF to SBUF |
+| 2x | the same two from PSUM to SBUF, both BF16/FP16, contiguous. FP32 PSUM, trn2's only matmul output, does not qualify |
+| 2x | `tensor_tensor`, all BF16/FP16, contiguous, `dst` in SBUF, at most one input in PSUM |
+
+Device timings to plan with (each includes its fixed cost):
+
+| operation | time | source |
+|---|---|---|
+| any Vector or GpSimd instruction, fixed part | 0.37 to 0.4 us issued alone; 0.08 us in a full queue | [AWS measured: `_bitonic_plan.py`, `grouped_conv2d_kernels.py`, `bitonic_sort_design_spec.md`] |
+| Vector FP32, per element of a partition | 0.52 ns one input, 1.04 ns two | [AWS measured: `_bitonic_plan.py`] |
+| FP8 to BF16 dequantize, `[128, 1024]` | 0.75 us Vector, 1.2 us Scalar, about 3x that on GpSimd | [AWS measured: GLM-5.3 `moe_expert.py`] |
+| GpSimd gather or copy | about 300 elements per partition per us | [AWS measured: `grouped_conv2d_kernels.py`] |
+| `nc_n_gather`, 512 indices from a table of 512 | 2.3 us | [AWS measured: `_bitonic_plan.py`] |
+| one-hot BF16 matmul that selects rows | 80 ns + 0.25 ns per column; FP32 1.7 ns per column | [AWS measured: `scatter_add_dedup.py`] |
+
+The guide's rule for short or dependent instructions is about 100 extra engine clocks (v2). A matmul
+against a one-hot matrix beats GpSimd for most row selections from SBUF.
 
 ### Which engine for which op
 
@@ -123,28 +192,32 @@ Operand legality (ask `neuron().matmul(a, b)`):
 | softmax | max: Vector `tensor_reduce`; exp with sum: Scalar `activation_reduce`; divide: Vector or Scalar | trn3 has one instruction for exp and sum |
 | QK, PV | Tensor. hd 256 = 2 x 128 K steps, hd 512 = 4 x 128; halve both with `double_row` | rows are the contraction axis of PV: a `[rows, hd]` V loads without a transpose |
 | RoPE | Vector `scalar_tensor_tensor` / `tensor_tensor` on precomputed sin, cos | |
-| router top-k | GpSimd `topk` (BF16 values, groups of 16 partitions), or Vector `max8` + `nc_find_index8` for k <= 8 | |
-| gather / scatter rows | DMA `swdge` from HBM; GpSimd `local_gather` / `nc_n_gather` in SBUF | compute instructions have no indirection (trn3 does) |
+| router top-k | GpSimd `topk`, or Vector `max8` + `nc_find_index8` for k <= 8 | |
+| gather / scatter rows | DMA `swdge` from HBM; one-hot matmul or GpSimd in SBUF | compute instructions have no indirection (trn3 does) |
 | causal / sliding mask | GpSimd `affine_select`, or Vector `range_select` | |
 | argmax | Vector `max8` + `nc_find_index8` per partition, then reduce over partitions | |
 
-## 3. Memory movement
+## 4. Memory movement
 
 Every HBM access is a DMA the program issues. Nothing is cached or prefetched for you.
 
 | instruction | moves | rules |
 |---|---|---|
-| `nisa.dma_copy` | HBM <-> SBUF, HBM <-> HBM, SBUF <-> SBUF | casts through FP32 when dtypes differ |
+| `nisa.dma_copy` | HBM <-> SBUF, HBM <-> HBM, SBUF <-> SBUF | casts through FP32 when dtypes differ. `dma_engines` restricts which engines serve it (`swdge`, `hwdge`) |
 | `nisa.dma_transpose` | HBM or SBUF -> SBUF, last axis to partitions | 2- and 4-byte dtypes only, **not FP8**. At best 90% of DMA bandwidth from HBM, 50% SBUF to SBUF |
-| `nisa.dma_compute` | DMA with scale and reduce | |
+| `nisa.dma_compute` | sums up to 16 sources, or read-modify-write at indices | add only, scales 1.0, `swdge`, indices unique within a call |
 | `nki.lnc.sendrecv`, `sendrecv_compute` | between the two cores of an `LNC=2` pair | the `nki.isa` names are deprecated |
 | `nki.collectives` | across ranks | run by the collective cores |
 
-[vendor documented: `nki.isa`, trn2 guide, DMA overview]
+[vendor documented: `nki.isa`, trn2 guide, DMA overview]. GpSimd also has its own DMA, 307 GB/s per core
+(153 each way), which reaches any SBUF or HBM in the instance; `swdge` is how a kernel uses it
+[vendor documented: trn2 guide].
 
-Payload rule: one DMA engine serves 8 partitions. Move P = 128 and **at least 2 KiB, better 4 KiB,
-contiguous per partition**. Below 256 B per partition the transfer is mostly overhead (about 1300 ns
-from semaphore to start) [vendor documented: DMA bandwidth guide].
+### Payload and layout
+
+One DMA engine serves 8 partitions. Move P = 128 and **at least 2 KiB, better 4 KiB, contiguous per
+partition**. Below 256 B per partition the transfer is mostly overhead: about 1300 ns from semaphore to
+start [vendor documented: DMA bandwidth guide].
 
 | dtype | F for 2 KiB | F for 4 KiB |
 |---|---|---|
@@ -155,44 +228,65 @@ from semaphore to start) [vendor documented: DMA bandwidth guide].
 So store weights in HBM as `[K = 128, N]` chunks with N long, in the exact SBUF layout (including the
 `double_row` split). A load is then one contiguous copy with no transpose.
 
-Who builds the descriptor (`dge_mode`):
+A tuned kernel streaming expert weights reached about 435 GB/s per `LNC=2` pair, 218 per core or 60% of
+the datasheet share [AWS measured: GLM-5.3 `moe_expert.py`]. Plan with that until plow has its own
+number.
 
-| mode | built by | use for | cost |
+### Who builds the descriptor (`dge_mode`)
+
+| mode | built by | use for | cost and limits |
 |---|---|---|---|
-| `none` | host, before load | static addresses: streamed weights | HBM for each descriptor |
+| `none` | host, before load | static addresses: streamed weights | HBM for each descriptor. Not possible in a runtime loop |
 | `hwdge` | hardware block, 2 per core, from the Scalar or Sync sequencer | addresses from a register: KV slot, loop index, expert id | about 600 ns per instruction; hide it under compute. No indirection |
-| `swdge` | GpSimd | index-tile gather and scatter | GpSimd time |
+| `swdge` | GpSimd | index-tile gather and scatter, runtime strides and counts | GpSimd time: about 0.65 us per DMA [AWS measured: `grouped_conv2d_kernels.py`] |
 | `unknown` | compiler's choice | the default | |
 
-[vendor documented: DGE reference]. `hwdge` transposes and indirect `swdge` ones take 2-byte dtypes only.
+[vendor documented: DGE reference].
 
-Access inside SBUF and PSUM:
-* Up to 4 free axes, each with a 16-bit size and a signed 16-bit stride; no partition stride.
+* `hwdge` and indirect `swdge` transposes take 2-byte dtypes only and a last axis of at most 128. The
+  source moves 16 rows at a time: `swdge` needs a first axis divisible by 16, `hwdge` exactly 16 (2-D).
+* Runtime strides or counts (`NkiTensor.ap`) need `swdge` and a static innermost axis.
+* Index tiles for indirect DMAs are uint32 `[128, n]`. Use n = 64: n = 1 is three times slower, and
+  **n = 128 hangs the DMA queue on trn2** [AWS measured: `_bitonic_plan.py`,
+  `bitonic_sort_design_spec.md`]. An indirect gather costs about 2.9 ns per element.
+
+### Access rules inside SBUF and PSUM
+
+* Up to 4 free axes, each with a 16-bit stride; sizes up to 64K elements in SBUF, 4K in PSUM (v2). No
+  partition stride.
 * Start partition: 0 for more than 64 partitions, 0 or 64 for 33 to 64, a multiple of 32 up to 32.
 * Inner stride above 16 bytes halves the port bandwidth [vendor documented: base guide] (v2).
-* Cross-partition moves: whole halves or quadrants with a Vector/Scalar copy; any permutation inside
+* Cross-partition moves: whole halves or quadrants with a Vector or Scalar copy; any permutation inside
   32 partitions with `nc_stream_shuffle`; anything else is a transpose.
 
-## 4. Ordering
+## 5. Ordering and control flow
 
 * You do not write semaphores. The compiler derives them from tile reads and writes. To constrain it:
   `with nl.no_reorder()`, or `instr.schedule_after(...)` / `schedule_before(...)` within one block.
-* `nki.lnc.core_barrier(data, cores=(0, 1))` orders shared-HBM accesses of an `LNC=2` pair.
+* Every queue is in order. An instruction that waits (for a peer, a collective, a DMA) holds everything
+  queued behind it on that engine: issue the waiting one late, or on an idle engine
+  [AWS measured: GLM-5.3 `moe_expert.py`].
+* `nki.lnc.core_barrier(data, cores=(0, 1))` orders shared-HBM accesses of an `LNC=2` pair. Nothing
+  else does: without it one core reads what the other has not yet written.
 * Both programs of an `LNC=2` NEFF must take the same device-side control flow. Different trip counts
   deadlock or corrupt [vendor documented: LNC page]. Keep their shared-HBM allocations symmetric.
 
 | construct | resolved | use |
 |---|---|---|
 | Python `for` / `if` | when traced: straight-line code | small counts, and anything inside `no_reorder` |
-| `nl.fori_loop(lo, hi, body)` | on the device; `hi` may be an int32 `nisa.scalar_load` | runtime lengths: context blocks, routed rows |
+| `nl.fori_loop(lo, hi, body)` | on the device; bounds are int32 and may come from `nisa.scalar_load` | runtime lengths: context blocks, routed rows |
 | `nl.fori_loop(..., unroll=True)` | by the compiler; constant bounds | long static loops: traced once |
 | `nl.while_loop`, `nl.if_else` | on the device | |
 
-* Use few runtime loops, around large bodies, and cover lengths with a small set of buckets.
-* Shapes are static. Strides and counts of some operands can come from a register
-  (`NkiTensor.ap` with `nisa.NkiScalar`): `moving` and `dst` of `nc_matmul`, not `stationary`.
+* A runtime loop waits for every engine at its back edge, about 9 us per iteration in one
+  kernel and 15 us in a trn3 one, and nothing prefetches across it [AWS measured:
+  `mla_vup_oproj_cte.py`, `all_expert_mx_impl.py`]. Use few,
+  around large bodies, and cover lengths with a small set of buckets.
+* Unrolled loops cost compile time instead: about 173k instructions took 14 minutes [AWS measured:
+  `mla_vup_oproj_cte.py`].
+* Shapes are static. Start, stride and count of some operands can come from a register (§2, §4).
 
-## 5. Toolchain
+## 6. Toolchain
 
 | piece | what it is |
 |---|---|
@@ -208,15 +302,15 @@ export NEURON_PLATFORM_TARGET_OVERRIDE=trn2   # compile for trn2 on any x86-64 L
 export NEURON_LOGICAL_NC_CONFIG=1             # LNC degree; must match at compile and at run time
 ```
 
-One full-tile FP8 matmul (the same shape as the probe kernel `[compiled in plow]`, which wrote FP32):
+One full-tile FP8 matmul. The probe that `[compiled in plow]` had this shape and wrote FP32:
 
 ```python
 def fp8_tile(w, x):                       # HBM: w [128, 2, 128] e4m3, x [128, 2, 512] e4m3
-    out = nl.ndarray((128, 512), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    out = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.shared_hbm)
     sw = nl.ndarray((128, 2, 128), dtype=w.dtype, buffer=nl.sbuf)
     sx = nl.ndarray((128, 2, 512), dtype=x.dtype, buffer=nl.sbuf)
     ps = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum)
-    so = nl.ndarray((128, 512), dtype=nl.bfloat16, buffer=nl.sbuf)
+    so = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=sw, src=w); nisa.dma_copy(dst=sx, src=x)
     nisa.nc_matmul(dst=ps, stationary=sw, moving=sx, accumulate=False,
                    perf_mode=nisa.matmul_perf_mode.double_row)
@@ -225,21 +319,47 @@ def fp8_tile(w, x):                       # HBM: w [128, 2, 128] e4m3, x [128, 2
     return out
 ```
 
-Allocation and scheduling: neuronx-cc decides by default. `nki.compiler.CompileConfig(
-allocation=Allocation.LINEAR, scheduling=True)` hands both to NKI, where running out of SBUF is an
-error that names the largest live tile. `address=(partition, byte)` pins a tile.
+`nki.compiler.CompileConfig` decides who allocates and schedules:
 
-Inspect: Neuron Explorer per-engine timeline. Read, in order, the idle gaps of the limiting engine,
-the semaphore it waits on (an engine name, or `q...` for a DMA), spill save/reload bytes, and the load
-repeat factor per tensor.
+| setting | effect |
+|---|---|
+| default | neuronx-cc does both. It may spill SBUF to HBM without failing |
+| `allocation=Allocation.LINEAR` | NKI places tiles. Running out of SBUF is an error that names the largest live tile |
+| `scheduling=True` | NKI orders instructions. Experimental |
+| `OptLevel.O2` | also turns on automatic prefetch |
+| `register_load_reuse=False` | the documented fix for `NCC_IGCA094` (out of scalar registers) |
 
-## 6. Pitfalls
+`address=(partition, byte)` pins a tile [vendor documented: compile-config pages].
+
+Inspect with Neuron Explorer's per-engine timeline. Read, in order, the idle gaps of the limiting
+engine, the semaphore it waits on (an engine name, or `q...` for a DMA), spill save/reload bytes, and the
+load repeat factor per tensor.
+
+## 7. What a kernel plan must name
+
+Write these down before code. They are what reviewers and the next agent check.
+
+| item | example |
+|---|---|
+| core split | 8 cores, each `M / 8` output columns; or `LNC=2` pairs |
+| layout at each step | weight `[K=128, 2, M]` e4m3 in HBM = SBUF; activation `[K, 2, N]` |
+| operand pair and mode | `float8_e4m3` x `float8_e4m3`, `DoubleFp8` |
+| accumulation depth | K steps per PSUM eviction, and which engine evicts |
+| clocks per engine | Tensor, Vector, Scalar, GpSimd, and HBM bytes / 151 |
+| live SBUF | bytes per partition, double-buffered, against 212,984 |
+| descriptors | `none` for weights, `hwdge` for KV, count per iteration |
+| runtime values | which bounds, offsets and strides are registers |
+
+## 8. Pitfalls
 
 **Dtypes and numerics**
 * `float8_e4m3fn` checkpoint bytes read as `float8_e4m3` turn every `0x78..0x7E` into inf or NaN. All
   other bytes read the same. Halving the value and doubling the tensor's scale is exact except for odd
   subnormals; rescaling by 448/240 re-rounds almost every code
   [vendor documented: `nc_matmul`; checked with `ml_dtypes`].
+* PyTorch's `torch.float8_e4m3fn` does not compile for trn2. The override
+  `UNSAFE_FP8FNCAST=1` relabels it as `float8_e4m3` **without rescaling**: it is only right for weights
+  rescaled beforehand [vendor documented: NKI 0.8.1 `_config.py`; archived Llama 3.1 405B tutorial].
 * One NEFF uses one FP8 convention: never mix `float8_e4m3` and `float8_e4m3fn` tensors in a program
   [vendor documented: `nki.isa` matmul validation].
 * Overflow when narrowing FP32 to `float8_e4m3`: the simulator writes bytes above `0x77`. What the
@@ -251,8 +371,6 @@ repeat factor per tensor.
 **PSUM and matmul**
 * Accumulating onto a PSUM tile that `memset` or `tensor_copy` initialized is undefined on v3. Start
   every group with `accumulate=False` [vendor documented: `nc_matmul`].
-* `dst` must fit one PSUM bank per partition: N <= 512. At most 8 full results are in flight.
-* FP32 matmuls run at a quarter rate. Narrow to BF16 first unless accuracy needs it.
 * Fewer than 128 partitions or columns costs the same time as 128. Pack small matmuls side by side.
 
 **Loops and allocation**
@@ -265,17 +383,27 @@ repeat factor per tensor.
   kernel for trn2 as well.
 * Declare a working tile in the innermost loop that uses it, not as one big array outside: the large
   form can spill [vendor documented: perf guide].
-* One HBM tensor addressed by a runtime offset must stay under 4 GiB: split larger KV pools
-  [third party: AWS `nki-library` GLM-5.3 notes].
+
+**Runtime addressing**
+* Treat a runtime offset as **not bounds-checked**. The scalar page says `scalar_offset` reads other
+  data silently; the `dma_copy` reference says out-of-range access is an error by default
+  (`oob_mode`). Check the range on the host.
+* Offsets past 4 GiB are disputed. The scalar page supports them (int32 offsets count elements times
+  stride; int64 works on HBM). AWS's GLM-5.3 kernel keeps every KV tensor under 4 GiB, citing the DMA's
+  byte offset. Split KV pools at 4 GiB until plow tests it.
 
 **DMA**
 * Many small loads are limited by DMA packets, not by bandwidth, and HBM channel interleaving does not
   help. Coalesce [vendor documented: DMA bandwidth guide].
+* A strided copy that gives each partition single elements becomes one descriptor per element. Load the
+  natural layout and transpose on Tensor.
 * There is no FP8 DMA transpose. Lay FP8 weights out for the matmul offline; transpose FP8 activations
   on Tensor and account for its 16-bit output.
 * `swdge` takes GpSimd away from masks and top-k.
+* An `nc_n_gather` wider than 512 per partition splits into groups, and AWS's top-k code records that
+  the split form corrupts results on hardware [AWS measured: `rotational_topk_utils.py`]. Issue one call per 512.
 
-## 7. Roofline numbers
+## 9. Roofline numbers
 
 Per chip, documented peaks. **None is calibrated**: a percentage against these is not a plow
 efficiency figure ([target.md](../target.md) §3).
@@ -291,25 +419,26 @@ efficiency figure ([target.md](../target.md) §3).
 | SBUF, all cores | 224 MiB | chip page |
 
 8 x the per-core figures in §2 gives 632 and 1264. The chip page is 3 to 6% higher and states no
-clock that explains it; hwspec derives its rate from width and clock.
+clock that explains it; hwspec derives its rate from width and clock. `costmodel` and
+`scripts/campaign/roofline.py` carry the chip-page peaks.
 
 Calibrate before sizing anything, one core and then all eight: HBM read with 4 KiB per partition; a
 back-to-back full-tile matmul per mode; the FP8 byte map and overflow byte; the runtime-loop back
 edge. Register the HBM result in `TRAINIUM2.mem.bandwidth_measured`.
 
-## 8. Decision checklist
+## 10. Decision checklist
 
 Before writing:
-1. Which engine limits the op? Compute clocks per engine from §2, and HBM bytes / 151 B per Tensor
-   clock. The largest is the floor; the plan is to hide the rest under it.
+1. Which engine limits the op? Compute clocks per engine from §2 and §3, and HBM bytes / 151 B per
+   Tensor clock. The largest is the floor; the plan is to hide the rest under it.
 2. HBM-bound (decode)? Keep weights FP8 and activations BF16. Compute-bound (prefill)? Use FP8 x FP8
-   `double_row`.
+   `double_row`, and at least K = 256 per eviction.
 3. Is every operand pair legal (`neuron().matmul`)? Is the checkpoint `e4m3fn`?
 4. What is on the partition axis at each step? Count transposes. Zero is normal for
    linear -> norm -> linear.
 5. Do all loads move 128 partitions x at least 2 KiB, contiguous, from an HBM layout equal to the SBUF
    layout?
-6. Do live tiles fit 28 MiB and 8 PSUM banks, with the next load double-buffered?
+6. Do live tiles fit 212,984 B per partition and 8 PSUM banks, with the next load double-buffered?
 7. Which sizes are static, bucketed, or runtime? Is each runtime loop's body large enough to hide its
    back edge?
 8. Which descriptors are static (`none`) and which need a register (`hwdge`)?
@@ -320,16 +449,17 @@ Before accepting:
 10. On hardware: same values, no spill, limiting engine over 90% busy (compute-bound) or HBM over 60%
     (memory-bound), which are the vendor's own bars [vendor documented: perf guide].
 
-## 9. Sources
+## 11. Sources
 
-| tag above | document (docs in `aws-neuron/aws-neuron-sdk`, commit `1468de8b`) |
+| tag above | document (docs in `aws-neuron/aws-neuron-sdk`, commit `1468de8b`, Dec 28 2026) |
 |---|---|
 | chip page | `platforms/arch/neuron-hardware/trainium2.rst`, `neuron-core-v3.rst` |
-| EC2 Trn2 page | `platforms/arch/neuron-hardware/trn2-arch.rst` |
+| EC2 table | `platforms/arch/neuron-hardware/trn2-arch.rst` |
 | trn2 guide | `nki/guides/architecture/trainium2_arch.rst` |
-| base guide | `nki/guides/architecture/trainium_inferentia2_arch.rst` (NeuronCore-v2; later guides give only the differences) |
+| base guide | `nki/guides/architecture/trainium_inferentia2_arch.rst` (NeuronCore-v2) |
 | perf guide | `nki/deep-dives/nki_perf_guide.rst` |
 | DMA bandwidth guide, DMA overview, DGE reference | `nki/deep-dives/nki-dma-bandwidth-guide.rst`, `nki/get-started/about/nki-dma-overview.rst`, `nki/deep-dives/nki-dge.rst` |
-| control flow page, LNC page, compile-config troubleshooting | `nki/deep-dives/nki-control-flow.rst`, `nki/get-started/about/lnc.rst`, `nki/deep-dives/nki-compile-config-tshoot.rst` |
+| scalar page | `nki/deep-dives/nki-scalar.rst` |
+| control flow page, LNC page, compile-config pages | `nki/deep-dives/nki-control-flow.rst`, `nki/get-started/about/lnc.rst`, `nki/deep-dives/nki-compile-config.rst`, `nki-compile-config-tshoot.rst` |
 | `nki.isa`, `nc_matmul` and other API names | NKI 0.8.1 API reference |
-| GLM-5.3 notes | `aws-neuron/nki-library`, `models/glm53_trn2` |
+| AWS measured | `aws-neuron/nki-library` at `7c9c531` (Nov 30 2026); the file is named in each tag |

@@ -21,6 +21,13 @@ DISASM = """===== program T=128  4 insts
 CEIL = (3000.0, 900.0, 1800.0)
 
 
+class HardwareLookupTests(unittest.TestCase):
+    def test_trainium_does_not_fall_back_to_h100(self):
+        for query, name in (("trn2", "Trainium2"), ("Trainium2", "Trainium2"),
+                            ("trn3", "Trainium3"), ("AWS Trainium3", "Trainium3")):
+            self.assertEqual(block_roofline.lookup_gpu(query).name, name)
+
+
 class FloorTests(unittest.TestCase):
     def setUp(self):
         self.progs = block_roofline.op_roof.parse(DISASM)

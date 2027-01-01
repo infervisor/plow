@@ -12,6 +12,7 @@ Supported hardware targets:
   - AMD MI300X (gfx942)
   - AMD MI325X (gfx942)
   - AMD MI350X (gfx950)
+  - AWS Trainium2 (trn2), Trainium3 (trn3): datasheet peaks only
 
 Usage:
   python3 scripts/campaign/roofline.py --recipe scripts/campaign/recipes/gemma4-12b.h100.bf16-plain.toml
@@ -231,6 +232,32 @@ HARDWARE_REGISTRY: Dict[str, HardwareSpec] = {
         bf16_tflops_dense=4.3,
         fp8_tflops_dense=4.3,
         fp16_tflops_dense=4.3,
+    ),
+    # AWS Trainium: chip-page peaks, per chip (8 NeuronCores). Nothing is calibrated; the sources
+    # are in docs/bringup/isa/trn2.md and trn3.md section 7.
+    "trn2": HardwareSpec(
+        name="Trainium2",
+        arch="trn2",
+        vendor="aws",
+        sm_or_cu_count=8,
+        clock_boost_mhz=2400.0,
+        bandwidth_datasheet_gbps=2900.0,
+        bandwidth_measured_gbps=None,
+        bf16_tflops_dense=667.0,
+        fp8_tflops_dense=1299.0,
+        fp16_tflops_dense=667.0,
+    ),
+    "trn3": HardwareSpec(
+        name="Trainium3",
+        arch="trn3",
+        vendor="aws",
+        sm_or_cu_count=8,
+        clock_boost_mhz=2400.0,
+        bandwidth_datasheet_gbps=4900.0,
+        bandwidth_measured_gbps=None,
+        bf16_tflops_dense=671.0,
+        fp8_tflops_dense=1258.0,  # plain FP8, derived from width x clock; MXFP8 is 2517
+        fp16_tflops_dense=671.0,
     ),
 }
 

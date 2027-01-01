@@ -406,6 +406,20 @@ pub fn peak_compute_tflops(gpu: &GpuSpec, dtype: MmaDtype) -> f64 {
             MmaDtype::Fp8 | MmaDtype::Int8 => 660.0,
             MmaDtype::Fp4 => 660.0,
         }
+    } else if name.contains("TRAINIUM2") {
+        match dtype {
+            MmaDtype::Fp16 | MmaDtype::Bf16 => 667.0,
+            MmaDtype::Fp8 => 1299.0,
+            MmaDtype::Fp4 | MmaDtype::Int8 => 0.0,
+        }
+    } else if name.contains("TRAINIUM3") {
+        match dtype {
+            MmaDtype::Fp16 | MmaDtype::Bf16 => 671.0,
+            // No datasheet figure: width x clock. MXFP8 is 2517.
+            MmaDtype::Fp8 => 1258.0,
+            MmaDtype::Fp4 => 2517.0,
+            MmaDtype::Int8 => 0.0,
+        }
     } else {
         // Analytical fallback from hardware spec
         let cores = gpu.sm_count as f64 * gpu.sm.tensor_cores as f64;
@@ -450,6 +464,24 @@ mod tests {
         assert_eq!(pf.bound, BoundKind::Compute);
         assert!(pf.arithmetic_intensity > rf.ridge_point(MmaDtype::Bf16));
         assert!(pf.roofline_ms > 50.0);
+    }
+
+    /// The chip page's peaks and hwspec's width x clock describe one array; the page is 3 to 7% higher.
+    #[test]
+    fn trainium_datasheet_peaks_agree_with_width_times_clock() {
+        for (name, fp4) in [("trn2", None), ("trn3", Some(MmaDtype::Fp4))] {
+            let gpu = hwspec::registry::lookup(name).unwrap();
+            for dtype in [MmaDtype::Bf16, MmaDtype::Fp8].into_iter().chain(fp4) {
+                let macs = f64::from(gpu.sm.mma.of(dtype).unwrap() * gpu.sm_count);
+                let derived = 2.0 * macs * gpu.clock_boost.0 as f64 / 1e12;
+                let ratio = peak_compute_tflops(gpu, dtype) / derived;
+                assert!(
+                    (0.99..1.07).contains(&ratio),
+                    "{name} {dtype:?}: {ratio:.3}"
+                );
+            }
+            assert_eq!(peak_compute_tflops(gpu, MmaDtype::Int8), 0.0);
+        }
     }
 
     #[test]

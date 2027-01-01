@@ -335,6 +335,7 @@ pub const INSTRUCTIONS: &[Instruction] = &[
     both("bn_aggr", VECTOR),
     both("dropout", VECTOR),
     both("set_rng_seed", VECTOR),
+    // Compiler target `trn3` only: `trn3pre` silicon lacks it.
     v4("exponential", VECTOR),
     v4("quantize_mx", VECTOR),
     v4("rand2", VECTOR),

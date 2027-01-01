@@ -47,7 +47,9 @@ pub const TRAINIUM3: GpuSpec = GpuSpec {
         bus_width_bits: 4096,
     },
     copy_engines: 128,
-    // Gen1 UltraServer (Gen2 connects 144 chips at the same per-chip total).
+    // Gen1 UltraServer, both directions, summed over three tiers: 1024 to the paired chip, 1024
+    // through the 32-chip rack switch, 512 to the peer rack. Gen2 connects 144 chips at the same
+    // total (1024 + 1280 + 256).
     interconnect: Some(Interconnect {
         kind: InterconnectKind::NeuronLink,
         per_gpu_bandwidth: GBps(2560.0),

@@ -3461,6 +3461,17 @@ fn print_gpu_list() {
         } else {
             println!("  {:30} aliases: {}", spec.name, aliases.join(", "));
         }
+        if let Some(isa) = hwspec::IsaLevel::from_spec(spec) {
+            println!(
+                "  {:30} {} --arch {}, {} units, ISA reference: {}",
+                "",
+                format!("{:?}", isa.vendor()).to_lowercase(),
+                isa.arch_flag(),
+                spec.sm_count,
+                isa.reference()
+                    .map_or("none".into(), |f| format!("docs/bringup/isa/{f}"))
+            );
+        }
     }
 }
 
