@@ -424,7 +424,7 @@ impl TileProgram {
 }
 
 /// `nki.language` spelling.
-mod dtype_name {
+pub(crate) mod dtype_name {
     use super::Dtype;
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 

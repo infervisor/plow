@@ -158,6 +158,8 @@ pub struct NeuronIsa {
 pub struct HbmMap {
     pub cores_per_stack: u32,
     pub cores_per_half: u32,
+    /// What one stack lets a process allocate.
+    pub stack_usable: Bytes,
     /// Per core with every core streaming, from its own stack and from the other stack of its half.
     /// The cores of a stack share the link to the other one, so a core alone gets twice `near`.
     pub own: GBps,
@@ -266,6 +268,7 @@ pub const NEURONCORE_V3: NeuronIsa = NeuronIsa {
     hbm: Some(HbmMap {
         cores_per_stack: 2,
         cores_per_half: 4,
+        stack_usable: Bytes::mib(23 * 1024 + 512),
         own: GBps(352.0),
         near: GBps(108.0),
     }),
