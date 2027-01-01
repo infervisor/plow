@@ -31,8 +31,8 @@ Trainium2 to set against it yet.
 
 ## Whole model on one chip
 
-All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script (not
-plowrt yet). Real prompts of 24 to 1841 tokens, 2,048-position global cache, steps queued back to back, host clock, first launch excluded:
+All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script
+(plowrt runs the earlier 1-row program, below). Real prompts of 24 to 1841 tokens, 2,048-position global cache, steps queued back to back, host clock, first launch excluded:
 
 | Rows | Experts split by | ms per step | tokens/s |
 |---|---|---|---|
@@ -68,6 +68,21 @@ split by half.
 
 The 32-row program is two executables of 15 layers. As one it takes 25.8 ms: between 296000 and 356000 instructions the
 compiler switches to a coarser dependency graph.
+
+### From plowrt
+
+`plowrt` runs the earlier 1-row program (experts split by chip half) from `packet.json` alone, with no Python, and loads its
+30 GB in 2.8 s. Checked with the `neuron_decode` example from saved prompt caches, 96 greedy tokens, 2,048-position cache:
+
+| First position decoded | Tokens equal to FP32 before the first difference | ms per step, one queued ahead | ms per step, waiting for each |
+|---|---|---|---|
+| 587 | 64 | 9.25 | 9.76 |
+| 29 | 96 of 96 | 9.25 | 9.72 |
+| 287 | 96 of 96 | 9.24 | 9.69 |
+| 1487 | 44 | 9.24 | 9.76 |
+
+Both orders give the same tokens. The same program from the host script takes 9.24 ms. The 3.74 ms program is not in a packet
+yet, and the engine has no prefill, one row and greedy sampling only.
 
 ### vLLM-Neuron, for reference
 
