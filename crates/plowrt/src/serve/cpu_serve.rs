@@ -12,10 +12,10 @@ use super::engine::SeqEngine;
 use crate::exec::cpu::engine::{next_chunk, Chunk, CpuEngine, CpuEngineOpts, CpuModel, PackMember};
 use crate::{Result, RuntimeError};
 
-/// The slot-engine surface this serve engine drives. Implemented by the CPU worker-pool engine
-/// and the Metal engine: both load through [`CpuModel`] and share the program/slot semantics
-/// (single-sequence prefill rebased onto a slot, one batched decode step on the narrowest rung),
-/// so one serve engine and one mux tick body cover both units.
+/// The slot-engine surface this serve engine drives: single-sequence prefill rebased onto a slot,
+/// one batched decode step on the narrowest rung. The CPU worker-pool and Metal engines load through
+/// [`CpuModel`]; the Trainium engine keeps its state on the device. One serve engine and one mux
+/// tick body cover them.
 pub trait SlotEngine: Send {
     fn prefill_buckets(&self) -> Vec<(usize, u32)>;
     fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> Result<u32>;
@@ -28,7 +28,18 @@ pub trait SlotEngine: Send {
         ids: &[u32],
         dp: usize,
     ) -> Result<Vec<u32>>;
-    fn model(&self) -> &CpuModel;
+    /// Sequence slots.
+    fn batch(&self) -> usize;
+    /// Decode rung widths, ascending.
+    fn decode_rungs(&self) -> Vec<u32>;
+    /// `(program, rung width)` of the narrowest decode program covering `rows` slots.
+    fn decode_prog_for(&self, rows: usize) -> (usize, u32);
+    /// Smallest sliding ring's `stride - window` (see [`CpuServe::ring_slack`]).
+    fn ring_slack(&self) -> u32;
+    /// The host-memory model, for engines whose slot state the host can copy.
+    fn host_model(&self) -> Option<&CpuModel> {
+        None
+    }
     fn max_ctx(&self) -> usize;
     /// One line for the ready log (unit, threads, tier).
     fn describe(&self) -> String;
@@ -70,8 +81,21 @@ impl SlotEngine for CpuEngine {
     ) -> Result<Vec<u32>> {
         CpuEngine::decode_step_batched_at(self, pos, kvlen, ids, dp)
     }
-    fn model(&self) -> &CpuModel {
-        CpuEngine::model(self)
+    fn batch(&self) -> usize {
+        CpuEngine::model(self).batch
+    }
+    fn decode_rungs(&self) -> Vec<u32> {
+        CpuEngine::model(self).decode_rungs()
+    }
+    fn decode_prog_for(&self, rows: usize) -> (usize, u32) {
+        let dp = CpuEngine::model(self).decode_prog_for(rows);
+        (dp, CpuEngine::model(self).blob.progs[dp].t)
+    }
+    fn ring_slack(&self) -> u32 {
+        model_ring_slack(CpuEngine::model(self))
+    }
+    fn host_model(&self) -> Option<&CpuModel> {
+        Some(CpuEngine::model(self))
     }
     fn max_ctx(&self) -> usize {
         CpuEngine::max_ctx(self)
@@ -147,6 +171,20 @@ pub struct CpuServe {
     prefill_turn: usize,
 }
 
+pub(crate) fn model_ring_slack(model: &CpuModel) -> u32 {
+    model
+        .blob
+        .with_packet_view(plow_asset::live_kv::emit)
+        .map_or(0, |m| {
+            m.caches
+                .iter()
+                .filter(|c| c.window > 0)
+                .map(|c| c.stride.saturating_sub(c.window))
+                .min()
+                .unwrap_or(u32::MAX)
+        })
+}
+
 impl CpuServe {
     pub fn load(blob: &Path, checkpoint: &Path, opts: &CpuEngineOpts) -> Result<Self> {
         let eng = CpuEngine::load(blob, checkpoint, opts)?;
@@ -158,8 +196,8 @@ impl CpuServe {
         let mut ids = crate::asset::checkpoint::read_eos_ids(checkpoint);
         ids.extend(crate::asset::checkpoint::chat_stop_ids(checkpoint, &ids));
         let max_ctx = eng.max_ctx();
-        let batch = eng.model().batch;
-        let decode_rungs = eng.model().decode_rungs().into_boxed_slice();
+        let batch = eng.batch();
+        let decode_rungs = eng.decode_rungs().into_boxed_slice();
         let buckets = eng.prefill_buckets();
         if buckets.is_empty() {
             return Err(RuntimeError::Device(
@@ -167,28 +205,17 @@ impl CpuServe {
             ));
         }
         // No manifest: only an exact continuation resumes.
-        let ring_slack = eng
-            .model()
-            .blob
-            .with_packet_view(plow_asset::live_kv::emit)
-            .map_or(0, |m| {
-                m.caches
-                    .iter()
-                    .filter(|c| c.window > 0)
-                    .map(|c| c.stride.saturating_sub(c.window))
-                    .min()
-                    .unwrap_or(u32::MAX)
-            });
+        let ring_slack = eng.ring_slack();
         let pack = eng
             .pack_rows()
             .filter(|_| crate::config::RuntimeConfig::get().cpu.pack_prefill && batch > 1)
             .and_then(|rows| buckets.iter().copied().find(|&(_, t)| t == rows));
-        let (share_kv, share_rows) =
-            if crate::config::RuntimeConfig::get().cpu.prefix_share && batch > 1 {
-                prefix_share_layout(eng.model(), batch)
-            } else {
-                (Vec::new(), 0)
-            };
+        let (share_kv, share_rows) = match eng.host_model() {
+            Some(model) if crate::config::RuntimeConfig::get().cpu.prefix_share && batch > 1 => {
+                prefix_share_layout(model, batch)
+            }
+            _ => (Vec::new(), 0),
+        };
         tracing::info!(
             max_ctx,
             batch,
@@ -371,8 +398,7 @@ impl CpuServe {
             self.kvlen_stage[s] = k;
         }
         let rows = crate::sched::rungs::occupied_extent(self.live.iter().copied()).max(1);
-        let dp = self.eng.model().decode_prog_for(rows);
-        let rung = self.eng.model().blob.progs[dp].t;
+        let (dp, rung) = self.eng.decode_prog_for(rows);
         if rung != self.last_rung {
             tracing::info!(rung, occupied = rows, "cpu: decode ladder rung");
             self.last_rung = rung;
@@ -453,8 +479,7 @@ impl CpuServe {
         if rows < MIN_ROWS {
             return;
         }
-        if donor != slot {
-            let model = self.eng.model();
+        if let Some(model) = self.eng.host_model().filter(|_| donor != slot) {
             for &(h, heads, stride, row) in &self.share_kv {
                 let base = model.tensor(h).as_ptr();
                 let block = heads as usize * stride as usize * row;
