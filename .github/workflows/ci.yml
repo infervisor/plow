@@ -3,28 +3,33 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    # ready_for_review: a draft skips CI, so it runs when marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
 permissions:
   contents: read
 
-# A newer push to a pull request cancels its older run. Runs on main are never
-# cancelled: each one decides whether its commit is released (release.yml).
+# A newer push cancels the older run, on a pull request and on main alike.
+# Cancelling main is safe: release.yml publishes only after a run passes, and
+# the next passing run releases everything since the last release.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 # Every job runs on GitHub-hosted runners: sandboxed, so fork pull requests get
 # the same checks as ours, and free for a public repository. No job needs a
 # GPU: the CUDA and ROCm drivers are `dlopen`ed at run time and nothing here
 # runs a kernel. Publishing a release is release.yml, after this workflow
-# passes on main.
+# passes on main. Draft pull requests run nothing: every job is skipped until
+# the pull request is marked ready for review.
 jobs:
   # Fast repository checks in the `ci` shell: workflow lint, formatting, and
   # the recipe, repo-structure and perf-tool validators.
   lint:
     name: Lint and repo checks
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -66,6 +71,7 @@ jobs:
   # No GPU toolchain or driver required.
   rust-tests:
     name: Rust tests (${{ matrix.os }})
+    if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -168,6 +174,7 @@ jobs:
   # shell: the hosted tools plus elan, without the GPU toolchains.
   lean-gates:
     name: Lean proofs and gates
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     defaults:
@@ -220,6 +227,7 @@ jobs:
   # need them. Nothing here compiles a kernel.
   gpu-toolchain-checks:
     name: GPU toolchain checks (gfx942)
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -254,6 +262,7 @@ jobs:
   # and its test suite (the derivation's check phase). The slowest job in CI.
   nix-package:
     name: Nix package (plowrt)
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -276,6 +285,7 @@ jobs:
   # request.
   release-dry-run:
     name: Release dry run
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -308,7 +318,7 @@ jobs:
   # are called or however their matrices change.
   ci-passed:
     name: CI passed
-    if: always()
+    if: always() && github.event.pull_request.draft != true
     needs: [lint, rust-tests, lean-gates, gpu-toolchain-checks, nix-package, release-dry-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
