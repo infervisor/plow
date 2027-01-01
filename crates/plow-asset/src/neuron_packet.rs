@@ -41,18 +41,38 @@ pub struct PlacedTensor {
 pub enum Kind {
     /// Raw bytes of this file in the packet directory.
     Weight { file: String },
-    /// Kept between steps, zero at load.
+    /// Kept between runs, zero at load.
     State,
-    /// Written by the host before a step, or by the program for the host or the next step.
-    Step,
+    /// State that every sequence starts from this file.
+    StateFrom { file: String },
+    /// Each row's next token id. The host writes it when a sequence starts; a decode run updates it.
+    NextToken,
+    /// Token ids a run sampled, for the host.
+    Sampled,
+    /// Written by the host before a run: entry `position / every` of this file. One row only, so the
+    /// runtime needs no rope, mask or cache address rule.
+    ByPosition { file: String, every: u32 },
+}
+
+impl Kind {
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Kind::Weight { file } | Kind::StateFrom { file } | Kind::ByPosition { file, .. } => {
+                Some(file)
+            }
+            Kind::State | Kind::NextToken | Kind::Sampled => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Decode,
-    /// Rewrites a full KV block into its read-only form.
-    Seal,
+    /// Rewrites a full KV block into its read-only form, after the decode of every `block`-th position.
+    Seal {
+        block: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,6 +129,9 @@ impl NeuronPacket {
             }
             let bytes = t.bytes().filter(|b| *b > 0);
             let bytes = bytes.ok_or_else(|| format!("{}: shape {:?}", t.name, t.shape))?;
+            if t.kind.file().is_some_and(|f| !plain_name(f)) {
+                return Err(format!("{}: its file is not in the packet", t.name));
+            }
             let used = stacks.entry(t.home / map.cores_per_stack).or_default();
             *used = used.saturating_add(bytes);
         }
@@ -119,8 +142,15 @@ impl NeuronPacket {
             if p.cores.len() != self.cores as usize {
                 return Err(format!("{}: {} cores bound", p.neff, p.cores.len()));
             }
+            if !plain_name(&p.neff) {
+                return Err(format!("{}: not in the packet", p.neff));
+            }
+            if matches!(p.role, Role::Seal { block } if block == 0 || p.context % block != 0) {
+                return Err(format!("{}: {:?} of {}", p.neff, p.role, p.context));
+            }
             for (core, bindings) in (0..).zip(&p.cores) {
                 self.check_bindings(core, bindings, &map)
+                    .and_then(|()| self.check_host_io(p, bindings))
                     .map_err(|e| format!("{} core {core}: {e}", p.neff))?;
             }
         }
@@ -144,8 +174,8 @@ impl NeuronPacket {
                     t.name, t.home
                 ));
             }
-            if b.io == Io::Out && matches!(t.kind, Kind::Weight { .. }) {
-                return Err(format!("{} would overwrite the weight {}", b.arg, t.name));
+            if b.io == Io::Out && matches!(t.kind, Kind::Weight { .. } | Kind::ByPosition { .. }) {
+                return Err(format!("{} would overwrite {}", b.arg, t.name));
             }
             let Some(name) = b.arg.strip_suffix(IN_PLACE) else {
                 continue;
@@ -158,6 +188,34 @@ impl NeuronPacket {
             if b.io != Io::In || !bindings.iter().any(|o| same(&o)) {
                 return Err(format!("{name} is not updated in place"));
             }
+        }
+        Ok(())
+    }
+
+    /// What the host writes before the run and reads after it.
+    fn check_host_io(&self, p: &Program, bindings: &[Binding]) -> Result<(), String> {
+        let mut sampled = 0;
+        for b in bindings {
+            let t = self.tensor(b)?;
+            match t.kind {
+                Kind::ByPosition { every, .. }
+                    if p.rows != 1 || every == 0 || p.context % every != 0 =>
+                {
+                    return Err(format!(
+                        "{} every {every} positions of {} x {}",
+                        t.name, p.rows, p.context
+                    ));
+                }
+                Kind::Sampled | Kind::NextToken if t.bytes() != Some(u64::from(p.rows) * 4) => {
+                    return Err(format!("{} is not one id per row", t.name));
+                }
+                Kind::Sampled => sampled += u32::from(b.io == Io::Out),
+                _ => {}
+            }
+        }
+        let expect = u32::from(p.role == Role::Decode);
+        if sampled != expect {
+            return Err(format!("returns tokens in {sampled} tensors, not {expect}"));
         }
         Ok(())
     }
@@ -178,6 +236,10 @@ impl NeuronPacket {
         });
         Some(near.map(|b| b.bytes).sum())
     }
+}
+
+fn plain_name(file: &str) -> bool {
+    !file.is_empty() && !file.starts_with('.') && !file.contains(['/', '\\'])
 }
 
 #[cfg(test)]
@@ -212,18 +274,28 @@ mod tests {
             tensor(&format!("w{s}"), 2 * s, Kind::Weight { file })
         };
         let cache = |c: u32| tensor(&format!("kv{c}"), c, Kind::State);
+        let ids = |c: u32| PlacedTensor {
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            ..tensor(&format!("ids{c}"), c, Kind::Sampled)
+        };
         let cores = (0..8).map(|c| {
             vec![
                 bind("w", Io::In, c / 2, u64::from(c % 2) * 8192, 8192),
                 bind("kv.must_alias_input", Io::In, 4 + c, 0, 16384),
                 bind("kv", Io::Out, 4 + c, 0, 16384),
+                bind("output_0", Io::Out, 12 + c, 0, 4),
             ]
         });
         NeuronPacket {
             version: VERSION,
             target: "trn2".into(),
             cores: 8,
-            tensors: (0..4).map(weight).chain((0..8).map(cache)).collect(),
+            tensors: (0..4)
+                .map(weight)
+                .chain((0..8).map(cache))
+                .chain((0..8).map(ids))
+                .collect(),
             programs: vec![Program {
                 role: Role::Decode,
                 rows: 1,
@@ -289,7 +361,39 @@ mod tests {
         assert!(refused(|p| core0(p, 0, |b| b.tensor = 99)).contains("no tensor 99"));
         assert!(refused(|p| core0(p, 2, |b| b.tensor = 5)).contains("not updated in place"));
         assert!(refused(|p| core0(p, 2, |b| b.arg = "w".into())).contains("not updated in place"));
-        assert!(refused(|p| core0(p, 0, |b| b.io = Io::Out)).contains("overwrite the weight"));
+        assert!(refused(|p| core0(p, 0, |b| b.io = Io::Out)).contains("overwrite w0"));
         assert!(refused(|p| p.programs[0].cores.truncate(7)).contains("7 cores bound"));
+    }
+    #[test]
+    fn files_stay_in_the_packet_and_host_tables_cover_the_context() {
+        let kind = |k: Kind| refused(|p| p.tensors[0].kind = k);
+        for file in ["../w.bin", "/w.bin", ""] {
+            assert!(kind(Kind::Weight { file: file.into() }).contains("not in the packet"));
+        }
+        let table = |every| Kind::ByPosition {
+            file: "pos.bin".into(),
+            every,
+        };
+        let mut p = packet();
+        p.tensors[0].kind = table(128);
+        p.check(&NEURONCORE_V3).unwrap();
+        assert!(kind(table(0)).contains("every 0"));
+        assert!(kind(table(3)).contains("every 3"));
+        assert!(refused(|p| {
+            p.tensors[0].kind = table(1);
+            p.programs[0].rows = 2;
+        })
+        .contains("2 x 4096"));
+    }
+
+    #[test]
+    fn a_decode_returns_one_token_tensor_and_a_seal_returns_none() {
+        assert!(refused(|p| {
+            p.programs[0].cores[3].pop();
+        })
+        .contains("core 3: returns tokens in 0"));
+        assert!(refused(|p| p.programs[0].rows = 2).contains("one id per row"));
+        assert!(refused(|p| p.programs[0].role = Role::Seal { block: 128 }).contains("not 0"));
+        assert!(refused(|p| p.programs[0].role = Role::Seal { block: 100 }).contains("100"));
     }
 }
