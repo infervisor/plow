@@ -1299,8 +1299,20 @@ fn rewrite_sites(
             }
         }
     };
-    let sites = config_json.and_then(|json| rewrite::fused_sites_for_config(&json));
+    let sites = config_json.and_then(|json| match keeps_hand_fusions(&json) {
+        Some(why) => Err(rewrite::SitesError::Unavailable(why.into())),
+        None => rewrite::fused_sites_for_config(&json),
+    });
     resolve_rewrite_sites(sites, explicit)
+}
+
+/// Why a GPU or CPU emit of this config does not take the sites its graph has. Only the Trainium
+/// emitter was measured with Gemma 4's MoE sites; they also change which MLP op MI350X gets.
+fn keeps_hand_fusions(config_json: &str) -> Option<&'static str> {
+    let config: serde_json::Value = serde_json::from_str(config_json).ok()?;
+    let text = config.get("text_config").unwrap_or(&config);
+    let moe = text.get("enable_moe_block").and_then(|v| v.as_bool());
+    (moe == Some(true)).then_some("Gemma 4 MoE sites are lowered for Trainium only")
 }
 
 /// [`rewrite_sites`] for an audio network export directory (`PLOW_TTS_CODEC_DIR`,
@@ -4163,6 +4175,19 @@ mod cli_tests {
     }
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn gemma4_moe_keeps_its_hand_fusions_off_trainium() {
+        let dir = std::env::temp_dir().join(format!("plowc-gemma4-moe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = |moe: bool| serde_json::json!({"model_type": "gemma4", "text_config": {"enable_moe_block": moe}});
+        assert_eq!(keeps_hand_fusions(&config(false).to_string()), None);
+        std::fs::write(dir.join("config.json"), config(true).to_string()).unwrap();
+        assert_eq!(rewrite_sites(&dir, false), Ok(None));
+        let refused = rewrite_sites(&dir, true).unwrap_err();
+        assert!(refused.contains("Trainium only"), "{refused}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn emit_rewrite_falls_back_by_default_and_refuses_only_when_explicit() {
