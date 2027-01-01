@@ -2,19 +2,22 @@
 //! drivers so a build runs on a machine without it.
 //!
 //! A NEFF is a whole compiled program, so this is not a [`super::Backend`]: there are no kernel
-//! launches or packet streams, only tensors bound by name and a blocking execute.
+//! launches or packet streams, only tensors bound by name and programs run on them, blocking or
+//! queued ([`Program::submit`]).
 //!
 //! Every `unsafe` call here goes through a symbol resolved once in [`Nrt::open`] against the
 //! signature in the SDK's `nrt.h`, with handles the runtime returned and live out-parameters, and
 //! checks the returned status.
 
 use std::ffi::{c_char, c_void, CString};
+use std::marker::PhantomData;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
 use crate::{Result, RuntimeError};
 
 const NRT_FRAMEWORK_TYPE_NO_FW: i32 = 1;
+const NRT_QUEUE_FULL: i32 = 7;
 const NRT_TENSOR_PLACEMENT_DEVICE: i32 = 0;
 const SONAMES: [&str; 2] = ["libnrt.so.1", "/opt/aws/neuron/lib/libnrt.so.1"];
 
@@ -73,7 +76,8 @@ nrt_api! {
     nrt_load: fn(*const c_void, usize, i32, i32, *mut *mut c_void) -> i32;
     nrt_unload: fn(*mut c_void) -> i32;
     nrt_execute: fn(*mut c_void, *const c_void, *mut c_void) -> i32;
-    nrt_execute_repeat: fn(*mut c_void, *const c_void, *mut c_void, i32) -> i32;
+    nrta_execute_schedule: fn(*mut c_void, *const c_void, *mut c_void, i32, *mut i32, *mut u64) -> i32;
+    nrta_is_completed: fn(u64, *mut bool) -> i32;
     nrt_allocate_tensor_set: fn(*mut *mut c_void) -> i32;
     nrt_destroy_tensor_set: fn(*mut *mut c_void);
     nrt_add_tensor_to_tensor_set: fn(*mut c_void, *const c_char, *mut c_void) -> i32;
@@ -281,21 +285,70 @@ impl Program {
         })
     }
 
-    /// Run `times` in one call, so the host's share of a run can be told from the device's.
-    pub fn execute_repeat(
-        &self,
-        inputs: &TensorSet,
-        outputs: &mut TensorSet,
-        times: u16,
-    ) -> Result<()> {
-        check("nrt_execute_repeat", unsafe {
-            (self.nrt.api.nrt_execute_repeat)(
-                self.handle,
-                inputs.handle,
-                outputs.handle,
-                i32::from(times),
-            )
+    /// Queue a run behind the core's earlier ones and return at once; the core starts it without
+    /// the host. Waits only while the queue is full (`NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS`).
+    pub fn submit<'a>(&'a self, inputs: &'a TensorSet, outputs: &'a TensorSet) -> Result<Queued<'a>> {
+        let mut status = Box::new(0);
+        let mut sequence = 0;
+        loop {
+            // SAFETY: `Queued` keeps the program, both sets and the boxed status until completion.
+            let rc = unsafe {
+                (self.nrt.api.nrta_execute_schedule)(
+                    self.handle,
+                    inputs.handle,
+                    outputs.handle,
+                    0,
+                    &mut *status,
+                    &mut sequence,
+                )
+            };
+            if rc != NRT_QUEUE_FULL {
+                check("nrta_execute_schedule", rc)?;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        Ok(Queued {
+            nrt: &self.nrt,
+            sequence,
+            status,
+            _borrows: PhantomData,
         })
+    }
+}
+
+/// A queued run. Dropping it waits for the run to end.
+pub struct Queued<'a> {
+    nrt: &'a Nrt,
+    sequence: u64,
+    /// Written by the runtime before it reports completion.
+    status: Box<i32>,
+    _borrows: PhantomData<&'a TensorSet>,
+}
+
+impl Queued<'_> {
+    pub fn is_done(&self) -> Result<bool> {
+        let mut done = false;
+        check("nrta_is_completed", unsafe {
+            (self.nrt.api.nrta_is_completed)(self.sequence, &mut done)
+        })?;
+        Ok(done)
+    }
+
+    pub fn wait(self) -> Result<()> {
+        while !self.is_done()? {
+            std::hint::spin_loop();
+        }
+        // SAFETY: complete, so the runtime has finished writing it.
+        check("queued run", unsafe { std::ptr::read_volatile(&*self.status) })
+    }
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        while matches!(self.is_done(), Ok(false)) {
+            std::hint::spin_loop();
+        }
     }
 }
 

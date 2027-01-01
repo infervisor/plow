@@ -2,7 +2,7 @@
 //! them with a CPU reference:
 //! `neuron_op_check PROGRAM.json.. [--iters N] [--hbm-gbps G]`, each with its `.neff` beside it.
 //! Prints one JSON line per program: the worst error over its rounding bound, the median time of one
-//! `nrt_execute`, the time each run adds inside one repeated call, and that time's distance from the
+//! `nrt_execute`, the time each run adds to a queue of them, and that time's distance from the
 //! roofline floor (Tensor Engine clocks, or HBM bytes at G GB/s). Exits non-zero when a result is
 //! outside the bound. `NEURON_RT_VISIBLE_CORES` picks the core.
 
@@ -18,6 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// One core's share of the documented 2.9 TB/s.
 const HBM_GBPS_PER_CORE: f64 = 362.0;
 
+/// Queued runs per sample. The queue holds 8.
 const REPEATS: u16 = 64;
 
 fn main() -> Result<()> {
@@ -87,7 +88,12 @@ fn run(
             if times == 1 {
                 loaded.execute(&inputs, &mut outputs)?;
             } else {
-                loaded.execute_repeat(&inputs, &mut outputs, times)?;
+                let runs = (0..times)
+                    .map(|_| loaded.submit(&inputs, &outputs))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for run in runs {
+                    run.wait()?;
+                }
             }
             if warm >= 3 {
                 us.push(start.elapsed().as_secs_f64() * 1e6);

@@ -3,6 +3,7 @@
 
   calibrate_neuron.py --out core.json          one NeuronCore: dtypes, rates, HBM read, loop cost
   calibrate_neuron.py --chip --out chip.json   the 8 cores of one chip at once: HBM read only
+  calibrate_neuron.py --collectives --out c.json   the chip's cores exchanging decode-sized tensors
   calibrate_neuron.py --sim --compile          no device: simulator values, NEFF builds only
 
 The Neuron counterpart of calibrate_ceilings.py. Run it on an otherwise idle chip, picked with
@@ -22,6 +23,7 @@ import nki, nki.language as nl, nki.isa as nisa
 SIM = "--sim" in sys.argv
 OUT = sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else None
 CHIP = "--chip" in sys.argv
+COLLECTIVES = "--collectives" in sys.argv
 REC = {}
 run = (lambda k: nki.simulate(k)) if SIM else (lambda k: lambda *a, **kw: nki.execute(k, *a, **kw))
 E4, E4FN, E5, BF = md.float8_e4m3, md.float8_e4m3fn, md.float8_e5m2, md.bfloat16
@@ -430,6 +432,58 @@ def finish():
     sys.exit(bool(fails))
 
 
+# P11: one exchange among the chip's ranks. `n` of them run back to back, each reading the one before.
+def k_collective(x, kind, n, ranks):
+    from nki.collectives import ReplicaGroup, all_gather, all_reduce
+
+    P, F = x.shape
+    group = ReplicaGroup([list(range(ranks))])
+    out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    a = nl.ndarray((P, F), dtype=x.dtype, buffer=nl.sbuf)
+    b = nl.ndarray((P, F), dtype=x.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=a, src=x)
+    for _ in range(n):
+        if kind == "all_reduce":
+            all_reduce([a], [b], group, nl.maximum)
+        else:
+            all_gather([a[: P // ranks]], [b], group, 0)
+        a, b = b, a
+    nisa.dma_copy(dst=out, src=a)
+    return out
+
+
+def collectives():
+    """Time per exchange from two chain lengths. `rows` tokens x 2816 features, features on partitions."""
+    from nki.compiler.driver import multirank_run_from_compiled_kernel
+
+    chip = os.environ.get("GPULEASE_DEVICES", "0")
+    os.environ.setdefault("NEURON_RT_ROOT_COMM_ID", f"127.0.0.1:{45600 + int(chip)}")
+    lnc = int(os.environ["NEURON_LOGICAL_NC_CONFIG"])
+    ranks, res = 8 // lnc, {"lnc": lnc}
+    for kind in ("all_reduce", "all_gather"):
+        for rows in (1, 8, 32, 128):
+            x, t = rnd(BF, (128, 22 * rows), 1), []
+            try:
+                for n in (4, 20):
+                    ck, inp = build(k_collective, x, kind, n, ranks)
+                    slow = [0.0] * ranks
+
+                    def timed(c, inputs, _outputs, rank_id, world_size, slow=slow):
+                        r = c.benchmark(warmup=2, iterations=10, rank_id=rank_id, world_size=world_size, **inputs)
+                        slow[rank_id] = r.latency_min
+
+                    _, errors = multirank_run_from_compiled_kernel(ck, [inp] * ranks, executor=timed)
+                    assert not any(errors), errors
+                    t.append(max(slow))
+                res[f"{kind}, {rows} rows"] = f"{(t[1] - t[0]) / 16 * 1e6:.1f} us"
+            except Exception as e:
+                res[f"{kind}, {rows} rows"] = f"{type(e).__name__}: {str(e)[:200]}"
+    return json.dumps(res)
+
+
+if COLLECTIVES:
+    step("P11 collectives on one chip", collectives)
+    finish()
 if CHIP:
     step("P9 HBM read, 8 cores of one chip", chip)
     finish()
