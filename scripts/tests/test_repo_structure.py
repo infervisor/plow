@@ -395,9 +395,9 @@ class RepoStructureTests(unittest.TestCase):
             "crates/plowrt/src/serve/mux.rs must reset CoDel guard before parking idle",
         )
         self.assertIn(
-            "overload_shed.swap(false",
+            "ingress_limit.swap(usize::MAX",
             mux_rs,
-            "crates/plowrt/src/serve/mux.rs must clear overload_shed atomic before parking idle",
+            "crates/plowrt/src/serve/mux.rs must reset the ingress limit before parking idle",
         )
         shared_pfx = (
             ROOT / "crates" / "plowrt" / "src" / "exec" / "amd" / "shared_prefix.rs"

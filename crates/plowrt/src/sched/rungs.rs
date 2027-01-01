@@ -260,6 +260,14 @@ impl DecodeRungs {
     }
 }
 
+/// A paced queue only probes a wider rung after observing completed work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BurstStep {
+    Hold,
+    Probe,
+    Retreat,
+}
+
 /// Per-model controller. `decide` and `observe_decode` never allocate or block.
 pub struct RungController {
     rungs: DecodeRungs,
@@ -654,6 +662,15 @@ impl RungController {
     /// Keeps dwell, cooldown, and low-load narrowing timescales consistent across hardware speeds
     /// (5 ms/tick B200 through 150 ms/tick L4 or long-context chunked prefill).
     pub fn decide_at(&mut self, load: RungLoad, dt_ms: f64) -> RungDecision {
+        self.decide_with_burst(load, dt_ms, None)
+    }
+
+    pub(crate) fn decide_with_burst(
+        &mut self,
+        mut load: RungLoad,
+        dt_ms: f64,
+        burst: Option<BurstStep>,
+    ) -> RungDecision {
         if self.is_legacy() {
             return RungDecision {
                 actual: 0,
@@ -684,9 +701,20 @@ impl RungController {
         let nominal_width = self.rungs.width(nominal_idx);
 
         // Phase 1: pressure & burst ceiling.
-        let p = self.evaluate_pressure(load);
+        if burst.is_some() {
+            load.itl_target_ms = Some(100.0);
+        }
+        let mut p = self.evaluate_pressure(load);
+        if let Some(step) = burst {
+            p.itl_severe = load.observed_itl_ms > 120.0;
+            p.itl_overloaded = load.observed_itl_ms > 100.0;
+            p.itl_headroom_ok = step == BurstStep::Probe
+                && !self.itl_guard.is_backed_off()
+                && load.observed_itl_ms <= 100.0;
+        }
         let sustained_queue = load.queued > 0
-            && (load.oldest_wait_ms >= self.elastic_wait_ms
+            && (burst == Some(BurstStep::Probe)
+                || load.oldest_wait_ms >= self.elastic_wait_ms
                 || (load.queued >= nominal_width.div_ceil(4).max(4)
                     && load.oldest_wait_ms >= self.elastic_wait_ms * 0.25));
         let holding_elastic = self.target > nominal_idx
@@ -696,7 +724,10 @@ impl RungController {
         let burst_active =
             (!self.in_cooldown() && p.mem_headroom_ok && p.itl_headroom_ok && sustained_queue)
                 || holding_elastic;
-        let allowed_ceiling_idx = if burst_active {
+        let allowed_ceiling_idx = if burst == Some(BurstStep::Retreat) && self.target > nominal_idx
+        {
+            self.target - 1
+        } else if burst_active {
             elastic_idx
         } else {
             nominal_idx
@@ -936,6 +967,59 @@ mod tests {
             observed_itl_ms: 0.0,
             itl_target_ms: None,
         }
+    }
+
+    #[test]
+    fn paced_probe_requires_progress_headroom_and_settling() {
+        use BurstStep::*;
+        let mut c = RungController::new(DecodeRungs::new(&[1, 16, 32, 48, 64], 64).unwrap())
+            .with_nominal_max(Some(32));
+        c.decide_at(load(1, 31), 25.0);
+        assert_eq!(c.admission_limit(), 32);
+        let mut work = RungLoad {
+            observed_itl_ms: 87.0,
+            itl_target_ms: Some(60.0),
+            oldest_wait_ms: 500.0,
+            ..load(32, 16)
+        };
+        for _ in 0..10 {
+            c.decide_with_burst(work, 50.0, Some(Hold));
+        }
+        assert_eq!(c.admission_limit(), 32);
+        for blocked in [
+            RungLoad {
+                kv_used: 0.95,
+                ..work
+            },
+            RungLoad {
+                prefix_pressure: 0.95,
+                ..work
+            },
+            RungLoad {
+                observed_itl_ms: 101.0,
+                ..work
+            },
+        ] {
+            c.decide_with_burst(blocked, 50.0, Some(Probe));
+            assert_eq!(c.admission_limit(), 32);
+        }
+        c.decide_with_burst(work, 50.0, Some(Probe));
+        assert_eq!(c.admission_limit(), 48);
+        work.occupied_extent = 48;
+        for _ in 0..10 {
+            c.decide_with_burst(work, 50.0, Some(Hold));
+        }
+        assert_eq!(c.admission_limit(), 48);
+        c.decide_with_burst(work, 50.0, Some(Retreat));
+        assert_eq!(c.admission_limit(), 32);
+        work.observed_itl_ms = 130.0;
+        for _ in 0..50 {
+            c.decide_with_burst(work, 50.0, Some(Probe));
+        }
+        assert_eq!(c.admission_limit(), 32);
+        work.occupied_extent = 32;
+        c.decide_with_burst(work, 50.0, Some(Hold));
+        assert_eq!(c.admission_limit(), 16);
     }
 
     /// A rung with few samples must not win the throughput seat on a half-converged average.

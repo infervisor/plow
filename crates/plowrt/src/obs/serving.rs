@@ -20,6 +20,9 @@ pub struct Histogram {
     sum: AtomicU64,
 }
 
+#[derive(Default)]
+pub(crate) struct LatencyWindow([u64; LATENCY.len() + 1]);
+
 impl Histogram {
     fn observe(&self, value: u64, bounds: &[u64]) {
         self.bins[bounds.partition_point(|&b| b < value)].fetch_add(1, Relaxed);
@@ -36,14 +39,28 @@ impl Histogram {
 
     /// Latency quantile in milliseconds, or `None` when empty.
     pub fn quantile_ms(&self, percent: u64) -> Option<f64> {
-        let count: u64 = self.bins.iter().map(|b| b.load(Relaxed)).sum();
+        self.window_quantile_ms(&mut LatencyWindow::default(), percent)
+    }
+
+    pub(crate) fn latency_window(&self) -> LatencyWindow {
+        LatencyWindow(self.bins.each_ref().map(|bin| bin.load(Relaxed)))
+    }
+
+    /// Advance the caller's cursor, leaving the exported lifetime histogram intact.
+    pub(crate) fn window_quantile_ms(&self, prev: &mut LatencyWindow, percent: u64) -> Option<f64> {
+        let last = std::mem::replace(prev, self.latency_window());
+        let mut bins = prev.0;
+        for (bin, old) in bins.iter_mut().zip(last.0) {
+            *bin = bin.saturating_sub(old);
+        }
+        let count: u64 = bins.iter().sum();
         if count == 0 {
             return None;
         }
         let rank = (count as u128 * percent as u128).div_ceil(100);
         let mut cumulative = 0u128;
-        for (index, bin) in self.bins.iter().enumerate() {
-            cumulative += bin.load(Relaxed) as u128;
+        for (index, bin) in bins.into_iter().enumerate() {
+            cumulative += bin as u128;
             if cumulative >= rank {
                 return LATENCY.get(index).map(|us| *us as f64 / 1000.0);
             }

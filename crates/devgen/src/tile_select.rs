@@ -929,26 +929,17 @@ pub fn gfx950_c8_is_measured_winner(m: i64, n: i64, k: i64) -> bool {
     )
 }
 
-/// Qualified, non-stale GEMM measurements for the ACTIVE AMD target.
-///
-/// MEMOISED PER ISA, for exactly the reason `amd_gemm_inventory` is: a single global
-/// `OnceLock` means whichever target resolved FIRST decides what every other target sees. That
-/// is worse here than it is for the inventory, because the failure is silent in both
-/// directions — a gfx942 compile that ran after a gfx950 one would read gfx950's cell contents
-/// under gfx942's cell NAME, and a gfx950 compile that ran second would find gfx942's records
-/// and call them stale. `amd_gemm_inventory` already carries this fix and this function, one
-/// over, did not.
-///
-/// In `plowc` today one process compiles one target, so this was latent rather than live. It
-/// is not latent in test binaries, which is what made a gfx942 tuning guard impossible to add
-/// beside the gfx950 one.
+/// MI300X and MI325X share the gfx942 inventory but have separate tuning cells.
 pub(super) fn gfx950_gemm_measurements() -> &'static GemmMeasurements {
     use std::sync::OnceLock;
-    static CDNA3: OnceLock<GemmMeasurements> = OnceLock::new();
+    static MI300X: OnceLock<GemmMeasurements> = OnceLock::new();
+    static MI325X: OnceLock<GemmMeasurements> = OnceLock::new();
     static CDNA4: OnceLock<GemmMeasurements> = OnceLock::new();
     static RDNA4: OnceLock<GemmMeasurements> = OnceLock::new();
-    let slot = match amd_target::active().1 {
-        hwspec::IsaLevel::Gfx942 => &CDNA3,
+    let (spec, isa) = amd_target::active();
+    let slot = match isa {
+        hwspec::IsaLevel::Gfx942 if spec.name == "MI325X" => &MI325X,
+        hwspec::IsaLevel::Gfx942 => &MI300X,
         hwspec::IsaLevel::Gfx1201 => &RDNA4,
         _ => &CDNA4,
     };
@@ -970,8 +961,7 @@ pub(super) fn gfx950_gemm_measurements() -> &'static GemmMeasurements {
         };
         let store = tunedb::TuneStore::new(std::path::PathBuf::from(root.clone()));
         let source_root = kernelcaps::source_root();
-        let Ok(build) = kernelcaps::dense_gemm_tuning_build(&source_root, amd_target::active().1)
-        else {
+        let Ok(build) = kernelcaps::dense_gemm_tuning_build(&source_root, isa) else {
             return GemmMeasurements {
                 by_case,
                 parked: Default::default(),
@@ -985,7 +975,7 @@ pub(super) fn gfx950_gemm_measurements() -> &'static GemmMeasurements {
             implementation: build.label(),
             interpreter: build.label(),
             toolchain: build.toolchain.clone(),
-            oracle: tunedb::gemm_oracle(amd_target::active().1).to_string(),
+            oracle: tunedb::gemm_oracle(isa).to_string(),
         };
         let cell = amd_tuning_cell();
         let Ok(records) = store.load_kernels(&cell) else {
