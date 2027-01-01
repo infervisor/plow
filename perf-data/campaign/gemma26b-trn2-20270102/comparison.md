@@ -2,7 +2,7 @@
 
 Kernel experiments on a trn2.48xlarge, NKI 0.8.1, neuronx-cc 2.29, 8 separate cores per chip. Random weights in the
 checkpoint's shapes, FP8 KV with one scale per token and head, every output compared with NumPy. These are standalone
-kernels: plow does not emit them yet, and no full layer has run.
+kernels: plow does not emit them yet.
 
 Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Datasheet: 2900.
 
@@ -21,6 +21,22 @@ Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Dat
 One core alone: router top 8 with renormalised weights 1.4 to 2.6 us; an expert chosen by a run-time id loads within 2% of
 a fixed address; a BF16 128 x 128 transpose 120 ns. All-reduce over 8 cores: 10.3 us at 1 row, 28.8 us at 128.
 A queued launch costs about 20 us on top of its work.
+
+## One whole sliding layer, real weights
+
+One core, 32 sequences at positions 608 to 639 of a real prompt: norms, RoPE, attention, router, all 128 experts and the
+dense MLP. Reference: HF model code in FP32 on the dequantised FP8 checkpoint, itself within 0.9997 cosine of the original
+BF16 model's layer outputs. The current token's own key and value are used, but not yet written to the cache.
+
+| Layer | Output cosine | Output RMS error | Same experts, of 8 | Time |
+|---|---|---|---|---|
+| 0 | 0.99999 | 0.4% | 8.00 | 3.81 ms |
+| 1 | 0.99997 | 0.8% | 7.94 | 3.80 ms |
+| 2 | 0.99998 | 0.7% | 7.94 | 3.80 ms |
+| 3 | 0.99998 | 0.6% | 7.97 | 3.80 ms |
+| 4 | 0.99999 | 0.4% | 8.00 | 3.80 ms |
+
+Not run yet: a global layer, the split over 8 cores, and layers fed by each other's output.
 
 ## What changed a kernel
 
