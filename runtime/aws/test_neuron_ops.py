@@ -25,7 +25,13 @@ if HAS_NKI:
 
 P, EPS = 128, 1e-6
 SHAPE = {"hidden": 3, "eps": EPS, "heads": 2, "sliding_head": 2, "ring_blocks": 3, "global_head": 4,
-         "global_blocks": 2, "experts": 128, "routed": 2, "expert_hidden": 176, "vocab_chunks": 2}
+         "global_blocks": 2, "experts": 128, "routed": 2, "expert_hidden": 176, "vocab_chunks": 2,
+         "group": 1, "open_rows": 1}
+
+
+def shape(rows):
+    """A step of several rows loads sliding caches by fours and shares the open blocks over four cores."""
+    return SHAPE | ({} if rows == 1 else {"group": 4, "open_rows": -(-rows // 4)})
 
 
 def random(*shape, seed=0):
@@ -61,7 +67,7 @@ class Ops(unittest.TestCase):
         """`body(ops, tiles...)` returns SBUF tiles; they must equal `want`."""
         def kernel(*mem):
             out = []
-            for tile in body(ops.Ops(SHAPE, cores, rows), *[ops.load(m) for m in mem]):
+            for tile in body(ops.Ops(shape(rows), cores, rows), *[ops.load(m) for m in mem]):
                 result = nl.ndarray(tile.shape, dtype=tile.dtype, buffer=nl.shared_hbm)
                 ops.nisa.dma_copy(dst=result, src=tile)
                 out.append(result)
@@ -125,91 +131,129 @@ class Ops(unittest.TestCase):
         self.check(body, [gelu(y[:, :2]) * y[:, 2:]], x, w, scale, rows=2)
 
     def test_norm_rope_sliding(self):
-        qkv, q_gain, k_gain = random(P, 8, 1), random(P, 2, seed=1), random(P, 2, seed=2)
-        angle = np.linspace(0, 3, P, dtype=np.float32)[:, None]
+        rows = 2
+        qkv, q_gain, k_gain = random(P, 8, rows), random(P, 2, seed=1), random(P, 2, seed=2)
+        angle = np.linspace([0, 1], [3, 7], P, dtype=np.float32)
         want = []
         for h, gain in enumerate((q_gain, q_gain, k_gain)):
             a, b = rms_norm(qkv[:, 2 * h:2 * h + 2], gain).transpose(1, 0, 2)
             want += [a * np.cos(angle) - b * np.sin(angle), b * np.cos(angle) + a * np.sin(angle)]
         value = rms_norm(qkv[:, 6:], np.ones((P, 2)))
         self.check(lambda o, *t: o.norm_rope_sliding(*t), [np.stack(want, 1), value],
-                   qkv, q_gain, k_gain, np.cos(angle), np.sin(angle))
+                   qkv, q_gain, k_gain, np.cos(angle), np.sin(angle), rows=rows)
 
     def test_attention_sliding(self):
-        blocks, heads = SHAPE["ring_blocks"], SHAPE["heads"]
-        # Positions of block 2 are open: their keys are read from `open_keys`, not the ring.
-        keys, values = random(blocks, P, 256, seed=1) / 8, random(blocks, P, 256, seed=2)
-        q, key, value = random(P, 4, 1, seed=3) / 8, random(P, 2, 1, seed=4) / 8, random(P, 2, 1, seed=5)
-        mask = np.zeros((P, blocks), np.float32)
-        mask[40:, 2] = -1e9
-        is_open = np.zeros((P, blocks), np.float32)
-        is_open[:, 2] = 1
-        k_scale, v_scale = (np.abs(random(P, blocks, seed=s)) + 0.5 for s in (6, 7))
-        k_scale[:, 2] = 0
-        sealed = keys / np.where(k_scale == 0, 1, k_scale).T[:, :, None]
-        ring = np.concatenate([sealed.transpose(0, 2, 1).reshape(blocks, 2, P, P).transpose(2, 0, 1, 3).reshape(P, -1),
-                               (values / v_scale.T[:, :, None]).transpose(1, 0, 2).reshape(P, -1)], 1)
-        # A head's features are (tile, partition).
-        q_f = features(q).reshape(heads, 2 * P)
-        k_f, v_f = features(key)[:, 0], features(value)[:, 0]
-        score = np.einsum("hf,bpf->hbp", q_f, keys) + mask.T[None]
-        weight, own = np.exp(score), np.exp(q_f @ k_f)
-        out = (np.einsum("hbp,bpf->hf", weight, values) + own[:, None] * v_f) / (weight.sum((1, 2)) + own)[:, None]
-        want = out.reshape(heads * 2, P).T[:, :, None]
+        for rows in (1, 8):
+            with self.subTest(rows=rows):
+                self.attend_sliding(rows)
+
+    def attend_sliding(self, rows):
+        blocks, heads, group = SHAPE["ring_blocks"], SHAPE["heads"], shape(rows)["group"]
+        # Each row has its own open block, whose keys are read from `open_keys`, not the ring.
+        newest = np.arange(rows) % blocks
+        keys, values = random(rows, blocks, P, 256, seed=1) / 8, random(rows, blocks, P, 256, seed=2)
+        q, key, value = random(P, 4, rows, seed=3) / 8, random(P, 2, rows, seed=4) / 8, random(P, 2, rows, seed=5)
+        mask, is_open = np.zeros((rows, P, blocks), np.float32), np.zeros((rows, P, blocks), np.float32)
+        k_scale, v_scale = (np.abs(random(rows, P, blocks, seed=s)) + 0.5 for s in (6, 7))
+        rings, opened, want = [], [], []
+        for n, b in enumerate(newest):
+            mask[n, 40 + n:, b], is_open[n, :, b], k_scale[n, :, b] = -1e9, 1, 0
+            sealed = keys[n] / np.where(k_scale[n] == 0, 1, k_scale[n]).T[:, :, None]
+            rings.append(np.concatenate(
+                [sealed.transpose(0, 2, 1).reshape(blocks, 2, P, P).transpose(2, 0, 1, 3).reshape(P, -1),
+                 (values[n] / v_scale[n].T[:, :, None]).transpose(1, 0, 2).reshape(P, -1)], 1))
+            opened.append(keys[n, b])
+            # A head's features are (tile, partition).
+            q_f = features(q[:, :, n:n + 1]).reshape(heads, 2 * P)
+            k_f, v_f = features(key[:, :, n:n + 1])[:, 0], features(value[:, :, n:n + 1])[:, 0]
+            weight = np.exp(np.einsum("hf,bpf->hbp", q_f, keys[n]) + mask[n].T[None])
+            own = np.exp(q_f @ k_f)
+            out = np.einsum("hbp,bpf->hf", weight, values[n]) + own[:, None] * v_f
+            want.append((out / (weight.sum((1, 2)) + own)[:, None]).reshape(heads * 2, P).T)
+
+        def by_row(x):
+            return x.transpose(1, 0, 2).reshape(P, -1)
 
         def body(o, ring, open_keys, q, k, v, k_scale, v_scale, mask, is_open):
             ring, open_keys = ops.copied(ring, ops.BF16), ops.copied(open_keys, ops.BF16)
-            return [o.attention_sliding(ring, open_keys, q, v, o.self_scores(q, k), k_scale, v_scale, mask, is_open)]
+            out, scores = ops.sbuf(P, 4, rows), o.self_scores(q, k)
+            wide, narrow = ring.shape[1] * group // rows, open_keys.shape[1] * group // rows
+            for g in range(rows // group):
+                # As the walker does: each group's ring in a whole buffer.
+                buffer = ops.copied(ring[:, g * wide:(g + 1) * wide], ops.BF16)
+                o.attention_sliding(buffer, open_keys[:, g * narrow:(g + 1) * narrow], ops.copied(q, ops.BF16), v,
+                                    scores, k_scale, v_scale, mask, is_open, g * group, out)
+            return [out]
 
-        self.check(body, [want], ring, keys[2], q, key, value, k_scale, v_scale, mask, is_open)
+        self.check(body, [np.stack(want, 2)], np.concatenate(rings, 1), np.concatenate(opened, 1), q, key, value,
+                   *map(by_row, (k_scale, v_scale, mask, is_open)), rows=rows)
 
     def test_global_attention_joins_the_cores_of_a_half(self):
+        for rows in (1, 8):
+            with self.subTest(rows=rows):
+                self.attend_global(rows)
+
+    def attend_global(self, rows):
         cores, half, heads, tiles, blocks = 8, 4, SHAPE["heads"], SHAPE["global_head"], SHAPE["global_blocks"]
-        raw = random(cores, P, tiles * heads + 1, 1, seed=1)
+        held = shape(rows)["open_rows"]
+        raw = random(cores, P, tiles * heads + 1, rows, seed=1)
         q_gain, k_gain = (np.abs(random(P, tiles, seed=s)) / 16 for s in (2, 3))
-        angle = np.linspace(0, 3, P, dtype=np.float32)[:, None]
-        keys, values = random(cores, blocks, P, 512, seed=4) / 8, random(cores, blocks, P, 512, seed=5)
-        k_scale, v_scale = (np.abs(random(cores, P, blocks, seed=s)) + 0.5 for s in (6, 7))
-        open_rows = random(P, 1024, seed=8) / 8
-        open_mask = np.full((P, 1), -200, np.float32)
-        open_mask[:50] = 0
+        angle = np.linspace(np.zeros(rows), 3 + np.arange(rows), P, dtype=np.float32)
+        keys, values = (random(cores, rows, blocks, P, 512, seed=s) for s in (4, 5))
+        keys /= 8
+        k_scale, v_scale = (np.abs(random(cores, P, rows, blocks, seed=s)) + 0.5 for s in (6, 7))
+        open_rows = random(rows, P, 1024, seed=8) / 8
+        open_mask = np.where(np.arange(P)[:, None] < 50 + np.arange(rows), 0, -200).astype(np.float32)
 
         def rotate(x):
-            a, b = x[:, 0].copy(), x[:, 2].copy()
-            x[:, 0], x[:, 2] = a * np.cos(angle) - b * np.sin(angle), b * np.cos(angle) + a * np.sin(angle)
+            n = x.shape[2] // rows
+            a, b, turn = x[:, 0].copy(), x[:, 2].copy(), np.tile(angle, (1, n))
+            x[:, 0], x[:, 2] = a * np.cos(turn) - b * np.sin(turn), b * np.cos(turn) + a * np.sin(turn)
             return x
 
         args, want = [], []
         for c in range(cores):
-            group = range(c // half * half, (c // half + 1) * half)
+            group, rank = range(c // half * half, (c // half + 1) * half), c % half
             joined = np.concatenate([raw[g][:, -1:] for g in group], 1)
-            key = features(rotate(rms_norm(joined, k_gain)))[:, 0]
-            value = features(rms_norm(joined, np.ones((P, tiles))))[:, 0]
-            mine = raw[c][:, :-1].reshape(P, tiles, heads)
-            q = features(rotate(rms_norm(mine, q_gain))).T
-            score = np.einsum("hf,gbpf->hgbp", q, keys[group])
-            opened = np.where(open_mask[:, 0] == 0, np.exp(q @ open_rows[:, :512].T), 0)
-            weight, own = np.exp(score), np.exp(q @ key)
-            total = weight.sum((1, 2, 3)) + opened.sum(1) + own
-            out = (np.einsum("hgbp,gbpf->hf", weight, values[group]) + opened @ open_rows[:, 512:]
-                   + own[:, None] * value) / total[:, None]
-            want.append(out.reshape(heads, tiles, P).transpose(2, 1, 0).reshape(P, tiles * heads, 1))
+            key = features(rotate(rms_norm(joined, k_gain)))
+            value = features(rms_norm(joined, np.ones((P, tiles))))
+            mine = raw[c][:, :-1].reshape(P, tiles, heads * rows)
+            q = features(rotate(rms_norm(mine, q_gain))).reshape(-1, heads, rows)
+            out = np.zeros((P, tiles * heads, rows), np.float32)
+            for n in range(rows):
+                weight = np.exp(np.einsum("fh,gbpf->hgbp", q[:, :, n], keys[group, n]))
+                opened = np.exp(open_rows[n, :, :512] @ q[:, :, n]).T * (open_mask[:, n] == 0)
+                own = np.exp(key[:, n] @ q[:, :, n])
+                total = weight.sum((1, 2, 3)) + opened.sum(1) + own
+                y = (np.einsum("hgbp,gbpf->hf", weight, values[group, n]) + opened @ open_rows[n, :, 512:]
+                     + own[:, None] * value[:, n]) / total[:, None]
+                out[:, :, n] = y.reshape(heads, tiles, P).transpose(2, 1, 0).reshape(P, tiles * heads)
+            want.append(out)
             cache = np.concatenate([np.concatenate(
-                [(keys[c, b] / k_scale[c][:, b:b + 1]).T.reshape(tiles, P, P).transpose(1, 0, 2).reshape(P, -1),
-                 values[c, b] / v_scale[c][:, b:b + 1]], 1) for b in range(blocks)], 1)
-            scales = np.concatenate([k_scale[c], np.log(v_scale[c]), 1 / v_scale[c]], 1)
-            mask = open_mask if c % half == 0 else np.full((P, 1), -200, np.float32)
-            rank = np.int32([[c % half * heads, c % half]])
-            args.append((raw[c], q_gain, k_gain, np.cos(angle), np.sin(angle), cache, open_rows, scales, mask, rank))
+                [(keys[c, n, b] / k_scale[c, :, n, b:b + 1]).T.reshape(tiles, P, P).transpose(1, 0, 2).reshape(P, -1),
+                 values[c, n, b] / v_scale[c, :, n, b:b + 1]], 1) for n in range(rows) for b in range(blocks)], 1)
+            scales = np.concatenate([x.reshape(P, -1) for x in (k_scale[c], np.log(v_scale[c]), 1 / v_scale[c])], 1)
+            # Each core of a half attends over its share of the rows' open blocks; one row has only one.
+            first = 0 if rows == 1 else rank * held
+            mask = open_mask[:, first:first + held] if rows > 1 or rank == 0 else np.full((P, 1), -200, np.float32)
+            places = np.int32([[rank * heads * rows, rank * rows, first]])
+            args.append((raw[c], q_gain, k_gain, np.cos(angle), np.sin(angle), cache,
+                         np.concatenate(open_rows[first:first + held], 1), scales, mask, places))
 
         def kernel(qkv, q_gain, k_gain, cos, sin, cache, open_rows, scales, mask, rank):
-            o, rank = ops.Ops(SHAPE, cores, 1), ops.load(rank)
-            first_query, first_key = ops.register(rank, 0), ops.register(rank, 1)
-            q, own, k, v = o.norm_rope_global(*map(ops.load, (qkv, q_gain, k_gain, cos, sin)), first_query, first_key)
-            cache, opened = (ops.copied(ops.load(t), ops.BF16) for t in (cache, open_rows))
-            tiles_of_cache = (cache[:, i * P:(i + 1) * P] for i in range(blocks * 2 * tiles))
-            result = o.attention_global(tiles_of_cache, opened, q, own, k, v, ops.load(scales), ops.load(mask),
-                                        first_query)
+            o, rank = ops.Ops(shape(rows), cores, rows), ops.load(rank)
+            first_query, first_key, first_open = (ops.register(rank, i) for i in range(3))
+            q, open_q, own, k, v = o.norm_rope_global(*map(ops.load, (qkv, q_gain, k_gain, cos, sin)), first_query,
+                                                      first_key, first_open)
+
+            def tiles_of_cache(wide=blocks * 2 * tiles * P):
+                for n in range(rows):
+                    row = ops.copied(ops.load(cache[:, n * wide:(n + 1) * wide]), ops.BF16)
+                    yield from (row[:, i:i + P] for i in range(0, wide, P))
+
+            opened = (ops.copied(ops.load(open_rows[:, n * 1024:(n + 1) * 1024]), ops.BF16) for n in range(held))
+            result = o.attention_global(tiles_of_cache(), opened, q, open_q, own, k, v, ops.load(scales),
+                                        ops.load(mask), first_query, first_open)
             out = nl.ndarray(result.shape, dtype=result.dtype, buffer=nl.shared_hbm)
             ops.nisa.dma_copy(dst=out, src=result)
             return out
@@ -220,36 +264,68 @@ class Ops(unittest.TestCase):
             self.assertLess(np.abs(g - want[c]).max(), 2e-2 * np.abs(want[c]).max(), f"core {c}")
 
     def test_expert_share(self):
-        x, hidden, share = random(P, 3, 1), SHAPE["hidden"], SHAPE["expert_hidden"]
+        for rows in (1, 32):
+            with self.subTest(rows=rows):
+                self.run_expert(rows)
+
+    def run_expert(self, rows):
+        x, hidden, share = random(P, 3, rows), SHAPE["hidden"], SHAPE["expert_hidden"]
         into = random(P, 2 * hidden * share, seed=1) / 16
         down = random(share, hidden * P, seed=2)
         scale = np.abs(random(P, 4 + hidden, seed=3)) + 0.1
+        weight = np.linspace(0, 0.3, rows + 1, dtype=np.float32)[1:]
         # Gate and up: one FP32 scale per hidden feature, 128 then 48.
         per_feature = [np.concatenate([scale[:, 2 * h], scale[:share - P, 2 * h + 1]]) for h in range(2)]
-        gate, up = (np.einsum("pk,pkh->h", x[:, :, 0], into.reshape(P, 2, hidden, share)[:, h]) * per_feature[h]
+        gate, up = (np.einsum("pkn,pkh->nh", x, into.reshape(P, 2, hidden, share)[:, h]) * per_feature[h]
                     for h in range(2))
-        y = (gelu(gate) * up * 0.3) @ down
-        want = y.reshape(hidden, P).T * scale[:, 4:]
+        y = (gelu(gate) * up * weight[:, None]) @ down
+        want = y.reshape(rows, hidden, P).transpose(2, 1, 0) * scale[:, 4:, None]
 
         def body(o, x, into, top, low, scale, weight, start):
-            buffer = ops.sbuf(P, 2 * hidden * share + P, dtype=ops.BF16)
-            ops.nisa.tensor_copy(dst=buffer[:, :2 * hidden * share], src=into)
-            back = [ops.sbuf(P, hidden * P, dtype=ops.BF16)[:n] for n in o.expert_parts()]
-            for tile, part in zip(back, (top, low)):
+            # As many columns as a load: gate and up, both parts of down, and what the last view reads past.
+            buffer = ops.sbuf(P, 2 * hidden * (share + P) + P, dtype=ops.BF16)
+            tiles = o.expert_tiles(buffer)
+            for tile, part in zip((buffer[:, :2 * hidden * share], *tiles[1]), (into, top, low)):
                 ops.nisa.tensor_copy(dst=tile, src=part)
-            o.expert(ops.copied(x, ops.BF16), (buffer, back), scale, weight, "gelu_tanh", start)
+            o.expert(ops.copied(x, ops.BF16), tiles, scale, weight, "gelu_tanh", start)
             return [start]
 
-        self.check(body, [want + 1], x, into, down[:P], down[P:], scale, np.full((P, 1), 0.3, np.float32),
-                   np.ones((P, hidden), np.float32))
+        self.check(body, [want + 1], x, into, down[:P], down[P:], scale, np.tile(weight, (P, 1)),
+                   np.ones((P, hidden, rows), np.float32), rows=rows)
 
-    def test_router_keeps_the_best_eight(self):
-        x, weight, scale = random(P, 3, 1) / 8, random(P, 3, P, seed=1), np.tile(np.abs(random(1, P, seed=2)), (P, 1))
-        logits = np.einsum("ft,fte->e", x[:, :, 0], weight)
-        best = np.sort(logits)[-8:]
-        want = np.where(logits >= best[0], np.exp(logits - best[-1]), 0) / np.exp(best - best[-1]).sum()
-        ids = np.argsort(-logits, kind="stable")[:8]
-        self.check(lambda o, *t: o.router(*t), [(want * scale[0])[None], ids[None]], x, weight, scale)
+    def test_router_keeps_the_best_eight_of_every_row(self):
+        for rows in (1, 4):
+            x, weight = random(P, 3, rows) / 8, random(P, 3, P, seed=1)
+            scale = np.tile(np.abs(random(1, P, seed=2)), (P, 1))
+            logits = np.einsum("ftn,fte->ne", x, weight)
+            best = np.sort(logits)[:, :-9:-1]
+            kept = np.where(logits >= best[:, 7:], np.exp(logits - best[:, :1]), 0)
+            want = kept / np.exp(best - best[:, :1]).sum(1, keepdims=True) * scale[0]
+            with self.subTest(rows=rows):
+                self.check(lambda o, *t: o.router(*t), [want, logits, best], x, weight, scale, rows=rows)
+
+    def test_a_core_runs_its_routed_experts(self):
+        weights, logits = random(1, P), random(1, P, seed=1)
+        ids = np.argsort(-logits[0], kind="stable")[2:4]
+
+        def body(o, weights, logits, rank):
+            best = ops.sbuf(1, 8)
+            ops.nisa.max8(dst=best, src=logits)
+            experts = o.routed_experts(logits, best, ops.copied(rank, ops.INT32))
+            return [o.routing_weight(weights, e) for e in experts]
+
+        self.check(body, [np.full((P, 1), weights[0, e]) for e in ids], weights, logits,
+                   np.float32([[0, 0, 0, 2, 3]]))
+
+    def test_a_fixed_expert_takes_its_weight_of_every_row(self):
+        weights, select = random(4, P), np.zeros((P, 2 * P), np.float32)
+        select[64], select[65] = np.repeat([[1, 0]], P, 1), np.repeat([[0, 1]], P, 1)
+
+        def body(o, weights, select):
+            by_expert, select = o.by_expert(weights), ops.copied(select, ops.BF16)
+            return [o.fixed_routing_weight(by_expert, select[:, i * P:(i + 1) * P]) for i in range(2)]
+
+        self.check(body, [np.tile(weights[:, e], (P, 1)) for e in (64, 65)], weights, select, rows=4)
 
     def test_quantized_rows_round_trip(self):
         x = random(P, 256)
@@ -261,37 +337,97 @@ class Ops(unittest.TestCase):
         top = np.abs(x).max(1, keepdims=True)
         self.check(body, [x / top * 240, top / 240], x)
 
-    def test_a_token_then_a_seal_reach_their_cache_rows(self):
-        blocks, slot, block, within = SHAPE["ring_blocks"], 1, 2, 5
-        key, value, opened = random(P, 2, 1), random(P, 2, 1, seed=1), random(P, 256, seed=2)
-        kv = np.zeros((2 * P * 2 * blocks, 256), np.float32)
-        open_keys = np.zeros((2 * P, 256), np.float32)
-        k_scale, v_scale = (np.ones((2 * P * blocks, 1), np.float32) for _ in range(2))
-        row = np.uint32([[within, (within * 2 + 1) * blocks + block, within * blocks + block, within]])
-        rows = np.int32([[block, 0, 0, 0]])
+    def caches(self, body, tensors, *inputs, rows=1):
+        """The caches after `body(ops, caches, inputs...)` wrote to them."""
+        def kernel(*mem):
+            mine = mem[:len(tensors)]
+            body(ops.Ops(shape(rows), 8, rows), mine, *map(ops.load, mem[len(tensors):]))
+            return mine
 
-        def kernel(key, value, row, opened, rows, kv, open_keys, k_scale, v_scale):
-            o = ops.Ops(SHAPE, 8, 1)
-            o.append_sliding(slot, ops.load(row), ops.load(key), ops.load(value), kv, open_keys, v_scale)
-            rows = ops.load(rows)
-            o.seal_sliding(slot, ops.load(opened), [ops.register(rows, i) for i in range(2)], kv, k_scale)
-            return kv, open_keys, k_scale, v_scale
+        got = simulate_kernel(nki.jit(kernel), (*tensors, *inputs), {})
+        return [np.asarray(a, np.float32) for a in (got if isinstance(got, (tuple, list)) else [got])]
 
-        mem = [nki.numpy_to_dtype(a, ops.FP8) if a is kv else a for a in (kv, open_keys, k_scale, v_scale)] \
-            if hasattr(nki, "numpy_to_dtype") else [kv, open_keys, k_scale, v_scale]
-        out = simulate_kernel(nki.jit(kernel), (key, value, row, opened, rows, *mem), {})
-        kv, open_keys, k_scale, v_scale = (np.asarray(a, np.float32) for a in out)
-        first = slot * P
-        np.testing.assert_allclose(open_keys[first + within], features(key)[:, 0], rtol=1e-2)
-        self.assertEqual(np.count_nonzero(open_keys.any(1)), 1)
-        layer = kv.reshape(2, P, 2, blocks, 256)[slot]
-        got = layer[within, 1, block] * v_scale.reshape(2, P, blocks)[slot, within, block]
-        np.testing.assert_allclose(got, features(value)[:, 0], atol=0.1 * np.abs(value).max())
-        scale = k_scale.reshape(2, P, blocks)[slot]
-        sealed = layer[:, 0, block].reshape(P, 2, P).transpose(2, 1, 0).reshape(P, 256) * scale[:, block:block + 1]
-        np.testing.assert_allclose(sealed, opened, atol=0.1 * np.abs(opened).max())
-        self.assertTrue((scale[:, 0] == 0).all(), "the next block starts empty")
-        self.assertTrue((scale[:, 1] == 1).all())
+    def test_every_row_then_a_seal_reach_their_cache_rows(self):
+        blocks, slot, block = SHAPE["ring_blocks"], 1, 2
+        for rows in (1, 8):
+            group = shape(rows)["group"]
+            # The places devgen's `cache_row` and `seal_row` give, here in a layer of `layer` positions.
+            within, n, layer = 5 + np.arange(rows), rows - 1, P * rows
+            g, a = np.divmod(np.arange(rows), group)
+            open_row = g * P * group + within * group + a
+            kv_row = (g * P * group * 2 + within * group * 2 + 2 * a + 1) * blocks + block
+            scale_row = (within * rows + np.arange(rows)) * blocks + block
+            row = np.stack([open_row, kv_row, scale_row, open_row], 1).astype(np.uint32)
+            places = np.int32([[open_row[n] - within[n] * group, kv_row[n] - (within[n] * group * 2 + 1) * blocks,
+                                n * blocks + block, n * blocks]])
+            key, value, opened = random(P, 2, rows), random(P, 2, rows, seed=1), random(P, 256, seed=2)
+            kv, k_scale, v_scale = (np.zeros((2 * layer * m, w), np.float32)
+                                    for m, w in ((2 * blocks, 256), (blocks, 1), (blocks, 1)))
+            k_scale += 1
+            open_keys = np.zeros((2 * layer, 256), np.float32)
+            mine = layer + places[0, 0] + np.arange(P) * group
+
+            def append(o, caches, row, key, value):
+                o.append_sliding(slot, row, key, value, caches[0], caches[1], caches[2])
+
+            kv, open_keys, v_scale = self.caches(append, [kv, open_keys, v_scale], row, key, value, rows=rows)
+            np.testing.assert_allclose(open_keys[layer + open_row], features(key).T, rtol=1e-2)
+            self.assertEqual(np.count_nonzero(open_keys.any(1)), rows)
+            got = kv[2 * blocks * layer + kv_row] * v_scale[blocks * layer + scale_row]
+            np.testing.assert_allclose(got, features(value).T, atol=0.1 * np.abs(value).max())
+            self.assertEqual(np.count_nonzero(kv.any(1)), rows)
+
+            def seal(o, caches, places):
+                o.seal_sliding(slot, [ops.register(places, i) for i in range(4)], *caches)
+
+            open_keys[mine] = opened
+            before = kv.copy()
+            _, kv, k_scale = self.caches(seal, [open_keys, kv, k_scale], places, rows=rows)
+            at = 2 * blocks * layer + places[0, 1] + np.arange(P) * group * 2 * blocks
+            scale = k_scale.reshape(2, P, rows, blocks)[slot, :, n]
+            sealed = kv[at].reshape(P, 2, P).transpose(2, 1, 0).reshape(P, 256) * scale[:, block:block + 1]
+            np.testing.assert_allclose(sealed, opened, atol=0.1 * np.abs(opened).max())
+            kv[at] = before[at]
+            np.testing.assert_array_equal(kv, before, "nothing else moved")
+            self.assertTrue((scale[:, 0] == 0).all(), "the next block starts empty")
+            self.assertEqual(np.count_nonzero(k_scale != 1), 2 * P)
+
+    def test_only_the_core_that_holds_a_block_seals_it_and_a_cut_hides_it(self):
+        rows, n, block, blocks, slot = 8, 6, 1, SHAPE["global_blocks"], 1
+        layer, planes = P * rows, rows * blocks
+        opened = random(P, 1024)
+        open_block = np.zeros((2 * layer, 1024), np.float32)
+        open_block[layer + n + np.arange(P) * rows] = opened
+        kv = np.zeros((2 * layer * blocks, 1024), np.float32)
+        scales = np.ones((2 * layer * 3 * blocks, 1), np.float32)
+        end = 2 * layer * blocks
+
+        def seal(o, caches, places):
+            o.seal_global(slot, [ops.register(places, i) for i in range(3)], *caches)
+
+        def sealed(data, scale):
+            return self.caches(seal, [open_block, kv, scales], np.int32([[n, data, scale]]), rows=rows)[1:]
+
+        for after, before in zip(sealed(end, 3 * end), (kv, scales)):
+            np.testing.assert_array_equal(after, before, "another core's block")
+        kv, scales = sealed(n * blocks + block, n * blocks + block)
+        k_scale, ln_v_scale, over_v_scale = scales.reshape(2, P, 3, rows, blocks)[slot, :, :, n, block].T
+        codes = kv.reshape(2, P, rows, blocks, 1024)[slot, :, n, block]
+        keys = codes[:, :512].reshape(P, 4, P).transpose(2, 1, 0).reshape(P, 512) * k_scale[:, None]
+        np.testing.assert_allclose(keys, opened[:, :512], atol=0.1 * np.abs(opened).max())
+        np.testing.assert_allclose(codes[:, 512:] * np.exp(ln_v_scale)[:, None], opened[:, 512:],
+                                   atol=0.1 * np.abs(opened).max())
+        np.testing.assert_allclose(np.exp(ln_v_scale) * over_v_scale, 1, rtol=1e-3)
+        self.assertEqual(np.count_nonzero(kv.any(1)), P)
+
+        def cut(o, caches, keep, place):
+            o.truncate(slot, ops.register(place, 0), keep, caches[0])
+
+        keep = np.tile(np.float32([1, 0, 0, -200]), (P, 1))
+        want = scales.copy().reshape(2, P, 3, rows, blocks)
+        want[slot, :, 1, n, block] = -200
+        got, = self.caches(cut, [scales], keep, np.int32([[n * blocks]]), rows=rows)
+        np.testing.assert_array_equal(got, want.reshape(-1, 1))
 
     def test_next_token_is_the_best_over_all_cores(self):
         cores, chunks = 4, SHAPE["vocab_chunks"]
