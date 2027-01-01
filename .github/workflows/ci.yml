@@ -212,12 +212,16 @@ jobs:
       - name: Perf gate (checkpoint P)
         run: scripts/perf_gate_ci.sh "$BASE_SHA"
 
-  # The flake's GPU toolchains (ROCm, CUDA), the package they build, and a dry
-  # run of the release that release.yml publishes.
-  nix-package:
-    name: Nix package and release dry run
+  # The three Nix jobs below run in parallel on separate runners. As one job
+  # they took about 100 minutes end to end; split, the longest (the package
+  # build) sets the pace at about 75.
+
+  # The flake's GPU toolchains (ROCm, CUDA) and the build-script checks that
+  # need them. Nothing here compiles a kernel.
+  gpu-toolchain-checks:
+    name: GPU toolchain checks (gfx942)
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -242,14 +246,51 @@ jobs:
         run: nix develop --command scripts/build_gfx942_config_selftest.sh
       - name: Check recipes' object env against build_gfx942.sh
         run: nix develop --command python3 scripts/tests/test_recipe_objects_env.py
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  # The flake's default package: plowrt with cuda,hsa on the release profile,
+  # and its test suite (the derivation's check phase). The slowest job in CI.
+  nix-package:
+    name: Nix package (plowrt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disk for the release build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: ./.github/actions/setup-nix
       - name: Build default package
         run: nix build --print-build-logs
-      # release.yml runs only on main. Build and publish the same artifact
-      # here, into a directory, so a change that breaks the release fails on
-      # its pull request.
-      - name: Dry-run the release build and publish
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  # release.yml runs only on main. Build and publish the same artifact here,
+  # into a directory, so a change that breaks the release fails on its pull
+  # request.
+  release-dry-run:
+    name: Release dry run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disk for the release build
         run: |
-          bash scripts/ci/next-release.sh --self-test
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: ./.github/actions/setup-nix
+      - name: Self-test next-release.sh
+        run: bash scripts/ci/next-release.sh --self-test
+      - name: Build, check and publish the release into a directory
+        run: |
           semver="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
           out="$(nix build .#plowrt-release --no-link --print-out-paths)"
           bash scripts/ci/check-release.sh "$semver" "$out"
@@ -268,7 +309,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [lint, rust-tests, lean-gates, nix-package]
+    needs: [lint, rust-tests, lean-gates, gpu-toolchain-checks, nix-package, release-dry-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -277,10 +318,12 @@ jobs:
           LINT: ${{ needs.lint.result }}
           RUST_TESTS: ${{ needs.rust-tests.result }}
           LEAN_GATES: ${{ needs.lean-gates.result }}
+          GPU_TOOLCHAIN_CHECKS: ${{ needs.gpu-toolchain-checks.result }}
           NIX_PACKAGE: ${{ needs.nix-package.result }}
+          RELEASE_DRY_RUN: ${{ needs.release-dry-run.result }}
         run: |
           failed=0
-          for job in LINT RUST_TESTS LEAN_GATES NIX_PACKAGE; do
+          for job in LINT RUST_TESTS LEAN_GATES GPU_TOOLCHAIN_CHECKS NIX_PACKAGE RELEASE_DRY_RUN; do
             echo "$job: ${!job}"
             [ "${!job}" = success ] || failed=1
           done
