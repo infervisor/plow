@@ -18,7 +18,10 @@ use crate::speech_common::ada_fp8_row_bytes;
 pub const BN_EPS: f64 = 1e-5;
 pub const MAX_SLOTS: u32 = 256;
 pub const MAX_ENC_PER_SLOT: u32 = 384;
-pub const MAX_DEC_PER_SLOT: u32 = 256;
+/// Decoder KV capacity per slot (prompt + generated). 576 guarantees >= 512 output tokens
+/// excluding prompt (up to 567-571 tokens) while keeping 8-slot/32-slot KV slabs exact
+/// multiples of 2 MiB CUDA VMM granularity (Canary/Indic 2.25 MiB/slot/layer, Cohere 9 MiB/slot).
+pub const MAX_DEC_PER_SLOT: u32 = 576;
 pub const MAX_ENC_ROWS: u32 = 4096;
 pub const MAX_SUB_BATCH: u32 = 16;
 
@@ -316,6 +319,8 @@ pub(crate) struct EncDecTensorHandles {
     pub dec_tok_in: u32,
     pub dec_meta: u32,
     pub dec_tok_out: u32,
+    pub kv_self: u32,
+    pub kv_cross: u32,
 }
 
 pub(crate) struct EncDecMetadataSpec<'a> {
@@ -330,6 +335,8 @@ pub(crate) struct EncDecMetadataSpec<'a> {
     pub lang_tgt_idx: Option<usize>,
     pub lang_itn_idx: Option<usize>,
     pub lang_rom_idx: Option<usize>,
+    /// Outer stripe count for `state.self_kv`/`state.cross_kv` (`1` = slot-outer, `dec_layers` = layer-outer).
+    pub kv_stripes: u32,
 }
 
 /// Build the canonical `encdec.greedy.v1` `PacketPipelines` + `PacketWeights` sections.
@@ -439,6 +446,20 @@ pub(crate) fn build_encdec_metadata_sections(
         PipelineDType::U32,
         vec![u64::from(MAX_SLOTS)],
     );
+    add_t(
+        &mut pipe_tensors,
+        "dec.self_kv",
+        handles.kv_self,
+        PipelineDType::Bf16,
+        vec![model.tensors[handles.kv_self as usize].bytes / 2],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "dec.cross_kv",
+        handles.kv_cross,
+        PipelineDType::Bf16,
+        vec![model.tensors[handles.kv_cross as usize].bytes / 2],
+    );
 
     let mut params = BTreeMap::new();
     params.insert("audio.sample_rate".into(), 16_000);
@@ -473,6 +494,10 @@ pub(crate) fn build_encdec_metadata_sections(
         u64::from(MAX_DEC_PER_SLOT),
     );
     params.insert("encdec.max_enc_rows".into(), u64::from(MAX_ENC_ROWS));
+    params.insert(
+        "encdec.kv_stripes".into(),
+        u64::from(spec.kv_stripes.max(1)),
+    );
     params.insert("encdec.eos_id".into(), u64::from(spec.eos_id));
     params.insert("encdec.pad_id".into(), u64::from(spec.pad_id));
     params.insert("encdec.prompt_len".into(), spec.prompt_ids.len() as u64);

@@ -1149,7 +1149,7 @@ impl AsrMux {
                 let (mut stepping, mut waiting) = (Vec::new(), Vec::new());
                 let mut uploading: Vec<Upload> = Vec::new();
                 let mut idle_trim_deadline: Option<Instant> = None;
-                let mut had_streams = false;
+                let mut had_work = false;
                 loop {
                     let mut cohort = Vec::with_capacity(batch_capacity);
                     if offline.is_empty()
@@ -1158,9 +1158,9 @@ impl AsrMux {
                         && uploading.is_empty()
                     {
                         if !streams.is_empty() {
-                            had_streams = true;
+                            had_work = true;
                             idle_trim_deadline = None;
-                        } else if had_streams && idle_trim_deadline.is_none() {
+                        } else if had_work && idle_trim_deadline.is_none() {
                             idle_trim_deadline = Some(Instant::now() + Duration::from_secs(6));
                         }
                         let idle_timeout = if !streams.is_empty() {
@@ -1171,6 +1171,7 @@ impl AsrMux {
                         };
                         let first = match rx.recv(idle_timeout) {
                             RecvEvent::Job(job) => {
+                                had_work = true;
                                 idle_trim_deadline = None;
                                 job
                             }
@@ -1187,7 +1188,7 @@ impl AsrMux {
                                 } else if idle_trim_deadline.is_some() {
                                     engine.trim_idle();
                                     idle_trim_deadline = None;
-                                    had_streams = false;
+                                    had_work = false;
                                 }
                                 continue;
                             }

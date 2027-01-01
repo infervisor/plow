@@ -1450,6 +1450,8 @@ pub fn compile_encdec_model(
             dec_tok_in,
             dec_meta,
             dec_tok_out,
+            kv_self,
+            kv_cross,
         },
         &EncDecMetadataSpec {
             served_name: "cohere-transcribe-2",
@@ -1463,6 +1465,7 @@ pub fn compile_encdec_model(
             lang_tgt_idx: None,
             lang_itn_idx: None,
             lang_rom_idx: None,
+            kv_stripes: 1,
         },
         wb.into_bindings(),
     )?;

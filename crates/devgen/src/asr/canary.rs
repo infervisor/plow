@@ -2008,6 +2008,8 @@ pub fn compile_canary_model(
             dec_tok_in,
             dec_meta,
             dec_tok_out,
+            kv_self,
+            kv_cross,
         },
         &EncDecMetadataSpec {
             served_name: if indic {
@@ -2025,6 +2027,7 @@ pub fn compile_canary_model(
             lang_tgt_idx: Some(lang_tgt_idx),
             lang_itn_idx,
             lang_rom_idx,
+            kv_stripes: dec_layers_n as u32,
         },
         wb.into_bindings(),
     )?;
