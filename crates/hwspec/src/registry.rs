@@ -7,6 +7,7 @@
 
 use crate::amd::{mi300, mi350, r9700};
 use crate::apple::m4;
+use crate::aws::{trn2, trn3};
 use crate::intel::xeon6;
 use crate::nvidia::{ada, blackwell, h100};
 use crate::spec::GpuSpec;
@@ -32,6 +33,8 @@ pub const ALL: &[&GpuSpec] = &[
     &m4::APPLE_M4_PRO,
     &m4::APPLE_M4_MAX,
     &xeon6::XEON_6975P_C,
+    &trn2::TRAINIUM2,
+    &trn3::TRAINIUM3,
 ];
 
 /// Short aliases mapping to canonical spec names. Each entry is
@@ -81,6 +84,9 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("xeon6975p", "Xeon 6975P-C"),
     ("xeon6975p-c", "Xeon 6975P-C"),
     ("xeon6", "Xeon 6975P-C"),
+    // AWS Trainium
+    ("trn2", "Trainium2"),
+    ("trn3", "Trainium3"),
 ];
 
 /// Resolve a model name (case-insensitive) to its spec.
@@ -242,6 +248,22 @@ mod tests {
         );
         assert!(crate::isa::IsaLevel::Amx.is_cpu() && !crate::isa::IsaLevel::Sm120a.is_cpu());
         assert_eq!(x.sm.warp_lanes, crate::isa::IsaLevel::Amx.caps().warp_lanes);
+    }
+
+    #[test]
+    fn trainium_resolves_by_name_and_by_probe() {
+        use crate::isa::IsaLevel;
+        for (alias, isa, sbuf_mib, hbm_gib) in [
+            ("trn2", IsaLevel::Trn2, 28, 96),
+            ("trn3", IsaLevel::Trn3, 32, 144),
+        ] {
+            let s = lookup(alias).unwrap();
+            assert_eq!(IsaLevel::from_spec(s), Some(isa));
+            assert_eq!(s.sm.l1_shared_total, Bytes::mib(sbuf_mib));
+            assert_eq!(s.sm.shared_mem, isa.neuron().unwrap().sbuf_usable());
+            assert_eq!(s.mem.capacity, Bytes::gib(hbm_gib));
+            assert_eq!(from_probe(isa, 8, s.mem.capacity.0).unwrap().name, s.name);
+        }
     }
 
     #[test]

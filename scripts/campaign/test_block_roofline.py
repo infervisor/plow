@@ -1,12 +1,16 @@
+import argparse
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import block_roofline
 import nv_block_ab
+import roofline
 
 DISASM = """===== program T=128  4 insts
 #0     RmsNorm   b=128  out<-act.hn x<-act.x gamma<-l.g | rows=128 feat=2816 eps=0.000001
@@ -19,6 +23,45 @@ DISASM = """===== program T=128  4 insts
 #2     Gemv      b=132  C<-act.o A<-act.at B<-model.layers.0.o.weight | M=1 N=2816 K=4096
 """
 CEIL = (3000.0, 900.0, 1800.0)
+
+
+class HardwareLookupTests(unittest.TestCase):
+    def test_trainium_does_not_fall_back_to_h100(self):
+        for query, name in (("trn2", "Trainium2"), ("Trainium2", "Trainium2"),
+                            ("trn3", "Trainium3"), ("AWS Trainium3", "Trainium3")):
+            self.assertEqual(block_roofline.lookup_gpu(query).name, name)
+
+    def test_trainium_prices_exactly_the_precisions_it_multiplies(self):
+        peaks = {"trn2": {"bf16": 667, "fp16": 667, "fp8": 1299},
+                 "trn3": {"bf16": 671, "fp16": 671, "fp8": 1258, "mxfp8": 2517, "mxfp4": 2517}}
+        for name, legal in peaks.items():
+            gpu = block_roofline.lookup_gpu(name)
+            self.assertEqual((gpu.bf16_tflops_dense, gpu.fp16_tflops_dense, gpu.fp8_tflops_dense),
+                             (legal["bf16"], legal["fp16"], legal["fp8"]))
+            for precision in ("bf16", "fp16", "fp8", "mxfp8", "mxfp4", "fp4", "int8", "w8a8"):
+                if precision in legal:
+                    self.assertEqual(gpu.peak_tflops(precision), legal[precision])
+                    continue
+                model = roofline.ModelSpec("m", 10**9, 2, 64, 2, 2, 32, precision)
+                for call in (lambda: gpu.peak_tflops(precision), lambda: gpu.ridge_point(precision),
+                             lambda: roofline.analyze_decode(gpu, model, 1, 128),
+                             lambda: roofline.analyze_prefill(gpu, model, 128)):
+                    with self.assertRaisesRegex(ValueError, f"no {precision} matrix multiply"):
+                        call()
+
+    def test_trainium3_plain_fp8_is_labelled_an_estimate(self):
+        args = argparse.Namespace(ceilings=None, bw=None, tflops=None, fp8_tflops=None)
+        source = lambda name: block_roofline.op_roof.ceilings(args, block_roofline.lookup_gpu(name))[3]
+        self.assertIn("FP8 is an ESTIMATE", source("trn3"))
+        self.assertNotIn("ESTIMATE", source("trn2"))
+        args.fp8_tflops = 1200.0
+        self.assertNotIn("ESTIMATE", source("trn3"))
+        run = lambda *flags: subprocess.run([sys.executable, roofline.__file__, "--model", "gemma4-26b", *flags],
+                                            capture_output=True, text=True)
+        self.assertIn("1258.0 TFLOP/s, ESTIMATE", run("--gpu", "trn3", "--precision", "fp8").stdout)
+        mx = run("--gpu", "trn3", "--precision", "mxfp8").stdout
+        self.assertIn("2517.0 TFLOP/s\n", mx)
+        self.assertNotEqual(run("--gpu", "trn2", "--precision", "int8").returncode, 0)
 
 
 class FloorTests(unittest.TestCase):

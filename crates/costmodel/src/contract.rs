@@ -6,7 +6,7 @@
 
 use hwspec::{GpuSpec, MmaDtype};
 
-use crate::roofline::peak_compute_tflops;
+use crate::roofline::{compute_peak, CeilingError, PeakSource};
 
 /// The architectural bottleneck category for a block or kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +72,9 @@ impl BlockContract {
         self.theoretical_flops as f64 / self.minimum_bytes_transferred as f64
     }
 
-    /// Theoretical minimum latency in seconds on the target GPU spec.
-    pub fn theoretical_min_latency_secs(&self, gpu: &GpuSpec) -> f64 {
+    /// Theoretical minimum latency in seconds on the target GPU spec. A compute-bound contract at a
+    /// precision the part cannot multiply has none.
+    pub fn theoretical_min_latency_secs(&self, gpu: &GpuSpec) -> Result<f64, CeilingError> {
         let bw_gbps = gpu.mem.bandwidth_for_bound().0;
         let t_mem = if bw_gbps > 0.0 {
             (self.minimum_bytes_transferred as f64) / (bw_gbps * 1e9)
@@ -81,40 +82,54 @@ impl BlockContract {
             0.0
         };
 
-        let tflops = peak_compute_tflops(gpu, self.dtype);
-        let t_comp = if tflops > 0.0 {
-            (self.theoretical_flops as f64) / (tflops * 1e12)
-        } else {
-            0.0
-        };
-
-        match self.bound_category {
+        Ok(match self.bound_category {
             BoundCategory::MemoryBoundHbm => t_mem,
             BoundCategory::MemoryBoundL2 => t_mem * 0.25, // L2 is typically ~4x HBM bandwidth
-            BoundCategory::ComputeBoundTensorCore | BoundCategory::ComputeBoundVectorAlu => t_comp,
-        }
+            BoundCategory::ComputeBoundTensorCore | BoundCategory::ComputeBoundVectorAlu => {
+                let tflops = compute_peak(gpu, self.dtype)?.tflops;
+                (self.theoretical_flops as f64) / (tflops * 1e12)
+            }
+        })
     }
 
     /// Calculate empirical roofline efficiency given measured execution latency in seconds.
-    pub fn empirical_efficiency(&self, gpu: &GpuSpec, measured_latency_secs: f64) -> f64 {
+    pub fn empirical_efficiency(
+        &self,
+        gpu: &GpuSpec,
+        measured_latency_secs: f64,
+    ) -> Result<f64, CeilingError> {
+        let t_min = self.theoretical_min_latency_secs(gpu)?;
         if measured_latency_secs <= 0.0 {
-            return 0.0;
+            return Ok(0.0);
         }
-        let t_min = self.theoretical_min_latency_secs(gpu);
-        (t_min / measured_latency_secs).clamp(0.0, 1.0)
+        Ok((t_min / measured_latency_secs).clamp(0.0, 1.0))
     }
 
     /// Verify if a measured kernel satisfies the target certification threshold:
     /// >= 80% for memory-bound ops (e.g. Decode GEMV, linear RNN scan)
     /// >= 75% for compute-bound ops (e.g. Prefill GEMM, MoE dense)
-    pub fn satisfies_certification(&self, gpu: &GpuSpec, measured_latency_secs: f64) -> bool {
-        let efficiency = self.empirical_efficiency(gpu, measured_latency_secs);
-        match self.bound_category {
+    ///
+    /// An estimated compute peak certifies nothing and is an error.
+    pub fn satisfies_certification(
+        &self,
+        gpu: &GpuSpec,
+        measured_latency_secs: f64,
+    ) -> Result<bool, CeilingError> {
+        let efficiency = self.empirical_efficiency(gpu, measured_latency_secs)?;
+        if self.bound_category.is_compute_bound()
+            && compute_peak(gpu, self.dtype)?.source == PeakSource::Estimated
+        {
+            return Err(CeilingError::Estimated {
+                gpu: gpu.name,
+                dtype: self.dtype,
+            });
+        }
+        Ok(match self.bound_category {
             BoundCategory::MemoryBoundHbm | BoundCategory::MemoryBoundL2 => efficiency >= 0.80,
             BoundCategory::ComputeBoundTensorCore | BoundCategory::ComputeBoundVectorAlu => {
                 efficiency >= 0.75
             }
-        }
+        })
     }
 
     /// Standard decode GEMV block contract helper.
@@ -211,13 +226,16 @@ mod tests {
         assert!(contract.arithmetic_intensity() < 5.0);
 
         let gpu = h100();
-        let t_min = contract.theoretical_min_latency_secs(gpu);
+        let t_min = contract.theoretical_min_latency_secs(gpu).unwrap();
         assert!(t_min > 0.0);
 
         // At 1.1x t_min, efficiency is ~90.9% -> satisfies >= 80%
-        assert!(contract.satisfies_certification(gpu, t_min * 1.1));
+        assert_eq!(contract.satisfies_certification(gpu, t_min * 1.1), Ok(true));
         // At 1.5x t_min, efficiency is ~66.7% -> fails >= 80%
-        assert!(!contract.satisfies_certification(gpu, t_min * 1.5));
+        assert_eq!(
+            contract.satisfies_certification(gpu, t_min * 1.5),
+            Ok(false)
+        );
     }
 
     #[test]
@@ -230,12 +248,53 @@ mod tests {
         assert!(contract.arithmetic_intensity() > 50.0);
 
         let gpu = h100();
-        let t_min = contract.theoretical_min_latency_secs(gpu);
+        let t_min = contract.theoretical_min_latency_secs(gpu).unwrap();
         assert!(t_min > 0.0);
 
         // At 1.25x t_min, efficiency is 80% -> satisfies >= 75%
-        assert!(contract.satisfies_certification(gpu, t_min * 1.25));
+        assert_eq!(
+            contract.satisfies_certification(gpu, t_min * 1.25),
+            Ok(true)
+        );
         // At 1.4x t_min, efficiency is ~71.4% -> fails >= 75%
-        assert!(!contract.satisfies_certification(gpu, t_min * 1.4));
+        assert_eq!(
+            contract.satisfies_certification(gpu, t_min * 1.4),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn trainium_contracts_need_a_real_compute_peak() {
+        let gemm = |dtype| BlockContract::prefill_gemm("gemm", 2048, 4096, 4096, dtype);
+        for (name, dtype) in [
+            ("trn2", MmaDtype::Int8),
+            ("trn2", MmaDtype::Fp4),
+            ("trn3", MmaDtype::Int8),
+        ] {
+            let gpu = hwspec::registry::lookup(name).unwrap();
+            let error = CeilingError::Unsupported {
+                gpu: gpu.name,
+                dtype,
+            };
+            assert_eq!(
+                gemm(dtype).theoretical_min_latency_secs(gpu),
+                Err(error),
+                "{name}"
+            );
+            assert_eq!(gemm(dtype).satisfies_certification(gpu, 1.0), Err(error));
+        }
+        let trn3 = hwspec::registry::lookup("trn3").unwrap();
+        let t_min = gemm(MmaDtype::Fp8)
+            .theoretical_min_latency_secs(trn3)
+            .unwrap();
+        assert!(t_min > 0.0);
+        assert!(matches!(
+            gemm(MmaDtype::Fp8).satisfies_certification(trn3, t_min),
+            Err(CeilingError::Estimated { .. })
+        ));
+        assert_eq!(
+            gemm(MmaDtype::Bf16).satisfies_certification(trn3, 1.0),
+            Ok(false)
+        );
     }
 }
