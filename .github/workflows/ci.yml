@@ -152,7 +152,7 @@ jobs:
       # `dlopen`ed), so this needs no CUDA or ROCm on the runner.
       - name: Type-check GPU backends (cuda,hsa)
         if: matrix.part == 'plowrt' && runner.os == 'Linux'
-        run: cargo check --locked -p plowrt --all-targets --features cuda,hsa
+        run: cargo check --locked -p plowrt --all-targets --features cuda,hsa,neuron
       - name: Check plowrt links only libc/libm/libgcc_s (CUDA/ROCm dlopen-only)
         if: matrix.part == 'plowrt' && runner.os == 'Linux'
         run: |
@@ -170,7 +170,7 @@ jobs:
           check_linkage --features cuda,hsa,cpu,dist
       - name: Test runtime host paths (cuda,hsa)
         if: matrix.part == 'plowrt' && runner.os == 'Linux'
-        run: cargo test --locked -p plowrt --features cuda,hsa --lib
+        run: cargo test --locked -p plowrt --features cuda,hsa,neuron --lib
       - name: Type-check Apple backends (metal,ane)
         if: matrix.part == 'plowrt' && runner.os == 'macOS'
         run: cargo check --locked -p plowrt --all-targets --features metal,ane

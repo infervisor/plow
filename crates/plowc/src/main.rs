@@ -23,6 +23,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod fusion_coverage;
+mod neuron_op;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -524,6 +525,15 @@ enum Cmd {
     /// plowc --hf-dir <ckpt> stage-plan --cores 90 --batch 16 --ctx 16384 --out stage_plan.json
     /// ```
     StagePlan(StagePlanCli),
+
+    /// Lower one projection for Trainium: write its tile program and, with `--neuron-python`,
+    /// compile it. The single-op unit of a Trainium bring-up; it is not a model emit.
+    ///
+    /// ```text
+    /// plowc neuron-op --in-features 2816 --out-features 2112 --rows 512 \
+    ///     --weight fp8 --act bf16 --out <dir> --neuron-python <venv>/bin/python
+    /// ```
+    NeuronOp(neuron_op::NeuronOpCli),
 
     /// Lean receipt qualification of a bundle directory (every `*.pkt`) or one packet: derives
     /// the required obligations from the packet, matches receipts, checks verifier approval and
@@ -1127,6 +1137,19 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 error!(error = %e, "stage-plan failed");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(Cmd::NeuronOp(op)) = &cli.cmd {
+        return match neuron_op::run(op) {
+            Ok(program) => {
+                info!(program = %program.display(), "tile program written");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                error!(error = %e, "neuron-op failed");
                 ExitCode::FAILURE
             }
         };

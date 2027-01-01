@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Build plow's Trainium ops from this checkout and run them on one idle Trainium2 chip.
+#
+#   scripts/bench/neuron_check.sh --venv VENV --out DIR [--first-core N | --no-chip]
+#
+# 1. checks the tools, 2. builds plowc and neuron_op_check, 3. lowers, simulates and compiles the
+# projections below, 4. runs them on core N against a CPU reference, 5. calibrates core N, then the
+# chip's 8 cores together (N..N+7, N a multiple of 8). --no-chip stops after 3.
+# DIR gets ops/ (programs, NEFFs), ops.jsonl, core.json, chip.json, logs and versions.txt.
+# VENV holds the Neuron SDK's nki (>= 0.8), neuronx-cc and ml_dtypes.
+# Steps 2 and 3 load the host CPU: do not run them beside a timed benchmark.
+set -euo pipefail
+
+venv='' out='' first='' chip=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --venv) venv=${2:?}; shift 2 ;;
+        --out) out=${2:?}; shift 2 ;;
+        --first-core) first=${2:?}; shift 2 ;;
+        --no-chip) chip=0; shift ;;
+        *) echo "unknown argument $1" >&2; exit 2 ;;
+    esac
+done
+stop() { echo "neuron_check: $*" >&2; exit 2; }
+[ -n "$venv" ] && [ -n "$out" ] || stop "--venv and --out are required"
+root=$(cd "$(dirname "$0")/../.." && pwd)
+python=$(cd "$venv/bin" 2>/dev/null && pwd)/python
+[ -x "$python" ] || stop "no $venv/bin/python"
+
+# --- 1. tools ---
+for tool in cargo cmake cc git; do
+    command -v "$tool" >/dev/null || stop "$tool is not on PATH"
+done
+"$python" - <<'PY' || stop "the venv cannot build for Trainium (reason above)"
+import importlib.metadata as md, importlib.util, sys
+def version(name):
+    try: return md.version(name)
+    except md.PackageNotFoundError: return None
+nki, ncc = version("nki"), version("neuronx-cc")
+bad = []
+if nki is None or tuple(int(p) for p in nki.split("+")[0].split(".")[:2]) < (0, 8):
+    bad.append(f"nki is {nki or 'missing'}, need 0.8 or later")
+if ncc is None:
+    bad.append("neuronx-cc is missing")
+bad += [f"{m} is missing" for m in ("ml_dtypes", "numpy") if importlib.util.find_spec(m) is None]
+print("\n".join(bad) or f"nki {nki}, neuronx-cc {ncc}", file=sys.stderr)
+sys.exit(bool(bad))
+PY
+if [ "$chip" = 1 ]; then
+    [[ "$first" =~ ^[0-9]+$ ]] && [ $((first % 8)) -eq 0 ] || stop "--first-core must be a multiple of 8"
+    [ -e "/dev/neuron$((first / 8))" ] || stop "no /dev/neuron$((first / 8)) for core $first"
+    ldconfig -p | grep -q 'libnrt\.so\.1' || [ -e /opt/aws/neuron/lib/libnrt.so.1 ] || stop "no libnrt.so.1"
+fi
+mkdir -p "$out/ops"
+out=$(cd "$out" && pwd)
+{
+    date -u
+    git -C "$root" log -1 --format='plow %H'
+    git -C "$root" status --short
+    uname -sr
+    cargo --version
+    "$python" -m pip list 2>/dev/null | grep -i 'nki\|neuron\|ml.dtypes' || true
+    dpkg-query -W 'aws-neuron*' 2>/dev/null || true
+} > "$out/versions.txt"
+
+# --- 2. build ---
+cd "$root"
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_DEBUG=0
+cargo build --locked --release -p plowc --bin plowc
+cargo build --locked --release -p plowrt --no-default-features --features neuron --example neuron_op_check
+bin=${CARGO_TARGET_DIR:-target}/release
+
+# --- 3. lower, simulate, compile: in, out features, rows, weight, activation ---
+# Gemma 4 26B's dense MLP both ways, one expert, and decode batches of 1 and 32.
+rm -f "$out"/ops/*.json "$out"/ops/*.neff
+while read -r in_features out_features rows weight act; do
+    "$bin/plowc" neuron-op --in-features "$in_features" --out-features "$out_features" --rows "$rows" \
+        --weight "$weight" --act "$act" --out "$out/ops" --neuron-python "$python"
+done > "$out/build.log" 2>&1 <<'OPS' || { tail -n 20 "$out/build.log" >&2; stop "lowering or compiling failed"; }
+2816 2112 512 bf16 bf16
+2816 2112 512 fp8 bf16
+2816 2112 512 fp8 fp8
+2112 2816 512 fp8 fp8
+2816 704 128 fp8 fp8
+2816 2112 1 fp8 bf16
+2816 2112 32 bf16 bf16
+OPS
+for program in "$out"/ops/*.json; do
+    "$python" runtime/aws/tile_program.py "$program" --simulate
+done | tee "$out/simulate.log"
+if [ "$chip" = 0 ]; then
+    echo "built and simulated; no chip used"
+    exit 0
+fi
+
+# --- 4 and 5. on the chip. A failure is recorded and the later steps still run. ---
+rc=0
+step() { # step LOG SECONDS CORES command...
+    local log=$1 limit=$2 cores=$3
+    shift 3
+    if NEURON_RT_VISIBLE_CORES=$cores timeout "$limit" "$@" > "$out/$log" 2> "$out/$log.err"; then
+        echo "ok: $log"
+    else
+        echo "FAILED ($?): $log"
+        tail -n 5 "$out/$log" "$out/$log.err"
+        rc=1
+    fi
+}
+step ops.jsonl 180 "$first" "$bin/examples/neuron_op_check" "$out"/ops/*.json
+step core.log 300 "$first" "$python" scripts/bench/calibrate_neuron.py --out "$out/core.json"
+step chip.log 180 "$first-$((first + 7))" "$python" scripts/bench/calibrate_neuron.py --chip --out "$out/chip.json"
+cat "$out/ops.jsonl" "$out/core.log" "$out/chip.log"
+exit $rc
