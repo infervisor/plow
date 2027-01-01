@@ -6,39 +6,58 @@ kernels: plow does not emit them yet.
 
 Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Datasheet: 2900.
 
-
 ## Whole model on one chip
 
-All 30 layers, embedding, head, token exchange and KV writes in one program per step, 8 cores, prototype kernels driven from
-a host script (not plowrt yet). Real prompts of 24 to 1841 tokens, steps queued back to back, host clock, first launch
-excluded:
+All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script (not
+plowrt yet). Real prompts of 24 to 1841 tokens, steps queued back to back, host clock, first launch excluded:
 
-| Rows | ms per step | tokens/s | vLLM-Neuron, same model and node |
+| Rows | Experts split by | ms per step | tokens/s |
 |---|---|---|---|
-| 1 | 9.23 | 108 | 13.1 to 14.1 ms |
-| 32 | 16.74 | 1910 | |
+| 1 | chip half | 9.24 | 108 |
+| 1 | HBM stack | **3.74** | 267 |
+| 32 | chip half | **16.74** | 1910 |
+| 32 | HBM stack | 17.68 | 1810 |
 
-Two chips each. The peer figure is time per output token through its server; this one has no server around it, so the two
-are not yet like for like. Positions and write indices were on the device before the clock started. Runs that generate text
-and start cold take 9.5 to 10.3 ms per step at 1 row.
+Each pair ran in alternation on one chip; the 1-row pair was repeated on a second chip with the same result. The two
+stack-split programs run in one process from one copy of the weights, at no measurable cost to switch, so sharing costs
+0.9 ms per 32-row step and saves 25 GB per chip.
 
-Against the FP32 reference with the reference's tokens fed in: top-1 agrees on 381 of 384 tokens at 1 row and 3040 of 3072
-at 32, mean KL 0.002. Hugging Face in BF16 agrees on 98.2% of the same 32-row tokens, the chip on 99.0%.
+Left out of these times: positions and write indices were on the device before the clock started, and there is no prefill and
+no server. Generating 96 tokens from a cold start averages 4.8 to 6.9 ms per step at 1 row.
 
-HBM: at most 8.75 GB per stack at 1 row and 9.95 at 32, of 23.5 usable.
+Against the FP32 reference with the reference's tokens fed in, top-1 agrees on 382 of 384 tokens at 1 row and 98.9% of 3072
+at 32. Hugging Face in BF16 agrees on 98.2% of the same 32-row tokens.
+
+HBM: at most 8.24 GB per stack for the weights and 1.36 for both programs' KV, of 23.5 usable.
+
+One sliding layer at 1 row, traced, microseconds (two exchanges before the second became one all-reduce):
+
+| Phase | Time | HBM floor | Tensor floor |
+|---|---|---|---|
+| Norms | 16.3 | 0 | 7.3 |
+| Attention | 19.3 | 16.3 | 9.1 |
+| Router, dense MLP, experts | 35.1 | 32.8 | 20.0 |
+| Exchange 1 | 12.8 | 0 | 0 |
+| Exchange 2 | 22.0, then 12.8 | 0 | 0 |
+
+The exchanges between cores are the largest gap. At 32 rows the expert loads bind, at 272 GB/s per core against 320 for the
+split by half.
+
+The 32-row program is two executables of 15 layers. As one it takes 25.8 ms: between 296000 and 356000 instructions the
+compiler switches to a coarser dependency graph.
+
+### Peer
+
+vLLM-Neuron 0.32 on one chip of the same node, 1024-token prompts, 1 request at a time: 13.1 to 14.1 ms per output token.
+It serves the original model with **BF16 weights and BF16 KV**, twice the bytes of FP8, and its figure comes through a
+server. It is a reference point, not a like-for-like comparison.
 
 ## Where the data sits
 
 HBM is NUMA (docs/bringup/isa/trn2.md, section 1): with the chip busy a core reads its own stack at 300 to 352 GB/s and the
 other stack of its half at 108. At 1 row half of the cores were reading routed experts from the other stack. Splitting every
-expert over the four stacks, 176 of 704 hidden features each, keeps every read local. Five chained sliding layers:
-
-| Rows | Experts split by chip half | By stack |
-|---|---|---|
-| 1 | 1134 us | 774 us |
-| 32 | 2886 to 3216 us | 3231 to 3280 us |
-
-Same accuracy, and both row counts read one stored copy. The whole-model figures above still use the first layout.
+expert over the four stacks, 176 of 704 hidden features each, keeps every read local: five chained sliding layers go from
+1134 to 774 us at 1 row, same accuracy.
 
 ## KV in host memory
 
