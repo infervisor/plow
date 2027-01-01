@@ -56,6 +56,8 @@ pub(super) fn tc_smem(rows: u32, is_glu: bool) -> u32 {
 }
 
 pub(super) struct PdlGemmFns {
+    /// An Ada part ([`ada_arm`]).
+    pub ada: bool,
     pub rms_norm: KernelFn,
     pub add_norm: KernelFn,
     pub add_norm_tc: Option<KernelFn>,
@@ -203,6 +205,7 @@ impl PdlModule {
             k
         };
         let fns = PdlGemmFns {
+            ada: cc == (8, 9),
             rms_norm: f("plow_depth_rms_norm")?,
             add_norm: f("plow_depth_add_norm")?,
             add_norm_tc: opt_carve("plow_depth_add_norm_tc"),
@@ -432,6 +435,40 @@ pub(super) struct PdlDispatch<'a> {
     pub pair_buf: Option<&'a DeviceMem>,
     pub q8_ptr: u64,
     pub q8_sc_ptr: u64,
+}
+
+/// The BF16 product an Ada part runs at 3 to 32 rows. Reading the weights sets the pace on its narrow
+/// bus, and these read them faster than the streaming tiles tuned on an H100 (L4, all products of a
+/// Qwen3-TTS frame: 23.5 to 22.5 ms at 8 rows, 24.7 to 23.6 at 32, of 20.1 for the reads alone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdaArm {
+    /// The kernel of one and two rows, which holds up to [`SMALL_ROWS`].
+    Small,
+    /// The cached-weight tile.
+    Tc,
+}
+
+/// The `_small` kernels compute this many rows and leave any further ones unwritten.
+const SMALL_ROWS: u32 = 4;
+
+/// `cols`: output columns, of both products of a gated MLP. `None` keeps the common choice.
+fn ada_arm(ada: bool, rows: u32, cols: u32, kind: PdlProduct) -> Option<AdaArm> {
+    if !ada || !(3..=32).contains(&rows) {
+        return None;
+    }
+    match kind {
+        PdlProduct::Plain => (cols <= 1024).then_some(AdaArm::Tc),
+        PdlProduct::Qkv if rows <= SMALL_ROWS => Some(AdaArm::Small),
+        PdlProduct::Glu if rows <= SMALL_ROWS && cols >= 8192 => Some(AdaArm::Small),
+        PdlProduct::Qkv | PdlProduct::Glu => Some(AdaArm::Tc),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PdlProduct {
+    Plain,
+    Qkv,
+    Glu,
 }
 
 impl<'a> PdlDispatch<'a> {
@@ -799,6 +836,7 @@ impl<'a> PdlDispatch<'a> {
             &mut n_v as *mut _ as *mut c_void,
             &mut k_v as *mut _ as *mut c_void,
         ];
+        let ada = ada_arm(f.ada, rows, n, PdlProduct::Plain);
         if rows <= 2 {
             let grid = if n <= 1024 && (k & 15) == 0 {
                 n.div_ceil(4)
@@ -806,6 +844,16 @@ impl<'a> PdlDispatch<'a> {
                 n.div_ceil(8)
             };
             be.launch_kernel_pdl(f.gemv_small, grid, 256, 0, &mut p, Some(stream), pdl)
+        } else if ada == Some(AdaArm::Tc) {
+            be.launch_kernel_grid_pdl(
+                f.gemm_tc,
+                [n.div_ceil(8), 1, 1],
+                128,
+                tc_smem(rows, false),
+                &mut p,
+                Some(stream),
+                pdl,
+            )
         } else if rows <= 16 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_3s_m16.is_some() {
             be.launch_kernel_grid_pdl(
                 f.gemm_ws8k8_3s_m16.unwrap(),
@@ -1170,12 +1218,23 @@ impl<'a> PdlDispatch<'a> {
             &mut vd_v as *mut _ as *mut c_void,
             &mut k_v as *mut _ as *mut c_void,
         ];
-        if rows <= 2 {
+        let ada = ada_arm(f.ada, rows, ntot, PdlProduct::Qkv);
+        if rows <= 2 || ada == Some(AdaArm::Small) {
             be.launch_kernel_pdl(
                 f.qkv_small,
                 ntot.div_ceil(8),
                 256,
                 0,
+                &mut p,
+                Some(stream),
+                pdl,
+            )
+        } else if ada == Some(AdaArm::Tc) {
+            be.launch_kernel_grid_pdl(
+                f.qkv_tc,
+                [ntot.div_ceil(8), 1, 1],
+                128,
+                tc_smem(rows, false),
                 &mut p,
                 Some(stream),
                 pdl,
@@ -1478,12 +1537,23 @@ impl<'a> PdlDispatch<'a> {
             &mut i_v as *mut _ as *mut c_void,
             &mut k_v as *mut _ as *mut c_void,
         ];
-        if rows <= 2 {
+        let ada = ada_arm(f.ada, rows, 2 * inter, PdlProduct::Glu);
+        if rows <= 2 || ada == Some(AdaArm::Small) {
             be.launch_kernel_pdl(
                 f.glu_small,
                 inter.div_ceil(8),
                 256,
                 0,
+                &mut p,
+                Some(stream),
+                pdl,
+            )
+        } else if ada == Some(AdaArm::Tc) {
+            be.launch_kernel_grid_pdl(
+                f.glu_tc,
+                [inter.div_ceil(8), 1, 1],
+                128,
+                tc_smem(rows, true),
                 &mut p,
                 Some(stream),
                 pdl,
@@ -1549,5 +1619,33 @@ impl<'a> PdlDispatch<'a> {
                 pdl,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ada_arms_cover_their_rows() {
+        let arm = |rows, cols, kind| ada_arm(true, rows, cols, kind);
+        for rows in 1..=64 {
+            for (cols, kind) in [
+                (1024, PdlProduct::Plain),
+                (2048, PdlProduct::Plain),
+                (4096, PdlProduct::Qkv),
+                (6144, PdlProduct::Glu),
+                (12288, PdlProduct::Glu),
+            ] {
+                // A `_small` kernel leaves rows past its fourth unwritten.
+                assert!(rows <= SMALL_ROWS || arm(rows, cols, kind) != Some(AdaArm::Small));
+                assert!((3..=32).contains(&rows) || arm(rows, cols, kind).is_none());
+                assert_eq!(ada_arm(false, rows, cols, kind), None);
+            }
+        }
+        assert_eq!(arm(4, 12288, PdlProduct::Glu), Some(AdaArm::Small));
+        assert_eq!(arm(5, 12288, PdlProduct::Glu), Some(AdaArm::Tc));
+        assert_eq!(arm(32, 1024, PdlProduct::Plain), Some(AdaArm::Tc));
+        assert_eq!(arm(32, 2048, PdlProduct::Plain), None);
     }
 }

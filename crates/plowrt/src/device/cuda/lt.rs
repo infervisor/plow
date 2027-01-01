@@ -389,7 +389,20 @@ impl Lt {
         rows: &[u32],
         ns: &[u32],
     ) -> Result<Arc<Plan>> {
-        self.plan_impl(m, n, k, weight, template, None, rows, ns)
+        self.plan_impl(m, n, k, weight, template, None, rows, ns, false)
+    }
+
+    /// [`Self::plan`] of one shape among the algorithms that accumulate in FP32. The heuristic
+    /// also offers split ones that round partial sums to BF16: a few percent faster, and enough to
+    /// make a row's result depend on how many rows share the launch.
+    pub(crate) fn plan_exact(
+        self: &Arc<Self>,
+        m: u32,
+        n: u32,
+        k: u32,
+        weight: u64,
+    ) -> Result<Arc<Plan>> {
+        self.plan_impl(m, n, k, weight, None, None, &[], &[], true)
     }
 
     pub(crate) fn fp8_plan(
@@ -579,7 +592,7 @@ impl Lt {
         template: Option<&Plan>,
         rows: &[u32],
     ) -> Result<Arc<Plan>> {
-        self.plan_impl(m, n, k, weight, template, Some(pair), rows, &[n])
+        self.plan_impl(m, n, k, weight, template, Some(pair), rows, &[n], false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -593,6 +606,7 @@ impl Lt {
         pair: Option<Pair>,
         rows: &[u32],
         ns: &[u32],
+        exact: bool,
     ) -> Result<Arc<Plan>> {
         if template.is_some_and(|p| {
             !Arc::ptr_eq(self, &p.lt) || p.shape.0 < m || (p.shape.1, p.shape.2) != (n, k)
@@ -774,6 +788,7 @@ impl Lt {
                     pair,
                     rows,
                     ns,
+                    exact,
                 )?;
                 Ok(())
             })();
@@ -1301,6 +1316,66 @@ fn selections() -> &'static parking_lot::Mutex<std::collections::HashMap<Selecti
     S.get_or_init(Default::default)
 }
 
+/// The corner of a product an exact plan is checked on.
+const EXACT_ROWS: usize = 8;
+const EXACT_COLS: usize = 256;
+/// Relative RMS error of an algorithm that accumulates in FP32: the final rounding's flips against
+/// the FP64 product (at most 5.6e-4 over VoxCPM2's 190 shapes). BF16 partial sums add their own,
+/// from 8e-4.
+const EXACT_ERROR: f64 = 7e-4;
+/// Where no candidate is that close, how much further than the closest one may land.
+const EXACT_SPREAD: f64 = 1.5;
+/// How long a candidate of an exact plan runs before it is timed: long enough for a power-capped
+/// part to reach the clock it serves at.
+const SUSTAINED: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// The largest error an exact plan accepts among its candidates'.
+fn error_limit(errors: &[f64]) -> f64 {
+    let closest = errors.iter().copied().fold(f64::INFINITY, f64::min);
+    EXACT_ERROR.max(EXACT_SPREAD * closest)
+}
+
+fn from_bf16(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    bytes
+        .chunks_exact(2)
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+}
+
+fn bf16(x: f32) -> f32 {
+    let bits = x.to_bits();
+    f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
+}
+
+/// BF16 values of a fixed normal sequence (Box-Muller over xorshift64*), scaled like activations.
+fn normal_bf16(n: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut unit = || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32
+    };
+    // A prime period, so no two rows of any width align.
+    let tile: Vec<[u8; 2]> = (0..65_521)
+        .map(|_| {
+            let (u, v) = (unit().max(1e-7), unit());
+            let x = 0.1 * (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos();
+            ((bf16(x).to_bits() >> 16) as u16).to_le_bytes()
+        })
+        .collect();
+    tile.iter().cycle().take(n).flatten().copied().collect()
+}
+
+/// Relative RMS error of BF16 `got` against `want` rounded to BF16.
+fn relative_error(got: &[u8], want: &[f32]) -> f64 {
+    let (mut err, mut sum) = (0.0f64, 0.0f64);
+    for (g, &w) in from_bf16(got).zip(want) {
+        err += f64::from(g - bf16(w)).powi(2);
+        sum += f64::from(w).powi(2);
+    }
+    (err / sum.max(f64::MIN_POSITIVE)).sqrt()
+}
+
 impl Plan {
     #[allow(clippy::too_many_arguments)]
     fn select(
@@ -1313,6 +1388,7 @@ impl Plan {
         pair: Option<Pair>,
         rows: &[u32],
         ns: &[u32],
+        exact: bool,
     ) -> Result<()> {
         let key: Selection = (
             self.lt.be.device_name().to_string(),
@@ -1356,7 +1432,7 @@ impl Plan {
         }
         match pair {
             Some(pair) => self.select_pair(candidates, m, n, k, weight, pair, rows)?,
-            None => self.select_timed(candidates, m, n, k, weight, rows, ns)?,
+            None => self.select_timed(candidates, m, n, k, weight, rows, ns, exact)?,
         }
         selections().lock().entry(key).or_insert(self.algo.data);
         Ok(())
@@ -1371,6 +1447,7 @@ impl Plan {
         weight: u64,
         rows: &[u32],
         ns: &[u32],
+        exact: bool,
     ) -> Result<()> {
         let be = Arc::clone(&self.lt.be);
         let bytes_w = n as u64 * k as u64 * 2;
@@ -1383,6 +1460,15 @@ impl Plan {
         let output = be.alloc(0, m as u64 * n as u64 * 2)?;
         let stream = be.stream_create()?;
         be.memset_d8_async(input.base, 0x3c, input.len as usize, &stream)?;
+        // Exact plans: only the candidates that land on the true product up to final rounding.
+        let errors = if exact {
+            be.stream_synchronize(&stream)?;
+            be.upload(&input, 0, &normal_bf16(input.len as usize / 2))?;
+            self.candidate_errors(candidates, &input, &copies, &output, &stream)?
+        } else {
+            vec![0.0; candidates.len()]
+        };
+        let limit = error_limit(&errors);
         let start = be.event_create(true)?;
         let end = be.event_create(true)?;
         let mut best = f32::INFINITY;
@@ -1392,6 +1478,9 @@ impl Plan {
                 continue;
             }
             self.algo = candidate.algo;
+            if errors[index] > limit {
+                continue;
+            }
             // Complete a cold weight ring for every candidate; event timing excludes allocation/copy.
             let result = self.widths(rows, m, n, k, weight, None).and_then(|widths| {
                 let mut total = 0.0;
@@ -1406,6 +1495,17 @@ impl Plan {
                     };
                     for i in 0..repeats {
                         run(i)?;
+                    }
+                    if exact {
+                        // A power-capped part serves at the clock its load settles to, where the
+                        // algorithm that costs least energy wins, not the one fastest when cool.
+                        let warm = std::time::Instant::now();
+                        while warm.elapsed() < SUSTAINED {
+                            for i in 0..repeats {
+                                run(i)?;
+                            }
+                            be.stream_synchronize(&stream)?;
+                        }
                     }
                     be.event_record(&start, &stream)?;
                     for i in 0..repeats * 2 {
@@ -1460,6 +1560,69 @@ impl Plan {
             matmul_ms * 1000.0,
         );
         Ok(())
+    }
+
+    /// Each candidate's error on the corner of one product; infinite when it cannot run.
+    fn candidate_errors(
+        &mut self,
+        candidates: &[Heuristic],
+        a: &DeviceMem,
+        w: &DeviceMem,
+        out: &DeviceMem,
+        stream: &CudaStream,
+    ) -> Result<Vec<f64>> {
+        let want = self.host_corner(a, w)?;
+        candidates
+            .iter()
+            .map(|c| {
+                if c.state != 0 || c.workspace > self.lt.workspace.len as usize {
+                    return Ok(f64::INFINITY);
+                }
+                self.algo = c.algo;
+                let ran = self.run(a.base, w.base, out.base, stream);
+                self.lt.be.stream_synchronize(stream)?;
+                match ran {
+                    Ok(()) => Ok(relative_error(&self.corner(out)?, &want)),
+                    Err(e) if e.is_fatal() => Err(e),
+                    Err(_) => Ok(f64::INFINITY),
+                }
+            })
+            .collect()
+    }
+
+    /// The leading [`EXACT_ROWS`] x [`EXACT_COLS`] corner of the plan's product, from the host in
+    /// FP64: independent of the library whose algorithms it judges.
+    fn host_corner(&self, a: &DeviceMem, w: &DeviceMem) -> Result<Vec<f32>> {
+        let (m, n, k) = self.shape;
+        let (rows, cols, k) = (
+            (m as usize).min(EXACT_ROWS),
+            (n as usize).min(EXACT_COLS),
+            k as usize,
+        );
+        let read = |mem: &DeviceMem, rows: usize| -> Result<Vec<f64>> {
+            let mut bytes = vec![0u8; rows * k * 2];
+            self.lt.be.download(mem, 0, &mut bytes)?;
+            Ok(from_bf16(&bytes).map(f64::from).collect())
+        };
+        let (a, w) = (read(a, rows)?, read(w, cols)?);
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>() as f32;
+        Ok(a.chunks_exact(k)
+            .flat_map(|x| w.chunks_exact(k).map(move |y| (x, y)))
+            .map(|(x, y)| dot(x, y))
+            .collect())
+    }
+
+    /// The same corner of an output the plan just wrote.
+    fn corner(&self, out: &DeviceMem) -> Result<Vec<u8>> {
+        let (m, n, _) = self.shape;
+        let (n, cols) = (n as usize, (n as usize).min(EXACT_COLS));
+        let mut bytes = vec![0u8; (m as usize).min(EXACT_ROWS) * n * 2];
+        self.lt.be.download(out, 0, &mut bytes)?;
+        Ok(bytes
+            .chunks_exact(n * 2)
+            .flat_map(|row| &row[..cols * 2])
+            .copied()
+            .collect())
     }
 
     /// Times each candidate on the live operands (warm weights, unlike [`Self::select`]).
@@ -1586,7 +1749,7 @@ impl Plan {
                 true => Ok(None),
                 false => self
                     .lt
-                    .plan_impl(r, n, k, weight, Some(self), pair, &[], &[])
+                    .plan_impl(r, n, k, weight, Some(self), pair, &[], &[], false)
                     .map(Some),
             })
             .collect()
@@ -1853,6 +2016,23 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn exact_plans_separate_fp32_from_bf16_partial_sums() {
+        let want: Vec<f32> = from_bf16(&normal_bf16(4096)).map(|x| x * 1.003).collect();
+        let bytes = |v: f32| ((bf16(v).to_bits() >> 16) as u16).to_le_bytes();
+        let whole: Vec<u8> = want.iter().flat_map(|&w| bytes(w)).collect();
+        // Two halves of a sum, each rounded before they are added.
+        let split: Vec<u8> = want
+            .iter()
+            .flat_map(|&w| bytes(bf16(w * 0.37) + bf16(w * 0.63)))
+            .collect();
+        assert!(relative_error(&whole, &want) < 1e-7);
+        assert!(relative_error(&split, &want) > EXACT_ERROR);
+        // One algorithm that rounds a little better does not rule out the ordinary ones.
+        assert_eq!(error_limit(&[1e-4, 4.4e-4, 2.1e-3]), EXACT_ERROR);
+        assert_eq!(error_limit(&[2e-3, 4e-3]), 3e-3);
     }
 
     #[test]

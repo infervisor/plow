@@ -943,6 +943,22 @@ pub fn h16_prefix_floats(heads: u32, rows: u32) -> u64 {
     u64::from(heads) * u64::from(rows.div_ceil(16)) * 2072
 }
 
+/// A packet target that is an Ada part. Packets carry the fingerprint of a GPU name, of one of its
+/// aliases, or of the bare architecture, by the lowering.
+pub(crate) fn targets_ada(target: u32) -> bool {
+    use hwspec::{registry, Arch};
+    let is = |name: &str| packet::devbuild::gpu_fingerprint(name) == target;
+    let ada =
+        |name: &str| registry::lookup(name).is_some_and(|g| matches!(g.arch, Arch::AdaLovelace));
+    is("sm_89")
+        || registry::ALL
+            .iter()
+            .any(|g| ada(g.name) && (is(g.name) || is(&g.name.to_ascii_lowercase())))
+        || registry::ALIASES
+            .iter()
+            .any(|(alias, canon)| is(alias) && ada(canon))
+}
+
 /// Several stages emitted into ONE program (one launch), ordered by explicit dependencies:
 /// each call returns the counter later calls list in `deps`. [`PacketPrefix::program`] opens it,
 /// [`StageProgram::finish`] appends the program and makes the last output the prefix output.
@@ -1619,6 +1635,37 @@ impl StageProgram {
     }
 
     /// Append the program to the prefix; `tag` is its `prog_t` entry.
+    /// The compile target's fingerprint.
+    pub fn target(&self) -> u32 {
+        self.prefix.model.target
+    }
+
+    /// Each tiled depthwise conv and each conv that is one GEMM a phase in its own segment, where
+    /// plowrt launches its direct entry with the shared memory of its own tile ([`speech_node`]).
+    /// Same bits on an object without one.
+    ///
+    /// [`speech_node`]: plow_asset::speech_flag_layout::speech_node
+    pub fn isolate_convs(&mut self) {
+        use plow_asset::speech_flag_layout::{speech_node, SpeechNode};
+        self.builder.isolate_where(|inst| {
+            matches!(
+                speech_node(&inst.pack()),
+                Some(
+                    SpeechNode::Depthwise { .. }
+                        | SpeechNode::GemmConv(_)
+                        | SpeechNode::Fp32Conv { .. }
+                )
+            )
+        });
+    }
+
+    /// [`Self::isolate_convs`] on the part that has direct entries, when the recipe asks for them.
+    pub fn isolate_direct_convs(&mut self) {
+        if targets_ada(self.target()) && crate::emit_config::active().codec_conv_object.is_some() {
+            self.isolate_convs();
+        }
+    }
+
     pub fn finish(mut self, tag: u32) -> PacketPrefix {
         let program = self.prefix.model.progs.len();
         self.prefix.model.tensors = self.builder.tensors();

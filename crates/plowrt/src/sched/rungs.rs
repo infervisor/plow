@@ -1,8 +1,10 @@
-//! Decode-rung admission policy.
+//! Rung admission: one compiled ladder with a measured cost per rung ([`MeasuredRungs`]), and the
+//! policies that move admission along it ([`RungPolicy`]).
 
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use super::admission::Ewma;
+use crate::obs::Metrics;
 
 const WIDEN_UTIL: f64 = 0.85;
 const NARROW_UTIL: f64 = 0.60;
@@ -157,6 +159,8 @@ pub enum RungReason {
     Utilization,
     Throughput,
     LowLoad,
+    /// The audio a speech model's listeners have buffered.
+    Playback,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,10 +264,118 @@ impl DecodeRungs {
     }
 }
 
-/// Per-model controller. `decide` and `observe_decode` never allocate or block.
-pub struct RungController {
+/// A ladder and what a launch of each rung has cost: what every policy prices a rung from.
+#[derive(Debug)]
+pub struct MeasuredRungs {
     rungs: DecodeRungs,
     stats: Box<[RungStat]>,
+}
+
+impl MeasuredRungs {
+    pub fn new(rungs: DecodeRungs) -> Self {
+        let stats = vec![RungStat::default(); rungs.len()].into_boxed_slice();
+        Self { rungs, stats }
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.rungs.len()
+    }
+
+    #[inline]
+    pub fn width(&self, rung: usize) -> usize {
+        self.rungs.width(rung)
+    }
+
+    #[inline]
+    pub fn covering(&self, extent: usize) -> usize {
+        self.rungs.covering(extent)
+    }
+
+    #[inline]
+    pub fn floor_covering(&self, ceiling: usize) -> usize {
+        self.rungs.floor_covering(ceiling)
+    }
+
+    /// A launch of `rung` took `service_ms` for `steps` steps.
+    pub fn observe(&mut self, rung: usize, service_ms: f64, steps: NonZeroUsize) {
+        if !service_ms.is_finite() || service_ms <= 0.0 || rung >= self.stats.len() {
+            return;
+        }
+        let stat = &mut self.stats[rung];
+        stat.service_ms.update(service_ms);
+        stat.step_ms.update(service_ms / steps.get() as f64);
+        stat.samples = stat.samples.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn samples(&self, rung: usize) -> u64 {
+        self.stats[rung].samples
+    }
+
+    /// The time of one step of `rung`, `None` while no rung as narrow has run.
+    pub fn step_ms(&self, rung: usize) -> Option<f64> {
+        self.estimate_ms(rung, |stat| stat.step_ms.get())
+    }
+
+    /// The time of one launch of `rung`.
+    pub fn service_ms(&self, rung: usize) -> Option<f64> {
+        self.estimate_ms(rung, |stat| stat.service_ms.get())
+    }
+
+    fn estimate_ms(&self, rung: usize, value: impl Fn(&RungStat) -> f64) -> Option<f64> {
+        // Until the wider rung has a sample, assume work scales with its
+        // width. Reusing the narrow latency unchanged overstates wider
+        // capacity and can admit a burst on evidence it does not have.
+        let i = (0..=rung).rev().find(|&i| self.stats[i].samples > 0)?;
+        let ms = value(&self.stats[i]);
+        Some(if i == rung {
+            ms
+        } else {
+            ms * self.width(rung) as f64 / self.width(i) as f64
+        })
+    }
+}
+
+/// Moves the rung admission may fill. Policies share the ladder, its costs and the covering rung;
+/// they differ in what they protect. [`RungController`]: a language model's gap between tokens, its
+/// queue and its KV memory. [`StepPacer`]: the audio each listener of a stepped speech model has
+/// buffered.
+///
+/// [`StepPacer`]: super::playback::StepPacer
+pub trait RungPolicy {
+    /// What a decision reads.
+    type Load;
+
+    fn rungs(&self) -> &MeasuredRungs;
+
+    fn rungs_mut(&mut self) -> &mut MeasuredRungs;
+
+    fn decide(&mut self, load: Self::Load) -> RungDecision;
+}
+
+/// The next decision of `policy`, with the gauge and the switch counter it moves. `from` is the
+/// width admission had before.
+pub fn admit<P: RungPolicy>(
+    policy: &mut P,
+    load: P::Load,
+    from: usize,
+    metrics: &Metrics,
+) -> (usize, RungDecision) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let decision = policy.decide(load);
+    let width = policy.rungs().width(decision.admission);
+    metrics.decode_rung_admission.store(width as u64, Relaxed);
+    if width != from {
+        Metrics::inc(&metrics.decode_rung_switches);
+    }
+    (width, decision)
+}
+
+/// Per-model controller. `decide` and `observe_decode` never allocate or block.
+pub struct RungController {
+    rungs: MeasuredRungs,
     target: usize,
     min_seat: usize,
     dwell_ticks: u32,
@@ -283,10 +395,8 @@ pub struct RungController {
 
 impl RungController {
     pub fn new(rungs: DecodeRungs) -> Self {
-        let stats = vec![RungStat::default(); rungs.len()].into_boxed_slice();
         Self {
-            rungs,
-            stats,
+            rungs: MeasuredRungs::new(rungs),
             target: 0,
             min_seat: 0,
             dwell_ticks: MIN_DWELL_TICKS,
@@ -381,14 +491,7 @@ impl RungController {
     }
 
     pub fn observe_decode(&mut self, rung: usize, service_ms: f64, steps: NonZeroUsize) {
-        if !service_ms.is_finite() || service_ms <= 0.0 || rung >= self.stats.len() {
-            return;
-        }
-        self.stats[rung].service_ms.update(service_ms);
-        self.stats[rung]
-            .step_ms
-            .update(service_ms / steps.get() as f64);
-        self.stats[rung].samples = self.stats[rung].samples.saturating_add(1);
+        self.rungs.observe(rung, service_ms, steps);
     }
 
     pub fn nominal_idx(&self) -> usize {
@@ -784,27 +887,11 @@ impl RungController {
     }
 
     fn service_ms(&self, rung: usize) -> f64 {
-        self.estimate_ms(rung, |stat| stat.service_ms.get())
+        self.rungs.service_ms(rung).unwrap_or(0.0)
     }
 
     fn step_ms(&self, rung: usize) -> f64 {
-        self.estimate_ms(rung, |stat| stat.step_ms.get())
-    }
-
-    fn estimate_ms(&self, rung: usize, value: impl Fn(&RungStat) -> f64) -> f64 {
-        if self.stats[rung].samples > 0 {
-            return value(&self.stats[rung]);
-        }
-        (0..rung)
-            .rev()
-            .find(|&i| self.stats[i].samples > 0)
-            // Until the wider rung has a sample, assume work scales with its
-            // width. Reusing the narrow latency unchanged overstates wider
-            // capacity and can admit a burst on evidence it does not have.
-            .map(|i| {
-                value(&self.stats[i]) * self.rungs.width(rung) as f64 / self.rungs.width(i) as f64
-            })
-            .unwrap_or(0.0)
+        self.rungs.step_ms(rung).unwrap_or(0.0)
     }
 
     fn utilization(&self, rung: usize, load: RungLoad) -> f64 {
@@ -851,13 +938,13 @@ impl RungController {
         };
         if demand_seat == widest
             && self.rungs.width(widest) > 4
-            && self.stats[demand_seat].samples < MIN_THROUGHPUT_SAMPLES
-            && self.stats[demand_seat - 1].samples < probe_after
+            && self.rungs.samples(demand_seat) < MIN_THROUGHPUT_SAMPLES
+            && self.rungs.samples(demand_seat - 1) < probe_after
         {
             return (demand_seat - 1).max(self.min_seat);
         }
-        if self.stats[demand_seat].samples < MIN_THROUGHPUT_SAMPLES
-            || self.stats[demand_seat - 1].samples < MIN_THROUGHPUT_SAMPLES
+        if self.rungs.samples(demand_seat) < MIN_THROUGHPUT_SAMPLES
+            || self.rungs.samples(demand_seat - 1) < MIN_THROUGHPUT_SAMPLES
         {
             return demand_seat.max(self.min_seat);
         }
@@ -885,7 +972,7 @@ impl RungController {
             self.min_seat
         };
         (min_candidate..demand_seat)
-            .filter(|&rung| self.stats[rung].samples >= MIN_THROUGHPUT_SAMPLES)
+            .filter(|&rung| self.rungs.samples(rung) >= MIN_THROUGHPUT_SAMPLES)
             .max_by(|&a, &b| capacity(a).total_cmp(&capacity(b)))
             .filter(|&rung| {
                 let margin = if queued > 0 {
@@ -897,6 +984,23 @@ impl RungController {
             })
             .unwrap_or(demand_seat)
             .max(self.min_seat)
+    }
+}
+
+impl RungPolicy for RungController {
+    /// The load, and the milliseconds since the last decision.
+    type Load = (RungLoad, f64);
+
+    fn rungs(&self) -> &MeasuredRungs {
+        &self.rungs
+    }
+
+    fn rungs_mut(&mut self) -> &mut MeasuredRungs {
+        &mut self.rungs
+    }
+
+    fn decide(&mut self, (load, dt_ms): Self::Load) -> RungDecision {
+        self.decide_at(load, dt_ms)
     }
 }
 
@@ -914,6 +1018,47 @@ mod tests {
 
     fn controller(widths: &[u32]) -> RungController {
         RungController::new(DecodeRungs::new(widths, *widths.last().unwrap() as usize).unwrap())
+    }
+
+    /// What the callers of [`admit`] rely on, whatever a policy protects.
+    fn admits_by_the_ladder<P: RungPolicy>(mut policy: P, load: impl Fn(usize) -> P::Load) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for rung in 0..policy.rungs().len() {
+            let ms = 10.0 + policy.rungs().width(rung) as f64;
+            for _ in 0..4 {
+                policy.rungs_mut().observe(rung, ms, NonZeroUsize::MIN);
+            }
+            assert!((policy.rungs().step_ms(rung).unwrap() - ms).abs() < 1e-9);
+        }
+        let metrics = Metrics::default();
+        let (mut from, mut switches) = (0, 0);
+        for occupied in (1..=32).chain((1..=32).rev()) {
+            let (width, decision) = admit(&mut policy, load(occupied), from, &metrics);
+            let rungs = policy.rungs();
+            assert_eq!(width, rungs.width(decision.admission));
+            assert_eq!(decision.actual, rungs.covering(occupied));
+            assert!(rungs.width(decision.actual) >= occupied);
+            switches += u64::from(width != from);
+            from = width;
+            assert_eq!(metrics.decode_rung_admission.load(Relaxed), width as u64);
+            assert_eq!(metrics.decode_rung_switches.load(Relaxed), switches);
+        }
+        assert!(switches > 0);
+    }
+
+    #[test]
+    fn every_policy_admits_by_the_ladder() {
+        use crate::sched::playback::{PlaybackLoad, StepPacer};
+        let widths = [1, 2, 4, 8, 16, 32];
+        admits_by_the_ladder(controller(&widths), |n| (load(n, 32 - n), 2_000.0));
+        // 32 streams take 42 ms: real time for a 44 ms chunk only up to 16.
+        let steps = DecodeRungs::new(&widths, 32).unwrap();
+        admits_by_the_ladder(StepPacer::new(44.0, true, steps, Vec::new()), |active| {
+            PlaybackLoad {
+                active,
+                runway_ms: Some(20.0),
+            }
+        });
     }
 
     #[test]
@@ -1277,8 +1422,8 @@ mod tests {
         let d = c.decide(l);
         assert_eq!(c.width(d.admission), 4);
         assert_eq!(d.reason, RungReason::Slo);
-        assert_eq!(c.stats[0].samples, 1);
-        assert_eq!(c.stats[1].samples, 0);
+        assert_eq!(c.rungs.samples(0), 1);
+        assert_eq!(c.rungs.samples(1), 0);
     }
 
     #[test]
@@ -1348,7 +1493,7 @@ mod tests {
         for sample in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             c.observe_decode(0, sample, NonZeroUsize::MIN);
         }
-        assert_eq!(c.stats[0].samples, 0);
+        assert_eq!(c.rungs.samples(0), 0);
         assert_eq!(c.service_ms(0), 0.0);
         assert_eq!(c.step_ms(0), 0.0);
     }

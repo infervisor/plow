@@ -567,6 +567,11 @@ pub trait PacketRuntime: Send {
         }
         Ok(())
     }
+    /// Do a program's first-launch work (such as capturing its launch graph) without running it,
+    /// so the first request that needs it does not wait for that.
+    fn prepare(&mut self, _program: usize) -> Result<()> {
+        Ok(())
+    }
     fn last_run_us(&self) -> f64;
 }
 

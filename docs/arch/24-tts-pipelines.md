@@ -60,6 +60,42 @@ language or normalization is a prep change, not a runtime one.
   at load; without them, the whole prefix) and emits all but `stream.hold_tokens`,
   crossfading `stream.fade_samples`; the LM yields while a first chunk renders.
 
+## Shared pieces for a stepped driver
+
+- `sched/playback.rs` (`StepPacer`): which waiting streams join the batch and when, from measured
+  step and prefill rungs and each stream's runway (audio sent beyond what has played).
+- `tts/voice_prefix.rs` (`VoicePrefixes`): device cache of the KV rows a reference clip leaves at
+  the head of a cloning prompt; a cached voice's text joins the packed prefill at that offset.
+- A burst that reaches an idle VoxCPM2 engine starts together: while no stream plays and more
+  requests wait than were admitted, another prefill wave runs before the first step
+  (`sched::playback::gathers_burst`). New streams decode in the first AudioVAE group, and a finished
+  stream's response ends after its last decode, not after the language models.
+- LocDiT's last layer projects and gates the latent rows only (`LOCDIT_LATENT_ROWS`): nothing reads
+  its other positions.
+- The AudioVAE decoder's pointwise and upsampling convs run from their own kernel entries: one TF32
+  GEMM a phase (`speech_conv_*`, its tile per shape and stream count in
+  `speech_flag_layout::CONV_TILES`), or the interpreter's FP32 body (`speech_fp32_conv_node`)
+  where `d_conv1d_f32` computes in FP32: 32 channels, or at most eight rows a phase. The samples are
+  the interpreter's bit for bit. A decode on an L4: 1.93 -> 1.61 ms for one stream, 6.92 -> 6.13 ms
+  for 16. The `fish_codec` decoders (Qwen3-TTS, Mimi) take the same entries.
+- A streamed residual unit (gather and store of its history, SnakeBeta, dilated conv, SnakeBeta,
+  pointwise conv and residual) runs as one kernel on Ada, `speech_codec_unit_*`, where a tile of
+  `speech_flag_layout::CODEC_UNIT_TILES` fits its channels and history; elsewhere the gather, store
+  and first activation share one (`speech_stream_snake_node`). `plowrt` finds the ops in the packet
+  (`speech_flag_layout::codec_unit`) and fuses them only when nothing else reads the intermediate
+  tensors, so the packet and its proof do not change. Same samples as the separate ops. A decoded
+  Qwen3-TTS frame on an L4, with the conv entries: 6.6 -> 3.5 ms for one stream, 11.7 -> 7.3 ms for
+  16, 35.4 -> 22.4 ms for 64.
+- The decoder shares the GPU with the language model, so many small decodes cost more than they
+  save. `PLOW_TTS_STREAM_STEP_FRAMES` bounds the frames a stream decodes at a time once it plays:
+  4 on an L4 keeps the streams in step with each other and batched (Qwen3-TTS, 64 callers: 64 to 67
+  -> 79 to 80 seconds of audio a second under full load).
+- A token-batched tail (`step_tail_ride.b{B}.r{R}`, VoxCPM2) runs joining requests' text as extra
+  rows of the live streams' language-model pass; `examples/voxcpm_parity.rs` checks it and the
+  voice cache against the plain paths.
+- `PLOW_MAX_QUEUED_REQUESTS` bounds the queue (default four per stream of the widest step);
+  beyond it a request gets HTTP 429 with `Retry-After`.
+
 ## Adding another TTS family
 
 1. Reuse a driver (new profile / parameters / strings) or introduce a versioned driver when the

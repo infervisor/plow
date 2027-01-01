@@ -257,6 +257,420 @@ pub fn conv_object_segments(
         .collect()
 }
 
+/// A BF16 Q8GemmF32 a dense library GEMM computes: BF16 in and out, no bias, whole operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LibraryGemm {
+    pub m: u32,
+    /// Output columns of the multiply (both halves of a gated MLP).
+    pub n: u32,
+    pub k: u32,
+    /// The output is the residual: `C += A * W`.
+    pub accumulate: bool,
+    /// A gated MLP: the multiply writes `[m, gate | up]`, the gate follows.
+    pub glu: bool,
+}
+
+pub fn library_gemm(d: &DevInst64) -> Option<LibraryGemm> {
+    use packet::dev::{SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16};
+    let [m, n, k, activation, a_row0, stride, column, path] = d.i;
+    let residual = d.t[4] != TENSOR_NONE16;
+    let glu = activation == 3;
+    let accumulate = residual && d.t[4] == d.t[0] && d.fj[0] == 1.0f32.to_bits();
+    (d.op == DevOp::Q8GemmF32 as u16
+        && path == SPEECH_GEMM_PATH_BF16 | SPEECH_GEMM_PATH_ACT_IN | SPEECH_GEMM_PATH_ACT_OUT
+        && (activation == 0 || glu && n % 8 == 0)
+        && residual == accumulate
+        && !(glu && residual)
+        && d.t[3] == TENSOR_NONE16
+        && d.t[5] == TENSOR_NONE16
+        && [a_row0, stride, column] == [0; 3])
+        .then_some(LibraryGemm {
+            m,
+            n: if glu { 2 * n } else { n },
+            k,
+            accumulate,
+            glu,
+        })
+}
+
+/// An op between two library GEMMs with a direct kernel entry in the speech object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechNode {
+    /// BF16 RMSNorm of `rows` rows.
+    RmsNorm { rows: u32 },
+    /// BF16 bidirectional attention of `groups` (sequence, KV head) pairs.
+    BidirAttention { groups: u32 },
+    /// BF16 KV-cached attention of one row a stream: `heads` (stream, query head) pairs.
+    DecodeAttention { heads: u32 },
+    /// Tiled depthwise Conv1d: `tiles` of `smem` bytes of shared memory each.
+    Depthwise { tiles: u32, smem: u32 },
+    /// An unpadded Conv1d or phase-major ConvTranspose1d, one TF32 GEMM a phase.
+    GemmConv(GemmConv),
+    /// One of those the interpreter computes in FP32, by the same code: `blocks` of eight warps.
+    Fp32Conv { blocks: u32 },
+}
+
+/// A tile of a GEMM conv, one kernel of the speech object: `rows` x `cols` outputs, its inputs in
+/// slices of `depth`, `stages` of them in flight.
+#[derive(Debug, PartialEq)]
+pub struct ConvTile {
+    pub entry: &'static str,
+    rows: u32,
+    cols: u32,
+    depth: u32,
+    stages: u32,
+    /// Measured on an L4: µs of one tile an SM per 1024 inputs.
+    cost: f32,
+}
+
+macro_rules! conv_tile {
+    ($rows:literal x $cols:literal x $depth:literal x $stages:literal, $cost:literal) => {
+        ConvTile {
+            entry: concat!("speech_conv_", $rows, "x", $cols, "x", $depth, "x", $stages),
+            rows: $rows,
+            cols: $cols,
+            depth: $depth,
+            stages: $stages,
+            cost: $cost,
+        }
+    };
+}
+
+/// Every tile has the same bits. Of 22 raced on the shapes of VoxCPM2's and Qwen3-TTS's decoders at
+/// 1 to 32 streams, these seven stay within 2 to 8 % of each shape's fastest.
+pub static CONV_TILES: [ConvTile; 7] = [
+    conv_tile!(16 x 16 x 128 x 3, 9.38),
+    conv_tile!(16 x 32 x 64 x 3, 11.99),
+    conv_tile!(64 x 32 x 32 x 3, 23.54),
+    conv_tile!(128 x 32 x 32 x 2, 35.87),
+    conv_tile!(128 x 64 x 32 x 2, 53.4),
+    conv_tile!(128 x 96 x 32 x 2, 65.95),
+    conv_tile!(128 x 128 x 32 x 2, 85.2),
+];
+
+impl ConvTile {
+    /// Shared memory: the stages of both operands under padded rows, or the padded output tile.
+    pub fn smem(&self) -> u32 {
+        let stages = self.stages * (self.rows + self.cols) * (self.depth + 4);
+        stages.max(self.rows * (self.cols + 4)) * 4
+    }
+}
+
+/// The GEMMs of one conv: `cout` outputs of `taps * cin` inputs for the rows of each phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmConv {
+    batch: u32,
+    out_rows: u32,
+    before: u32,
+    phases: u32,
+    taps: u32,
+    cin: u32,
+    cout: u32,
+}
+
+impl GemmConv {
+    fn phase_rows(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.phases).map(|p| {
+            let lo = self.before.saturating_sub(p).div_ceil(self.phases);
+            let hi = (self.out_rows + self.before)
+                .saturating_sub(p)
+                .div_ceil(self.phases);
+            self.batch * hi.saturating_sub(lo)
+        })
+    }
+
+    pub fn tiles(&self, tile: &ConvTile) -> u32 {
+        self.phase_rows()
+            .map(|m| m.div_ceil(tile.rows) * (self.cout / tile.cols))
+            .sum()
+    }
+
+    /// The fastest tile on `sms` SMs. A round of tiles takes as long as one tile, so a wide tile
+    /// pays only where its tiles fill the rounds; no tile beats the read of the weights, and a small
+    /// one waits for memory once a slice.
+    pub fn tile(&self, sms: u32) -> &'static ConvTile {
+        const WEIGHT_US: f32 = 4.0 / 260.9e3 * 1.06;
+        const SLICE_US: f32 = 0.33;
+        let inputs = (self.taps * self.cin) as f32;
+        let weights = (self.phases * self.cout) as f32 * inputs * WEIGHT_US;
+        let us = |t: &ConvTile| {
+            let rounds = self.tiles(t).div_ceil(sms.max(1)) as f32;
+            let compute = rounds * t.cost * inputs / 1024.0;
+            let wait = rounds * inputs / t.depth as f32 * SLICE_US + 1.5;
+            compute.max(weights).max(wait) + 0.02 * compute
+        };
+        CONV_TILES
+            .iter()
+            .filter(|t| self.cin % t.depth == 0 && self.cout % t.cols == 0)
+            .min_by(|a, b| us(a).total_cmp(&us(b)))
+            .expect("32-wide tiles take every 32-channel conv")
+    }
+}
+
+/// Flags of a conv whose bits do not depend on the batch, in FP32 or TF32 by its shape.
+const PINNED: u32 = 1 << 21 | 1 << 13;
+/// Weights `[phase][cout][taps][cin]`; of a Conv1d, `[cout][taps][cin]`.
+const PHASE_MAJOR: u32 = 1 << 15;
+
+/// The op as [`SpeechNode::GemmConv`] or [`SpeechNode::Fp32Conv`]: FP32 in and out, no activation,
+/// whole tiles, nothing ragged. Which of the two is `d_conv1d_f32`'s choice, so a layer keeps its
+/// precision.
+fn gemm_conv(d: &DevInst64) -> Option<SpeechNode> {
+    let transpose = d.op == DevOp::ConvTranspose1dF32 as u16;
+    let [batch, rows, cin, cout, kernel, stride, extra, groups] = d.i;
+    let [_, pads, flags] = d.fj;
+    let plain = if transpose {
+        flags == PINNED | PHASE_MAJOR && stride > 0 && kernel % stride == 0
+    } else {
+        // Bit 15 is the tap-major weight layout here; a pointwise conv has just the one.
+        d.op == DevOp::Conv1dF32 as u16
+            && flags & !PHASE_MAJOR == PINNED
+            && (kernel == 1 || flags & PHASE_MAJOR != 0)
+            && [stride, pads] == [1, 0]
+    };
+    let whole = cin % 32 == 0 && cout % 32 == 0 && cin.min(cout).min(rows).min(kernel) > 0;
+    if !plain || !whole || groups != 1 || d.t[6] != TENSOR_NONE16 || d.t[7] != TENSOR_NONE16 {
+        return None;
+    }
+    let (phases, before, out_rows) = if transpose {
+        let (before, after) = (pads & 0xffff, pads >> 16);
+        let full = (rows - 1) * stride + kernel + extra;
+        (stride, before, full.checked_sub(before + after)?)
+    } else {
+        (1, 0, rows.checked_sub(extra.checked_mul(kernel - 1)?)?)
+    };
+    let conv = GemmConv {
+        batch,
+        out_rows,
+        before,
+        phases,
+        taps: kernel / phases,
+        cin,
+        cout,
+    };
+    if !transpose && [cin, cout, kernel] == [32, 32, 1] {
+        let blocks = (batch * rows).div_ceil(8);
+        return Some(SpeechNode::Fp32Conv { blocks });
+    }
+    if transpose && conv.phase_rows().max()? <= 8 {
+        let blocks = (stride * cout).div_ceil(8);
+        return Some(SpeechNode::Fp32Conv { blocks });
+    }
+    (out_rows > 0).then_some(SpeechNode::GemmConv(conv))
+}
+
+pub fn speech_node(d: &DevInst64) -> Option<SpeechNode> {
+    const VOX: u32 = 0x564F_5800;
+    if d.op == DevOp::RmsNormF32 as u16 && d.i[4] == 256 && d.i[1] <= 1 {
+        Some(SpeechNode::RmsNorm { rows: d.i[0] })
+    } else if d.op == DevOp::AttentionF32 as u16 && d.i[7] == VOX && d.i[6] == 0x201 {
+        Some(SpeechNode::BidirAttention {
+            groups: d.i[0] * d.i[4],
+        })
+    } else if d.op == DevOp::AttentionF32 as u16 && d.i[7] == VOX && d.i[6] == 0x200 {
+        Some(SpeechNode::DecodeAttention {
+            heads: d.i[0] * d.i[3],
+        })
+    } else if d.op == DevOp::Conv1dF32 as u16 && d.i[7] > 1 && d.i[7] == d.i[2] && d.i[2] == d.i[3]
+    {
+        // `sp_conv1d_depthwise`: 64 x 64 tiles, 128 rows x 32 channels at 32 channels.
+        let [batch, rows, _, channels, kernel, stride, dilation, _] = d.i;
+        let dilation = dilation & 0x7fff_ffff;
+        let (tr, tc) = if channels == 32 { (128, 32) } else { (64, 64) };
+        let window = (tr - 1) * stride + dilation * (kernel - 1) + 1;
+        let out_rows = rows
+            .saturating_sub(dilation * (kernel - 1))
+            .div_ceil(stride.max(1));
+        Some(SpeechNode::Depthwise {
+            tiles: batch * out_rows.div_ceil(tr) * channels.div_ceil(tc),
+            smem: (window + kernel) * tc * 4,
+        })
+    } else {
+        gemm_conv(d)
+    }
+}
+
+/// `z = [history ; x]`, the store of its tail and `z = SnakeBeta(z)`, for which plowrt launches
+/// [`STREAM_SNAKE`] and [`STREAM_STORE`]: the same values of `z` and of the state, in one pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamSnake {
+    batch: u32,
+    history: u32,
+    rows: u32,
+    channels: u32,
+}
+
+pub const STREAM_SNAKE: &str = "speech_stream_snake_node";
+pub const STREAM_STORE: &str = "speech_stream_store_node";
+
+/// A kernel that computes `rows` rows of a whole residual unit ([`codec_unit`]) a tile.
+#[derive(Debug, PartialEq)]
+pub struct CodecUnitTile {
+    pub entry: &'static str,
+    channels: u32,
+    rows: u32,
+}
+
+/// By channels, the narrow tile first.
+pub static CODEC_UNIT_TILES: [CodecUnitTile; 4] = {
+    const fn tile(entry: &'static str, channels: u32, rows: u32) -> CodecUnitTile {
+        CodecUnitTile {
+            entry,
+            channels,
+            rows,
+        }
+    }
+    [
+        tile("speech_codec_unit_96x64", 96, 64),
+        tile("speech_codec_unit_96x128", 96, 128),
+        tile("speech_codec_unit_192x32", 192, 32),
+        tile("speech_codec_unit_192x64", 192, 64),
+    ]
+};
+
+impl StreamSnake {
+    /// Groups of four values the activation writes.
+    pub fn quads(&self) -> u32 {
+        self.batch * (self.history + self.rows) * (self.channels / 4)
+    }
+
+    /// Groups of four values the store writes.
+    pub fn stored_quads(&self) -> u32 {
+        self.batch * self.history * (self.channels / 4)
+    }
+
+    /// Of a unit: tiles of `tile`.
+    pub fn tiles(&self, tile: &CodecUnitTile) -> u32 {
+        self.batch * self.rows.div_ceil(tile.rows)
+    }
+
+    /// Of a unit: shared memory of `tile`, the padded window and two stages of weights.
+    pub fn smem(&self, tile: &CodecUnitTile) -> u32 {
+        ((tile.rows + self.history) * (self.channels + 4) + 2 * 96 * 36) * 4
+    }
+
+    /// Of a unit: its fastest tile on `sms` SMs with `smem` bytes of shared memory each, or none
+    /// where the ops are faster one by one. The narrow tile wins while its tiles fit the SMs once,
+    /// the wide one after that (L4, µs at 1, 8 and 32 streams of a frame: 28, 126 and 386 at 96
+    /// channels, where the two convs alone take 32, 162 and 679; 59, 171 and 589 at 192, where they
+    /// take 47, 187 and 600). With 54 rows of history the wide tile of 192 channels does not fit,
+    /// and the narrow one loses beyond that first round.
+    pub fn tile(&self, sms: u32, smem: u32) -> Option<&'static CodecUnitTile> {
+        let mut fit = CODEC_UNIT_TILES
+            .iter()
+            .filter(|t| t.channels == self.channels && self.smem(t) <= smem);
+        let narrow = fit.next()?;
+        if self.tiles(narrow) <= sms {
+            Some(narrow)
+        } else {
+            fit.next()
+        }
+    }
+}
+
+fn is_snake_beta(d: &DevInst64, x: u16, rows: u32, channels: u32) -> bool {
+    const NONE: u16 = TENSOR_NONE16;
+    d.op == DevOp::UnaryF32 as u16
+        && d.i == [rows, channels, 19, 0, 0, 0, 0, 0]
+        && d.t[..2] == [x, x]
+        && d.t[2] != NONE
+        && d.t[3..] == [NONE; 5]
+}
+
+/// Three consecutive ops as a [`StreamSnake`].
+pub fn stream_snake(ops: &[DevInst64]) -> Option<StreamSnake> {
+    const NONE: u16 = TENSOR_NONE16;
+    let [gather, store, snake] = ops else {
+        return None;
+    };
+    let [batch, history, rows, channels, ..] = gather.i;
+    let z = gather.t[0];
+    let window = batch.checked_mul(history.checked_add(rows)?)?;
+    let tail = DevOp::StreamTailF32 as u16;
+    let plain = [gather.op, store.op] == [tail; 2]
+        && gather.i[4..] == [channels, 0, channels, 0]
+        && store.i == [batch, history, rows, channels, channels, 0, 0, 1]
+        && store.fj == gather.fj
+        && gather.t[6..] == [NONE; 2]
+        && !gather.t[..6].contains(&NONE)
+        && !gather.t[1..6].contains(&z)
+        && store.t
+            == [
+                NONE,
+                z,
+                gather.t[2],
+                gather.t[3],
+                gather.t[4],
+                NONE,
+                NONE,
+                NONE,
+            ]
+        && is_snake_beta(snake, z, window, channels)
+        && channels % 4 == 0
+        && window.checked_mul(channels)? > 0;
+    plain.then_some(StreamSnake {
+        batch,
+        history,
+        rows,
+        channels,
+    })
+}
+
+/// Six consecutive ops as one residual unit of a stateful SnakeBeta decoder, which a
+/// [`CodecUnitTile`] computes with the same bits: a [`StreamSnake`] over `x`, a dilated conv that
+/// consumes its history, SnakeBeta, and a pointwise conv onto `x`. Nothing but the output and the
+/// state is written then: `unit.1` names the two values that are not.
+pub fn codec_unit(ops: &[DevInst64]) -> Option<(StreamSnake, [u16; 2])> {
+    const NONE: u16 = TENSOR_NONE16;
+    let (head, [conv, snake, point]) = ops.split_at_checked(3)? else {
+        return None;
+    };
+    let unit = stream_snake(head)?;
+    let StreamSnake {
+        batch,
+        history,
+        rows,
+        channels: ch,
+    } = unit;
+    let (z, c, out, reads) = (head[0].t[0], conv.t[0], point.t[0], &head[0].t[1..6]);
+    let [.., taps, _, dilation, _] = conv.i;
+    let conv1d = DevOp::Conv1dF32 as u16;
+    let plain = [conv.op, point.op] == [conv1d; 2]
+        && conv.i == [batch, history + rows, ch, ch, taps, 1, dilation, 1]
+        && taps.checked_sub(1)?.checked_mul(dilation)? == history
+        && conv.fj == [0, 0, PINNED | PHASE_MAJOR]
+        && conv.t[1] == z
+        && conv.t[4..] == [NONE; 4]
+        && is_snake_beta(snake, c, batch * rows, ch)
+        && point.i == [batch, rows, ch, ch, 1, 1, 1, 1]
+        && point.fj[..2] == [0, 0]
+        && point.fj[2] & !PHASE_MAJOR == PINNED
+        && point.t[1] == c
+        && point.t[4..] == [NONE, head[0].t[1], NONE, NONE]
+        && !conv.t[..4].contains(&NONE)
+        && !point.t[..4].contains(&NONE)
+        && z != c
+        && !reads.contains(&c)
+        && !reads.contains(&out);
+    plain.then_some((unit, [z, c]))
+}
+
+/// Whether `ops`, in order, never read the value `t` has before them: none names it, or the first
+/// that does writes all it goes on to hold.
+pub fn rewritten(t: u16, ops: &[DevInst64]) -> bool {
+    let writes = |d: &DevInst64| {
+        let is = |op: DevOp| d.op == op as u16;
+        is(DevOp::Conv1dF32)
+            || is(DevOp::ConvTranspose1dF32)
+            || is(DevOp::StreamTailF32) && d.i[7] == 0
+            // Bit 1 adds to what is there.
+            || is(DevOp::GatherRowsF32) && d.i[7] & 2 == 0
+    };
+    ops.iter()
+        .find(|d| d.t.contains(&t))
+        .is_none_or(|d| writes(d) && d.t[0] == t && !d.t[1..].contains(&t))
+}
+
 /// Conv1dF32 / ConvTranspose1dF32 flags (`j1`, wire `fj[2]`) assigned since layout 0.
 pub const CONV_FLAGS: u32 = 0xffe0_000c;
 /// AttentionF32 `i6` bits assigned since layout 0.
@@ -740,6 +1154,210 @@ mod tests {
             required_layout([inst(DevOp::LayerNormF32, 0, 2, 8)]),
             Some(2)
         );
+    }
+
+    fn conv(op: DevOp, i: [u32; 8], pads: u32, flags: u32) -> DevInst64 {
+        let mut d = DevInst64 {
+            op: op as u16,
+            i,
+            fj: [0, pads, flags],
+            ..Default::default()
+        };
+        d.t = [0, 1, 2, 3, TENSOR_NONE16, 4, TENSOR_NONE16, TENSOR_NONE16];
+        d
+    }
+
+    #[test]
+    fn gemm_convs_of_the_voxcpm2_decoder_take_their_direct_entry() {
+        let point = |b, rows, c| conv(DevOp::Conv1dF32, [b, rows, c, c, 1, 1, 1, 1], 0, 0x20_2000);
+        let up = |b, rows, cin, cout, k: u32, s: u32| {
+            let i = [b, rows, cin, cout, k, s, 0, 1];
+            conv(DevOp::ConvTranspose1dF32, i, s << 16 | s, 0x20_a000)
+        };
+        let node = |d: DevInst64| match speech_node(&d) {
+            Some(SpeechNode::GemmConv(c)) => (c.tile(58).entry, c.tiles(c.tile(58))),
+            other => panic!("{other:?}"),
+        };
+        // 16 streams x 192 rows fill the widest tile; one stream's do not.
+        let wide = "speech_conv_128x128x32x2";
+        assert_eq!(node(point(16, 192, 512)), (wide, 24 * 4));
+        assert_eq!(node(point(1, 192, 512)), ("speech_conv_64x32x32x3", 3 * 16));
+        // Five phases of 16 x 192 rows, the first input consumed by the causal trim.
+        assert_eq!(node(up(16, 193, 512, 256, 10, 5)), (wide, 5 * 24 * 2));
+        assert_eq!(
+            node(up(16, 3841, 64, 32, 4, 2)),
+            ("speech_conv_128x32x32x2", 960)
+        );
+        // FP32 on the interpreter, FP32 here: 32 channels; at most eight rows a phase.
+        let fp32 = |blocks| Some(SpeechNode::Fp32Conv { blocks });
+        assert_eq!(speech_node(&point(16, 7680, 32)), fp32(15360));
+        assert_eq!(speech_node(&up(2, 5, 2048, 1024, 16, 8)), fp32(1024));
+        assert!(matches!(
+            speech_node(&up(3, 5, 2048, 1024, 16, 8)),
+            Some(SpeechNode::GemmConv(_))
+        ));
+    }
+
+    #[test]
+    fn gemm_convs_of_the_qwen3_tts_decoder_fill_the_sms() {
+        let tile = |i: [u32; 8], flags| match speech_node(&conv(DevOp::Conv1dF32, i, 0, flags)) {
+            Some(SpeechNode::GemmConv(c)) => (c.tile(58).entry, c.tiles(c.tile(58))),
+            other => panic!("{other:?}"),
+        };
+        // One row of a transformer layer: 32 tiles of 16 outputs, not eight of 64.
+        assert_eq!(
+            tile([1, 1, 1024, 512, 1, 1, 1, 1], 0x20_2000),
+            ("speech_conv_16x16x128x3", 32)
+        );
+        // A dilated seven-tap conv of 32 streams: 1920 rows each after its 54 rows of history.
+        assert_eq!(
+            tile([32, 1974, 96, 96, 7, 1, 9, 1], 0x20_a000),
+            ("speech_conv_128x96x32x2", 480)
+        );
+        // Fewer rows than the taps span.
+        let short = conv(DevOp::Conv1dF32, [1, 54, 96, 96, 7, 1, 9, 1], 0, 0x20_a000);
+        assert_eq!(speech_node(&short), None);
+    }
+
+    /// The ops of residual unit `dil` over 32 streams of `rows` rows, as devgen emits them.
+    fn unit(batch: u32, rows: u32, ch: u32, dil: u32) -> Vec<DevInst64> {
+        const N: u16 = TENSOR_NONE16;
+        let l = 6 * dil;
+        let op = |op: DevOp, t: [u16; 8], i: [u32; 8], fj: [u32; 3]| DevInst64 {
+            op: op as u16,
+            t,
+            i,
+            fj,
+            ..Default::default()
+        };
+        let (z, x, c, out) = (0, 1, 2, 3);
+        let snake = |t, p, rows| {
+            let i = [rows, ch, 19, 0, 0, 0, 0, 0];
+            op(DevOp::UnaryF32, [t, t, p, N, N, N, N, N], i, [0; 3])
+        };
+        let tail = [0, 256, 0];
+        vec![
+            op(
+                DevOp::StreamTailF32,
+                [z, x, 20, 21, 22, 23, N, N],
+                [batch, l, rows, ch, ch, 0, ch, 0],
+                tail,
+            ),
+            op(
+                DevOp::StreamTailF32,
+                [N, z, 20, 21, 22, N, N, N],
+                [batch, l, rows, ch, ch, 0, 0, 1],
+                tail,
+            ),
+            snake(z, 10, batch * (l + rows)),
+            op(
+                DevOp::Conv1dF32,
+                [c, z, 11, 12, N, N, N, N],
+                [batch, l + rows, ch, ch, 7, 1, dil, 1],
+                [0, 0, 0x20_a000],
+            ),
+            snake(c, 13, batch * rows),
+            op(
+                DevOp::Conv1dF32,
+                [out, c, 14, 15, N, x, N, N],
+                [batch, rows, ch, ch, 1, 1, 1, 1],
+                [0, 0, 0x20_2000],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_codec_unit_takes_one_kernel_where_that_is_faster() {
+        let tile = |batch, rows, ch, dil| {
+            let (unit, unwritten) = codec_unit(&unit(batch, rows, ch, dil)).expect("a unit");
+            assert_eq!(unwritten, [0, 2]);
+            let tile = unit.tile(58, 99 << 10)?;
+            assert!(unit.smem(tile) <= 99 << 10);
+            Some((tile.entry, unit.tiles(tile)))
+        };
+        assert_eq!(tile(1, 1920, 96, 9), Some(("speech_codec_unit_96x64", 30)));
+        assert_eq!(
+            tile(32, 1920, 96, 9),
+            Some(("speech_codec_unit_96x128", 480))
+        );
+        assert_eq!(tile(1, 640, 192, 9), Some(("speech_codec_unit_192x32", 20)));
+        assert_eq!(
+            tile(32, 640, 192, 3),
+            Some(("speech_codec_unit_192x64", 320))
+        );
+        // The wide tile's window does not fit; no kernel has 384 channels.
+        assert_eq!(tile(32, 640, 192, 9), None);
+        assert_eq!(tile(32, 160, 384, 1), None);
+    }
+
+    #[test]
+    fn a_codec_unit_is_exactly_its_six_ops() {
+        let ops = unit(4, 640, 192, 3);
+        assert!(stream_snake(&ops[..3]).is_some());
+        assert!(codec_unit(&ops[..5]).is_none());
+        let broken = |at: usize, edit: fn(&mut DevInst64)| {
+            let mut ops = ops.clone();
+            edit(&mut ops[at]);
+            codec_unit(&ops).is_none()
+        };
+        // Written over its own input or state, which other tiles still read.
+        assert!(broken(5, |d| d.t[0] = 1));
+        assert!(broken(5, |d| d.t[0] = 20));
+        // Another residual, no residual, another state, another activation.
+        assert!(broken(5, |d| d.t[5] = 7));
+        assert!(broken(5, |d| d.t[5] = TENSOR_NONE16));
+        assert!(broken(1, |d| d.t[2] = 9));
+        assert!(broken(4, |d| d.i[2] = 12));
+        // Taps that do not consume the history; a conv that is not the pinned one.
+        assert!(broken(3, |d| d.i[6] = 2));
+        assert!(broken(3, |d| d.fj[2] |= 1 << 17));
+    }
+
+    #[test]
+    fn a_value_is_dead_when_it_is_written_before_it_is_read() {
+        let ops = unit(4, 640, 192, 3);
+        // The next unit gathers into `z` and convolves into `c`.
+        assert!(rewritten(0, &ops) && rewritten(2, &ops) && rewritten(99, &ops));
+        // `c` is read before the conv that writes it; `x` and the state are inputs.
+        assert!(!rewritten(2, &ops[4..]) && !rewritten(1, &ops) && !rewritten(20, &ops));
+        let gather = |flags| DevInst64 {
+            op: DevOp::GatherRowsF32 as u16,
+            t: [0, 1, 2, 3, 4, 5, 6, 7],
+            i: [1, 1, 1, 1, 1, 1, 1, flags],
+            ..Default::default()
+        };
+        assert!(rewritten(0, &[gather(0)]) && !rewritten(0, &[gather(2)]));
+    }
+
+    #[test]
+    fn conv_tiles_fit_an_ada_block() {
+        for t in &CONV_TILES {
+            assert!(t.smem() <= 99 << 10, "{}: {}", t.entry, t.smem());
+            assert_eq!((t.rows % 16, t.cols % 16, t.depth % 32), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn convs_that_are_no_plain_gemm_stay_on_the_interpreter() {
+        let i = [16, 192, 512, 512, 1, 1, 1, 1];
+        let is_node =
+            |i, pads, flags| speech_node(&conv(DevOp::Conv1dF32, i, pads, flags)).is_some();
+        assert!(is_node(i, 0, 0x20_2000));
+        // An output activation, padding, channel-major taps, odd channels.
+        assert!(!is_node(i, 0, 0x20_21c0));
+        assert!(!is_node(i, 1, 0x20_2000));
+        assert!(!is_node([16, 192, 512, 512, 3, 1, 1, 1], 0, 0x20_2000));
+        assert!(!is_node([16, 192, 512, 48, 1, 1, 1, 1], 0, 0x20_2000));
+        // A malformed stride.
+        let zero = [16, 5, 64, 64, 4, 0, 0, 1];
+        assert_eq!(
+            speech_node(&conv(DevOp::ConvTranspose1dF32, zero, 0, 0x20_a000)),
+            None
+        );
+        // Ragged lengths.
+        let mut d = conv(DevOp::Conv1dF32, i, 0, 0x20_2000);
+        d.t[6] = 5;
+        assert_eq!(speech_node(&d), None);
     }
 
     #[test]

@@ -856,16 +856,7 @@ fn program_for(
     let n_cu = prefix.model.n_cu;
     let half_min = if half_min > 0 {
         half_min
-    } else if hwspec::registry::ALL.iter().any(|g| {
-        matches!(g.arch, hwspec::Arch::AdaLovelace)
-            && (packet::devbuild::gpu_fingerprint(g.name) == prefix.model.target
-                || packet::devbuild::gpu_fingerprint(&g.name.to_ascii_lowercase())
-                    == prefix.model.target)
-    }) || hwspec::registry::ALIASES.iter().any(|(alias, canon)| {
-        packet::devbuild::gpu_fingerprint(alias) == prefix.model.target
-            && hwspec::registry::lookup(canon)
-                .is_some_and(|g| matches!(g.arch, hwspec::Arch::AdaLovelace))
-    }) {
+    } else if crate::pipeline::targets_ada(prefix.model.target) {
         4
     } else {
         16

@@ -216,6 +216,10 @@ pub trait PacketSpeech: Send + Sync {
     fn is_dead(&self) -> bool;
     fn clone_input(&self) -> Option<(u32, usize)>;
     fn segment_chars(&self) -> usize;
+    /// Whether `text` and what conditions it fit one prompt. A segment that does not is split.
+    fn fits(&self, _text: &str, _checked: &Checked, _reference: Option<&[f32]>) -> bool {
+        true
+    }
     fn synthesize(
         &self,
         text: String,
@@ -223,6 +227,28 @@ pub trait PacketSpeech: Send + Sync {
         reference: Option<&[f32]>,
         seed: u64,
     ) -> Result<SpeechChunks, String>;
+    /// Count launches and admission into the model's serve metrics.
+    fn observe(&self, _metrics: &Arc<crate::obs::Metrics>) {}
+}
+
+/// `text` as sentence segments of at most `max` characters, those that do not fit split further.
+fn fitting_segments(text: &str, max: usize, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut todo = super::segments(text, max);
+    todo.reverse();
+    let mut out = Vec::new();
+    while let Some(segment) = todo.pop() {
+        let chars = segment.chars().count();
+        if chars < 2 || fits(segment) {
+            out.push(segment.to_owned());
+        } else {
+            todo.extend(
+                super::segments(segment, chars.div_ceil(2))
+                    .into_iter()
+                    .rev(),
+            );
+        }
+    }
+    out
 }
 
 pub fn host_packet_model(
@@ -238,6 +264,7 @@ pub fn host_packet_model(
     {
         return Err(format!("model {name:?} is already registered"));
     }
+    engine.observe(&state.model_metrics(&name));
     packets.insert(name, engine);
     Ok(())
 }
@@ -280,10 +307,9 @@ async fn speech_on_packet(
         (Some(_), None) => return bad("this speech packet has no reference encoder", "ref_audio"),
         (None, _) => None,
     };
-    let segs: Vec<String> = super::segments(&req.input, engine.segment_chars())
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let segs = fitting_segments(&req.input, engine.segment_chars(), |text| {
+        engine.fits(text, &checked, ref_pcm.as_deref())
+    });
     let sr = engine.spec().sample_rate;
     let submit = move |k: usize, text: String| {
         engine.synthesize(
@@ -3974,6 +4000,19 @@ mod tests {
         axum::serve(listener, crate::serve::app(state))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn a_segment_too_big_for_its_prompt_is_split_at_a_sentence() {
+        let text = "One two three. Four five six. Seven eight nine. Ten eleven twelve.";
+        let whole = super::fitting_segments(text, 400, |_| true);
+        assert_eq!(whole, [text]);
+        let parts = super::fitting_segments(text, 400, |s| s.len() <= 40);
+        assert!(parts.len() > 1 && parts.iter().all(|s| s.len() <= 40 && s.ends_with('.')));
+        let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(words(&parts.join(" ")), words(text));
+        // Nothing ever fits: it ends, and the engine says why.
+        assert!(!super::fitting_segments("Hello there.", 400, |_| false).is_empty());
     }
 
     #[test]

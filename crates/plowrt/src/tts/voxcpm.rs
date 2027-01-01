@@ -8,16 +8,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use plow_asset::packet_pipeline::PacketPipeline;
 
 use super::api::SpeechSpec;
+use super::voice_prefix::{Clip, VoicePrefixes};
 use crate::exec::packet_runtime::{
     load_packet_runtime_on, PacketAsset, PacketData, PacketRuntime, PacketTensor, PacketWrite,
 };
+use crate::obs::{bucket::Family, Metrics};
+use crate::sched::playback::{gathers_burst, PlaybackLoad, StepPacer};
+use crate::sched::rungs::{admit, DecodeRungs, RungPolicy};
 use crate::{Result, RuntimeError};
 
 pub const PACKET: &str = "voxcpm2.pkt";
@@ -46,7 +50,11 @@ pub struct VoxCpmEngine {
     pub spec: SpeechSpec,
     dir: PathBuf,
     tx: mpsc::Sender<Job>,
+    queued: Arc<AtomicUsize>,
+    max_queued: usize,
     dead: Arc<AtomicBool>,
+    /// Where the worker counts, once the engine serves a model.
+    metrics: Arc<OnceLock<Arc<Metrics>>>,
     #[cfg(feature = "hf-tokenizer")]
     tokenizer: Arc<tokenizers::Tokenizer>,
     audio_start_token: u32,
@@ -62,7 +70,9 @@ pub struct VoxCpmEngine {
 
 struct Job {
     tokens: Vec<u32>,
-    ref_pcm: Option<Vec<f32>>,
+    clip: Option<Clip>,
+    /// The clip's latents, once [`Clips`] has them.
+    latents: Option<Arc<Vec<u8>>>,
     /// True when `ref_text` was provided (continuation cloning); false for controllable cloning.
     continuation: bool,
     cfg_value: f32,
@@ -70,7 +80,157 @@ struct Job {
     seed: u64,
     min_len: usize,
     max_len: usize,
+    submitted: Instant,
+    _ticket: QueueTicket,
     out: tokio::sync::mpsc::UnboundedSender<std::result::Result<Vec<f32>, String>>,
+}
+
+impl Job {
+    /// The reference clip whose prompt rows other requests can reuse: with a transcript the text
+    /// comes first, and nothing before the audio depends on the voice alone.
+    fn voice(&self) -> Option<&Clip> {
+        self.clip.as_ref().filter(|_| !self.continuation)
+    }
+
+    /// Whether it can join a packed text prefill.
+    fn packable(&self, voices: &VoicePrefixes) -> bool {
+        self.clip.is_none() || self.voice().is_some_and(|v| voices.contains(v))
+    }
+}
+
+/// Reference clips on their way into prompts. The encoder streams in one slot, so one clip at a
+/// time, and between steps, a few patches at once: a clip takes the GPU for 6 % of its length on an
+/// L4, and in one go every playing stream would wait for it.
+#[derive(Default)]
+struct Clips {
+    waiting: VecDeque<Job>,
+    /// The first waiting job's latents so far; the encoder's state belongs to them.
+    partial: Vec<u8>,
+    /// The latents of recent clips, most recently used last.
+    recent: Vec<([u8; 32], Arc<Vec<u8>>)>,
+}
+
+impl Clips {
+    const RECENT: usize = 8;
+
+    fn recall(&mut self, clip: &Clip) -> Option<Arc<Vec<u8>>> {
+        let i = self.recent.iter().position(|(key, _)| *key == clip.key)?;
+        let hit = self.recent.remove(i);
+        let latents = Arc::clone(&hit.1);
+        self.recent.push(hit);
+        Some(latents)
+    }
+
+    fn keep(&mut self, clip: [u8; 32], latents: Vec<u8>) -> Arc<Vec<u8>> {
+        if self.recent.len() >= Self::RECENT {
+            self.recent.remove(0);
+        }
+        let latents = Arc::new(latents);
+        self.recent.push((clip, Arc::clone(&latents)));
+        latents
+    }
+
+    /// Takes the requests whose clip has yet to be encoded out of `pending`.
+    fn take(&mut self, pending: &mut VecDeque<Job>, voices: &VoicePrefixes) {
+        let mut i = 0;
+        while i < pending.len() {
+            let job = &mut pending[i];
+            if let (None, Some(clip)) = (&job.latents, &job.clip) {
+                let held = job.voice().is_some_and(|v| voices.contains(v));
+                if !held {
+                    let Some(latents) = self.recall(clip) else {
+                        self.waiting.extend(pending.remove(i));
+                        continue;
+                    };
+                    job.latents = Some(latents);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// The latents of a request that left [`Self::take`] with its voice held, and lost it since.
+    fn encode_whole(
+        &mut self,
+        vae_rt: &mut dyn PacketRuntime,
+        vae: &VaeHandles,
+        clip: &Clip,
+        feat_dim: usize,
+    ) -> Result<Arc<Vec<u8>>> {
+        if let Some(latents) = self.recall(clip) {
+            return Ok(latents);
+        }
+        // The waiting clip starts over: this one takes the encoder's state.
+        self.partial.clear();
+        let mut latents = Vec::new();
+        while !encode_patch(vae_rt, vae, &clip.pcm, feat_dim, &mut latents)? {}
+        Ok(self.keep(clip.key, latents))
+    }
+
+    /// Encodes for about `budget`, one patch at least, and gives the requests whose clip is done
+    /// back to the head of `pending`.
+    fn run(
+        &mut self,
+        vae_rt: &mut dyn PacketRuntime,
+        vae: &VaeHandles,
+        feat_dim: usize,
+        budget: Duration,
+        pending: &mut VecDeque<Job>,
+    ) {
+        let start = Instant::now();
+        while let Some(job) = self.waiting.front() {
+            if job.out.is_closed() {
+                self.waiting.pop_front();
+                self.partial.clear();
+                continue;
+            }
+            let clip = job.clip.as_ref().expect("only jobs with a clip wait");
+            match encode_patch(vae_rt, vae, &clip.pcm, feat_dim, &mut self.partial) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let key = clip.key;
+                    let latents = std::mem::take(&mut self.partial);
+                    let latents = self.keep(key, latents);
+                    // Others may have asked for the same clip meanwhile.
+                    for at in (0..self.waiting.len()).rev() {
+                        if self.waiting[at].clip.as_ref().is_some_and(|c| c.key == key) {
+                            if let Some(mut job) = self.waiting.remove(at) {
+                                job.latents = Some(Arc::clone(&latents));
+                                pending.push_front(job);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = job.out.send(Err(e.to_string()));
+                    self.waiting.pop_front();
+                    self.partial.clear();
+                }
+            }
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+    }
+}
+
+/// Requests that may wait per stream of the widest step, unless `PLOW_MAX_QUEUED_REQUESTS` says.
+const QUEUED_PER_STREAM: usize = 4;
+
+/// A place in the queue, given back when its request's prefill is done (or it is dropped).
+struct QueueTicket(Arc<AtomicUsize>);
+
+impl QueueTicket {
+    fn take(queued: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let ticket = Self(Arc::clone(queued));
+        (queued.fetch_add(1, Ordering::Relaxed) < limit).then_some(ticket)
+    }
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct DynStepHandles {
@@ -258,6 +418,10 @@ struct LmHandles {
     prefill_text: Vec<(usize, usize)>, // (cap, prog_idx) sorted asc
     prefill_packed: Vec<(usize, usize)>, // (cap, prog_idx) sorted asc
     steps: Vec<(usize, usize)>,        // (batch, prog_idx) sorted asc
+    /// `(batch, step_audio, step_tail)`: the fused step in two launches, audio first.
+    split_steps: Vec<(usize, usize, usize)>,
+    /// `(batch, rows, program)` sorted: the step tail with a packed text prefill in the same pass.
+    ride_tails: Vec<(usize, usize, usize)>,
     max_slots: usize,
     scratch_slot: Option<u32>,
     max_step_batch: usize,
@@ -303,12 +467,27 @@ struct ActiveSlot {
     cfg_value: f32,
     inference_timesteps: usize,
     rng: u64,
+    submitted: Instant,
+    /// When its prefill started and ended.
+    prefill: (Instant, Instant),
     first_chunk_at: Option<Instant>,
     chunks_emitted: u32,
     lm_hidden: Vec<u8>,  // [hidden_size * 2] BF16 bytes
     res_hidden: Vec<u8>, // [hidden_size * 2] BF16 bytes
     cond: Vec<u8>,       // [patch_size * feat_dim * 2] BF16 bytes
     out: tokio::sync::mpsc::UnboundedSender<std::result::Result<Vec<f32>, String>>,
+}
+
+/// Streams per AudioVAE decode. On an L4 a decode of 16 takes 7.4 ms and one of 32 16.9 ms: past 16
+/// its 48 kHz activations leave the 48 MiB L2. A group's audio also leaves before the next one runs.
+const VAE_MAX_BATCH: usize = 16;
+
+impl ActiveSlot {
+    /// Audio sent beyond what has played since the first chunk; `None` before it.
+    fn runway_ms(&self, now: Instant, chunk_ms: f64) -> Option<f64> {
+        let elapsed = now.duration_since(self.first_chunk_at?).as_secs_f64() * 1000.0;
+        Some(self.chunks_emitted as f64 * chunk_ms - elapsed)
+    }
 }
 
 struct PrefillStage {
@@ -336,288 +515,6 @@ impl PrefillStage {
             all_lm: vec![0u8; max_reqs * lm_bytes],
             all_res: vec![0u8; max_reqs * lm_bytes],
         }
-    }
-}
-
-/// Auto-measured real-time burst pacer for VoxCPM2 continuous batching.
-///
-/// Tracks per-rung step latency and packed-prefill latency online so admission adapts to any GPU
-/// without hardcoded hardware limits:
-/// - Scales smoothly up the step ladder while `step_ms <= chunk_ms` (faster than real time).
-/// - Interleaves at most one packed prefill wave per decode step, sized to active playback runway
-///   so incoming bursts do not stall playing callers.
-/// - Absorbs short burst peaks above the real-time rung when playing streams have banked playback
-///   buffer, then cools back down the ladder automatically as active streams retire.
-struct StepPacer {
-    chunk_ms: f64,
-    realtime: bool,
-    step_rungs: Vec<usize>,
-    step_ema_ms: Vec<Option<f64>>,
-    step_samples: Vec<u32>,
-    pf_rungs: Vec<usize>,
-    pf_ema_ms: Vec<Option<f64>>,
-    single_pf_ema_ms: Option<f64>,
-    defer_steps: u32,
-}
-
-impl StepPacer {
-    const EMA_ALPHA: f64 = 0.25;
-    const MIN_RUNG_SAMPLES: u32 = 2;
-    const PREFILL_GUARD_MS: f64 = 0.0;
-    const PEAK_RUNWAY_GUARD_MS: f64 = 140.0;
-    const PEAK_DEFICIT_HORIZON: f64 = 6.0;
-
-    fn new(chunk_ms: f64, realtime: bool, step_rungs: Vec<usize>, pf_rungs: Vec<usize>) -> Self {
-        let ns = step_rungs.len();
-        let np = pf_rungs.len();
-        Self {
-            chunk_ms,
-            realtime,
-            step_rungs,
-            step_ema_ms: vec![None; ns],
-            step_samples: vec![0; ns],
-            pf_rungs,
-            pf_ema_ms: vec![None; np],
-            single_pf_ema_ms: None,
-            defer_steps: 0,
-        }
-    }
-
-    fn record_step(&mut self, b_cap: usize, ms: f64) {
-        if let Some(i) = self.step_rungs.iter().position(|&c| c == b_cap) {
-            self.step_ema_ms[i] = Some(match self.step_ema_ms[i] {
-                Some(prev) => (1.0 - Self::EMA_ALPHA) * prev + Self::EMA_ALPHA * ms,
-                None => ms,
-            });
-            self.step_samples[i] = self.step_samples[i].saturating_add(1);
-        }
-    }
-
-    fn record_packed_prefill(&mut self, t_cap: usize, ms: f64) {
-        if let Some(i) = self.pf_rungs.iter().position(|&c| c == t_cap) {
-            self.pf_ema_ms[i] = Some(match self.pf_ema_ms[i] {
-                Some(prev) => (1.0 - Self::EMA_ALPHA) * prev + Self::EMA_ALPHA * ms,
-                None => ms,
-            });
-        }
-    }
-
-    fn record_single_prefill(&mut self, ms: f64) {
-        self.single_pf_ema_ms = Some(match self.single_pf_ema_ms {
-            Some(prev) => (1.0 - Self::EMA_ALPHA) * prev + Self::EMA_ALPHA * ms,
-            None => ms,
-        });
-    }
-
-    fn rung_index(&self, batch: usize) -> Option<usize> {
-        self.step_rungs.iter().position(|&c| c >= batch)
-    }
-
-    fn predict_step_ms(&self, batch: usize) -> Option<f64> {
-        let idx = self.rung_index(batch)?;
-        if let Some(ms) = self.step_ema_ms[idx] {
-            if self.step_samples[idx] >= Self::MIN_RUNG_SAMPLES {
-                return Some(ms);
-            }
-        }
-        // Extrapolate conservatively from the two widest measured rungs below `idx`, or return
-        // `None` if not enough rungs are measured yet so the engine explores smoothly upward.
-        let mut measured: Vec<(f64, f64)> = self
-            .step_rungs
-            .iter()
-            .zip(self.step_ema_ms.iter())
-            .zip(self.step_samples.iter())
-            .filter_map(|((&cap, &ema), &n)| {
-                (n >= Self::MIN_RUNG_SAMPLES)
-                    .then(|| ema.map(|m| (cap as f64, m)))
-                    .flatten()
-            })
-            .collect();
-        if measured.len() < 2 {
-            return measured.last().map(|&(_, m)| m);
-        }
-        let (x2, y2) = measured.pop().unwrap();
-        let (x1, y1) = measured.pop().unwrap();
-        let slope = if x2 > x1 {
-            ((y2 - y1) / (x2 - x1)).max(0.0)
-        } else {
-            0.0
-        };
-        let cap = self.step_rungs[idx] as f64;
-        Some((y2 + slope * (cap - x2)).max(y2))
-    }
-
-    fn est_packed_pf_ms(&self, t_cap: usize) -> f64 {
-        if let Some(i) = self.pf_rungs.iter().position(|&c| c == t_cap) {
-            if let Some(ms) = self.pf_ema_ms[i] {
-                return ms;
-            }
-        }
-        // Calibrated BF16 Ada prior (12 ms fixed + 0.08 ms/token: t64=17ms, t256=32ms, t512=53ms, t1024=94ms).
-        12.0 + (t_cap as f64) * 0.08
-    }
-
-    fn est_single_pf_ms(&self, tokens: usize) -> f64 {
-        self.single_pf_ema_ms
-            .unwrap_or_else(|| (tokens.max(32) as f64 * 0.25).min(60.0))
-    }
-
-    /// Decide `(max_admit_reqs, max_packed_toks)` for this tick before the next decode step.
-    /// Returns `(0, 0)` when active streams need a decode step first to protect playback runway.
-    fn plan_admission(
-        &mut self,
-        active_len: usize,
-        min_runway_ms: Option<f64>,
-        max_step_batch: usize,
-        free_slots: usize,
-        head_tokens: usize,
-        has_packed: bool,
-    ) -> (usize, usize) {
-        if free_slots == 0 || active_len >= max_step_batch {
-            self.defer_steps = 0;
-            return (0, 0);
-        }
-        let max_pk_cap = self.pf_rungs.last().copied().unwrap_or(512);
-        // Cold start / completely idle: admit immediately with zero extra latency.
-        // Cap first burst wave to 512 tokens so wave 1 gets its first audio chunk promptly.
-        if active_len == 0 {
-            self.defer_steps = 0;
-            let init_tok_cap = self
-                .pf_rungs
-                .iter()
-                .copied()
-                .filter(|&c| c <= 512)
-                .last()
-                .unwrap_or(max_pk_cap);
-            return (free_slots.min(max_step_batch), init_tok_cap);
-        }
-
-        // Non-realtime (max-throughput) mode: fill up to `max_step_batch` without playback-runway
-        // deferral, using the largest packed prefill rung to amortize prefill overhead.
-        if !self.realtime {
-            self.defer_steps = 0;
-            let room = max_step_batch.saturating_sub(active_len).min(free_slots);
-            return (room, max_pk_cap);
-        }
-
-        // Compute target batch ceiling from measured step latency vs real-time budget.
-        // Require a small positive runway margin (5% of chunk_ms = 8 ms for 160 ms patches) so
-        // real-time rungs actively bank playback buffer rather than drifting into stalls under TDP.
-        let rt_ceil_ms = self.chunk_ms * 0.95;
-        let target_b = {
-            let widest_measured_idx = self
-                .step_samples
-                .iter()
-                .rposition(|&n| n >= Self::MIN_RUNG_SAMPLES);
-            let mut best = self
-                .rung_index(active_len)
-                .map(|i| self.step_rungs[i])
-                .unwrap_or(active_len)
-                .min(max_step_batch);
-            for (idx, &cap) in self.step_rungs.iter().enumerate() {
-                if cap > max_step_batch {
-                    break;
-                }
-                if cap <= best {
-                    continue;
-                }
-                // Allow stepping at most one rung past the widest measured rung for smooth exploration.
-                let is_next_explore = widest_measured_idx.is_none_or(|w| idx <= w + 1);
-                let best_tput = self
-                    .predict_step_ms(best)
-                    .filter(|&m| m > 0.0)
-                    .map(|m| best as f64 / m);
-                let worth_deficit = |ms: f64| -> bool {
-                    let deficit = ms - self.chunk_ms;
-                    let runway_ok = min_runway_ms.is_some_and(|r| {
-                        r >= Self::PEAK_RUNWAY_GUARD_MS + deficit * Self::PEAK_DEFICIT_HORIZON
-                    });
-                    // Only spend banked playback runway on a deficit rung if it materially beats
-                    // the real-time rung's aggregate throughput (avoids wave-quantization dips).
-                    let tput_ok = best_tput.is_none_or(|bt| (cap as f64 / ms) >= bt * 1.05);
-                    runway_ok && tput_ok
-                };
-                match self.step_ema_ms[idx]
-                    .filter(|_| self.step_samples[idx] >= Self::MIN_RUNG_SAMPLES)
-                {
-                    Some(ms) if ms <= rt_ceil_ms => best = cap,
-                    Some(ms) => {
-                        if worth_deficit(ms) {
-                            best = cap;
-                        }
-                    }
-                    None if is_next_explore => {
-                        let pred = self.predict_step_ms(cap).unwrap_or(0.0);
-                        if pred <= rt_ceil_ms {
-                            best = cap;
-                        } else if worth_deficit(pred) {
-                            best = cap;
-                        } else {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            best
-        };
-
-        let room = target_b.saturating_sub(active_len).min(free_slots);
-        if room == 0 {
-            self.defer_steps = 0;
-            return (0, 0);
-        }
-
-        // If no active stream has emitted audio yet, admit one wave up to 512 tokens.
-        let Some(runway_ms) = min_runway_ms else {
-            self.defer_steps = 0;
-            let cap = self
-                .pf_rungs
-                .iter()
-                .copied()
-                .filter(|&c| c <= 512)
-                .last()
-                .unwrap_or(max_pk_cap);
-            return (room, cap);
-        };
-
-        let next_step_ms = self
-            .predict_step_ms(target_b)
-            .unwrap_or(self.chunk_ms * 0.5);
-        let pf_budget_ms = runway_ms - next_step_ms - Self::PREFILL_GUARD_MS;
-
-        if has_packed {
-            if let Some(cap) = self
-                .pf_rungs
-                .iter()
-                .copied()
-                .filter(|&c| c >= head_tokens && self.est_packed_pf_ms(c) <= pf_budget_ms)
-                .last()
-            {
-                self.defer_steps = 0;
-                return (room, cap);
-            }
-        } else if self.est_single_pf_ms(head_tokens) <= pf_budget_ms {
-            self.defer_steps = 0;
-            return (1, head_tokens);
-        }
-
-        // Playing streams have tight runway right now: run a decode step first to bank more
-        // audio, unless admission has already deferred 2 steps while still within real-time.
-        self.defer_steps = self.defer_steps.saturating_add(1);
-        if self.defer_steps >= 2 && next_step_ms <= rt_ceil_ms {
-            self.defer_steps = 0;
-            let fallback_cap = self
-                .pf_rungs
-                .iter()
-                .copied()
-                .filter(|&c| c <= 512)
-                .last()
-                .unwrap_or(max_pk_cap)
-                .max(head_tokens);
-            return (room, fallback_cap);
-        }
-        (0, 0)
     }
 }
 
@@ -734,6 +631,15 @@ fn patch_limit(text_len: usize, min_len: usize, max_len: usize, available: usize
     (text_len * 6 + 10).max(min_len).min(max_len).min(available)
 }
 
+struct Prompt {
+    tokens: Vec<u32>,
+    target_text_len: usize,
+    /// Speaks on from the clip, whose transcript leads `tokens`.
+    continuation: bool,
+    /// KV rows, the clip's included.
+    rows: usize,
+}
+
 impl super::serving::PacketSpeech for VoxCpmEngine {
     fn spec(&self) -> &SpeechSpec {
         &self.spec
@@ -749,6 +655,16 @@ impl super::serving::PacketSpeech for VoxCpmEngine {
 
     fn segment_chars(&self) -> usize {
         400
+    }
+
+    fn fits(&self, text: &str, checked: &super::api::Checked, reference: Option<&[f32]>) -> bool {
+        self.prompt(
+            text,
+            checked.instructions.as_deref(),
+            reference.map(<[f32]>::len),
+            checked.ref_text.as_deref(),
+        )
+        .is_ok()
     }
 
     fn synthesize(
@@ -770,6 +686,10 @@ impl super::serving::PacketSpeech for VoxCpmEngine {
             min_len: sampling.min_tokens.unwrap_or_default(),
             max_len: sampling.max_tokens.unwrap_or(self.spec.max_tokens),
         })
+    }
+
+    fn observe(&self, metrics: &Arc<Metrics>) {
+        let _ = self.metrics.set(Arc::clone(metrics));
     }
 }
 
@@ -831,9 +751,26 @@ impl VoxCpmEngine {
         let prefill_packed = parse_rungs(&lm_pipe.programs, "prefill_text.packed.t", "");
         let prefill_full = parse_rungs(&lm_pipe.programs, "prefill.t", "");
         let lm_steps = parse_rungs(&lm_pipe.programs, "step.b", "");
+        let widest_step = lm_steps.last().map_or(1, |&(cap, _)| cap);
         let lm_heads = parse_rungs(&lm_pipe.programs, "step_head.b", "");
         let lm_dit_steps = parse_rungs(&lm_pipe.programs, "dit_step.b", "");
         let lm_tails = parse_rungs(&lm_pipe.programs, "step_tail.b", "");
+        let mut ride_tails: Vec<(usize, usize, usize)> = lm_pipe
+            .programs
+            .iter()
+            .filter_map(|(name, &program)| {
+                let (batch, rows) = name.strip_prefix("step_tail_ride.b")?.split_once(".r")?;
+                Some((batch.parse().ok()?, rows.parse().ok()?, program as usize))
+            })
+            .collect();
+        ride_tails.sort_unstable();
+        let split_steps: Vec<_> = parse_rungs(&lm_pipe.programs, "step_audio.b", "")
+            .into_iter()
+            .filter_map(|(cap, audio)| {
+                let &(_, tail) = lm_tails.iter().find(|&&(c, _)| c == cap)?;
+                Some((cap, audio, tail))
+            })
+            .collect();
         let vae_steps = parse_rungs(&vae_pipe.programs, "step.b", &format!(".f{patch_size}"));
         let enc_prog = vae_pipe
             .programs
@@ -908,13 +845,15 @@ impl VoxCpmEngine {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let dead = Arc::new(AtomicBool::new(false));
         let dead_w = Arc::clone(&dead);
+        let metrics = Arc::<OnceLock<Arc<Metrics>>>::default();
+        let metrics_w = Arc::clone(&metrics);
         let packet = packet.to_path_buf();
         let vae_path_w = vae_path.clone();
 
         std::thread::Builder::new()
             .name(format!("voxcpm-gpu{device}"))
             .spawn(move || {
-                let init = (|| -> Result<(Box<dyn PacketRuntime>, LmHandles, Box<dyn PacketRuntime>, VaeHandles)> {
+                let init = (|| -> Result<(Box<dyn PacketRuntime>, LmHandles, Box<dyn PacketRuntime>, VaeHandles, Vec<(usize, f64)>)> {
                     let mut lm_rt = load_packet_runtime_on(&packet, "cuda", device)?.runtime;
                     if let Some(scratch) = scratch_slot {
                         lm_rt.configure_slot_caches(max_slots as u32, scratch)?;
@@ -981,6 +920,8 @@ impl VoxCpmEngine {
                         prefill_text,
                         prefill_packed,
                         steps: lm_steps,
+                        split_steps,
+                        ride_tails,
                         max_slots,
                         scratch_slot,
                         max_step_batch,
@@ -1039,10 +980,36 @@ impl VoxCpmEngine {
                         frame_samples: require_param(&vae_pipe, "audio.frame_samples")? as usize,
                         patch_size,
                     };
-                    Ok((lm_rt, lm_h, vae_rt, vae_h))
+                    // Every rung's launch graph now, not under the first request that needs it: a
+                    // step rung of the library route holds ~800 launches.
+                    let t_graphs = Instant::now();
+                    let split = lm_h.split_steps.iter().flat_map(|&(_, a, t)| [a, t]);
+                    let fused = lm_h.steps.iter().map(|&(_, p)| p);
+                    let steps: Vec<usize> = if lm_h.split_steps.is_empty() {
+                        fused.collect()
+                    } else {
+                        split.collect()
+                    };
+                    let prefill = lm_h.prefill_text.iter().chain(&lm_h.prefill_packed);
+                    let rides = lm_h.ride_tails.iter().map(|&(.., p)| p);
+                    for program in steps
+                        .into_iter()
+                        .chain(prefill.map(|&(_, p)| p))
+                        .chain(rides)
+                    {
+                        lm_rt.prepare(program)?;
+                    }
+                    for &(_, program) in vae_h.steps.iter().filter(|s| s.0 <= VAE_MAX_BATCH) {
+                        vae_rt.prepare(program)?;
+                    }
+                    tracing::info!(ms = t_graphs.elapsed().as_millis() as u64, "voxcpm launch graphs captured");
+                    let t_rungs = Instant::now();
+                    let rung_ms = measure_rungs(lm_rt.as_mut(), &lm_h, vae_rt.as_mut(), &vae_h)?;
+                    tracing::info!(ms = t_rungs.elapsed().as_millis() as u64, ?rung_ms, "voxcpm step rungs measured");
+                    Ok((lm_rt, lm_h, vae_rt, vae_h, rung_ms))
                 })();
 
-                let (mut lm_rt, lm_h, mut vae_rt, vae_h) = match init {
+                let (mut lm_rt, lm_h, mut vae_rt, vae_h, rung_ms) = match init {
                     Ok(v) => {
                         let _ = ready_tx.send(Ok(()));
                         v
@@ -1054,7 +1021,16 @@ impl VoxCpmEngine {
                     }
                 };
 
-                worker_loop(lm_rt.as_mut(), &lm_h, vae_rt.as_mut(), &vae_h, rx, &dead_w);
+                worker_loop(
+                    lm_rt.as_mut(),
+                    &lm_h,
+                    vae_rt.as_mut(),
+                    &vae_h,
+                    rx,
+                    &dead_w,
+                    &rung_ms,
+                    &metrics_w,
+                );
             })
             .map_err(|e| RuntimeError::Msg(format!("voxcpm worker spawn failed: {e}")))?;
 
@@ -1095,7 +1071,13 @@ impl VoxCpmEngine {
             spec,
             dir: dir.to_path_buf(),
             tx,
+            queued: Default::default(),
+            max_queued: crate::config::RuntimeConfig::get()
+                .serve_max_queued_requests
+                .filter(|&n| n > 0)
+                .unwrap_or(QUEUED_PER_STREAM * widest_step),
             dead,
+            metrics,
             #[cfg(feature = "hf-tokenizer")]
             tokenizer,
             audio_start_token,
@@ -1112,7 +1094,50 @@ impl VoxCpmEngine {
             .spec
             .bind_voices(dir, engine.clone_input())
             .map_err(RuntimeError::Msg)?;
+        engine.warm_voices();
         Ok(engine)
+    }
+
+    /// Speaks one patch in every preset voice, which leaves its prompt state in the voice cache:
+    /// encoding a reference clip takes the worker ~10 ms per 160 ms of it, too long to spend under
+    /// a caller (or beside live streams). A voice with a transcript has no cacheable prefix.
+    fn warm_voices(&self) {
+        let start = Instant::now();
+        let mut warmed = 0usize;
+        for (id, preset) in &self.spec.presets {
+            if preset.transcript.is_some() || !self.spec.voices.contains(id) {
+                continue;
+            }
+            let spoken = self
+                .submit(VoxCpmRequest {
+                    text: "Hello.".into(),
+                    instructions: None,
+                    ref_pcm: Some(preset.pcm.clone()),
+                    ref_text: None,
+                    cfg_value: self.default_cfg,
+                    inference_timesteps: self.default_steps,
+                    seed: 0,
+                    min_len: 0,
+                    max_len: 1,
+                })
+                .and_then(|mut chunks| loop {
+                    use tokio::sync::mpsc::error::TryRecvError;
+                    // Polled: the caller may be inside an async context, where blocking panics.
+                    match chunks.try_recv() {
+                        Ok(chunk) => drop(chunk?),
+                        Err(TryRecvError::Disconnected) => break Ok(()),
+                        Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                });
+            match spoken {
+                Ok(()) => warmed += 1,
+                Err(error) => tracing::warn!(voice = %id, %error, "voxcpm2 voice not prepared"),
+            }
+        }
+        if warmed > 0 {
+            let ms = start.elapsed().as_millis() as u64;
+            tracing::info!(voices = warmed, ms, "voxcpm2 preset voices prepared");
+        }
     }
 
     /// Reference clip sample rate and maximum sample count (30 s @ 16 kHz) when voice cloning is available.
@@ -1167,39 +1192,31 @@ impl VoxCpmEngine {
         }
     }
 
-    /// Submit one text utterance (with optional Voice Design `instructions` and/or Voice Cloning
-    /// `ref_pcm` + optional `ref_text`) and receive 48 kHz mono f32 PCM chunks (160 ms each).
-    pub fn submit(
+    /// The prompt of one utterance, or why it does not fit the packet's prefill programs.
+    fn prompt(
         &self,
-        req: VoxCpmRequest,
-    ) -> std::result::Result<
-        tokio::sync::mpsc::UnboundedReceiver<std::result::Result<Vec<f32>, String>>,
-        String,
-    > {
-        if self.is_dead() {
-            return Err("voxcpm2 engine stopped".into());
-        }
+        text: &str,
+        instructions: Option<&str>,
+        clip_samples: Option<usize>,
+        ref_text: Option<&str>,
+    ) -> std::result::Result<Prompt, String> {
         // Official VoxCPM2 Voice Design format: "(style description)target text".
-        let target_text = match req.instructions.as_deref().map(str::trim) {
-            Some(inst) if !inst.is_empty() => format!("({inst}){}", req.text),
-            _ => req.text,
+        let target_text = match instructions.map(str::trim) {
+            Some(inst) if !inst.is_empty() => format!("({inst}){text}"),
+            _ => text.to_owned(),
         };
         let target_tokens = self.tokenize(&target_text).map_err(|e| e.to_string())?;
         let target_text_len = target_tokens.len().saturating_sub(1).max(1);
-        let continuation = req.ref_pcm.is_some()
-            && req
-                .ref_text
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty());
+        let continuation = clip_samples.is_some() && ref_text.is_some_and(|t| !t.trim().is_empty());
         let tokens = if continuation {
-            let full = format!("{}{target_text}", req.ref_text.as_deref().unwrap_or(""));
+            let full = format!("{}{target_text}", ref_text.unwrap_or(""));
             self.tokenize(&full).map_err(|e| e.to_string())?
         } else {
             target_tokens
         };
-        let prefill = if let Some(ref pcm) = req.ref_pcm {
+        let rows = if let Some(samples) = clip_samples {
             let patch_samples = self.patch_size * self.enc_frame_samples;
-            let n_patches = pcm.len().div_ceil(patch_samples).max(1);
+            let n_patches = samples.div_ceil(patch_samples).max(1);
             let total_pf = tokens.len() + n_patches + if continuation { 0 } else { 2 };
             if total_pf > self.max_prefill_full_tokens {
                 return Err(format!(
@@ -1218,6 +1235,37 @@ impl VoxCpmEngine {
         } else {
             tokens.len()
         };
+        Ok(Prompt {
+            tokens,
+            target_text_len,
+            continuation,
+            rows,
+        })
+    }
+
+    /// Submit one text utterance (with optional Voice Design `instructions` and/or Voice Cloning
+    /// `ref_pcm` + optional `ref_text`) and receive 48 kHz mono f32 PCM chunks (160 ms each).
+    pub fn submit(
+        &self,
+        req: VoxCpmRequest,
+    ) -> std::result::Result<
+        tokio::sync::mpsc::UnboundedReceiver<std::result::Result<Vec<f32>, String>>,
+        String,
+    > {
+        if self.is_dead() {
+            return Err("voxcpm2 engine stopped".into());
+        }
+        let Prompt {
+            tokens,
+            target_text_len,
+            continuation,
+            rows: prefill,
+        } = self.prompt(
+            &req.text,
+            req.instructions.as_deref(),
+            req.ref_pcm.as_ref().map(Vec::len),
+            req.ref_text.as_deref(),
+        )?;
         let max_len = patch_limit(
             target_text_len,
             req.min_len,
@@ -1239,17 +1287,25 @@ impl VoxCpmEngine {
         } else {
             self.default_steps
         };
+        // A queue the engine cannot work off only makes every caller late: refuse (HTTP 429, with
+        // when to retry) instead.
+        let Some(ticket) = QueueTicket::take(&self.queued, self.max_queued) else {
+            return Err(super::guided_speech::QUEUE_FULL.into());
+        };
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
         self.tx
             .send(Job {
                 tokens,
-                ref_pcm: req.ref_pcm,
+                clip: req.ref_pcm.map(Clip::new),
+                latents: None,
                 continuation,
                 cfg_value,
                 inference_timesteps,
                 seed: req.seed,
                 min_len: req.min_len,
                 max_len,
+                _ticket: ticket,
+                submitted: Instant::now(),
                 out: out_tx,
             })
             .map_err(|_| "voxcpm2 worker channel closed".to_string())?;
@@ -1257,17 +1313,35 @@ impl VoxCpmEngine {
     }
 }
 
+/// The live streams' rows of a token-batched step tail (`step_tail_ride`): slot and position of
+/// every row of the step rung (padding rows included), and where their hidden states go.
+struct LiveRows<'a> {
+    slots: &'a [u32],
+    pos: &'a [u32],
+    out_lm: &'a mut [u8],
+    out_res: &'a mut [u8],
+}
+
+/// The narrowest token-batched tail of step rung `batch` that holds `rows`.
+fn ride_rung(tails: &[(usize, usize, usize)], batch: usize, rows: usize) -> Option<(usize, usize)> {
+    tails
+        .iter()
+        .find(|&&(b, cap, _)| b == batch && cap >= rows)
+        .map(|&(_, cap, program)| (cap, program))
+}
+
 fn packed_slot_target(
     pending: &VecDeque<Job>,
     free_slots: &BTreeSet<u32>,
     cap: usize,
     mut budget: usize,
+    packable: impl Fn(&Job) -> bool,
 ) -> Option<u32> {
     let mut slots = pending
         .iter()
         .filter(|job| !job.out.is_closed())
         .take_while(|job| {
-            if job.ref_pcm.is_some() || job.tokens.len() > budget {
+            if !packable(job) || job.tokens.len() > budget {
                 return false;
             }
             budget -= job.tokens.len();
@@ -1280,6 +1354,54 @@ fn packed_slot_target(
     slots.last()
 }
 
+/// The time of one audio step at every step rung, on the scratch slot: the pacer admits a rung only
+/// once it knows its cost, so without this a fresh server's first burst climbs the ladder one rung
+/// per step while callers wait. Runs before the server reports ready.
+fn measure_rungs(
+    lm_rt: &mut dyn PacketRuntime,
+    lm: &LmHandles,
+    vae_rt: &mut dyn PacketRuntime,
+    vae: &VaeHandles,
+) -> Result<Vec<(usize, f64)>> {
+    let Some(scratch) = lm.scratch_slot else {
+        return Ok(Vec::new());
+    };
+    let max_b = lm.max_step_batch;
+    let slots = vec![scratch; max_b];
+    lm_rt.write_tensor_at(lm.st_slots, 0, as_bytes(&slots))?;
+    lm_rt.write_tensor_at(lm.st_pos, 0, as_bytes(&vec![0u32; max_b]))?;
+    lm_rt.write_tensor_at(lm.st_cfg, 0, as_bytes(&vec![2.0f32; max_b]))?;
+    vae_rt.write_tensor_at(vae.slot, 0, as_bytes(&slots))?;
+    vae_rt.write_tensor_at(vae.pos, 0, as_bytes(&vec![0u32; max_b]))?;
+    for &(n_t, rpf) in &vae.n_tensors {
+        let rows = vec![vae.patch_size as u32 * rpf; max_b];
+        vae_rt.write_tensor_at(n_t, 0, as_bytes(&rows))?;
+    }
+    let mut out = Vec::new();
+    for &(batch, audio, tail) in lm.split_steps.iter().filter(|s| s.0 <= max_b) {
+        let mut ms = 0.0;
+        // The first run of a rung also uploads its launch graph; the second is its cost.
+        for _ in 0..2 {
+            let start = Instant::now();
+            lm_rt.run(audio)?;
+            let mut at = 0;
+            while at < batch {
+                let n = (batch - at).min(VAE_MAX_BATCH);
+                let program = vae.steps.iter().find(|s| s.0 >= n).map(|s| s.1);
+                vae_rt
+                    .run(program.ok_or_else(|| {
+                        RuntimeError::Msg(format!("missing audiovae step.b{n}"))
+                    })?)?;
+                at += n;
+            }
+            lm_rt.run(tail)?;
+            ms = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        out.push((batch, ms));
+    }
+    Ok(out)
+}
+
 fn worker_loop(
     lm_rt: &mut dyn PacketRuntime,
     lm: &LmHandles,
@@ -1287,6 +1409,8 @@ fn worker_loop(
     vae: &VaeHandles,
     rx: mpsc::Receiver<Job>,
     dead: &Arc<AtomicBool>,
+    rung_ms: &[(usize, f64)],
+    served: &OnceLock<Arc<Metrics>>,
 ) {
     let user_slots = lm.scratch_slot.map_or(lm.max_slots as u32, |s| s);
     let mut free_slots: BTreeSet<u32> = (0..user_slots).collect();
@@ -1316,7 +1440,14 @@ fn worker_loop(
     let mut pf_stage =
         PrefillStage::new(max_pf_toks, max_pk_reqs.max(1), lm_bytes, patch_bf16_bytes);
     let mut sched_cache: BTreeMap<usize, Vec<(Vec<u8>, f32)>> = BTreeMap::new();
-    let mut enc_cache: Vec<(Vec<f32>, Vec<u8>)> = Vec::new();
+    let mut clips = Clips::default();
+    let mut kv = Vec::new();
+    if lm.pf_packed.is_some() && lm.pf_audio.is_some() {
+        for stem in ["kv.base", "kv.res"] {
+            kv.extend((0..).map_while(|l| lm_rt.tensor(&format!("{stem}.{l}"))));
+        }
+    }
+    let mut voices = VoicePrefixes::new(kv, lm.max_slots, lm.max_ctx);
     if let Some(enc) = vae.enc.as_ref() {
         for &(n_t, rpf) in &enc.n_tensors {
             let val = [vae.patch_size as u32 * rpf];
@@ -1340,12 +1471,35 @@ fn worker_loop(
     let mut vae_pcm_buf = vec![0f32; max_b * chunk_samples];
 
     let realtime = crate::config::RuntimeConfig::get().tts_realtime;
+    let step_rungs: Vec<u32> = lm
+        .steps
+        .iter()
+        .map(|&(c, _)| c as u32)
+        .filter(|&c| c as usize <= max_b)
+        .collect();
+    let ladder = match DecodeRungs::new(&step_rungs, max_b) {
+        Ok(ladder) => ladder,
+        Err(error) => {
+            tracing::error!(?error, ?step_rungs, max_b, "voxcpm: bad step ladder");
+            dead.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
     let mut pacer = StepPacer::new(
         chunk_ms,
         realtime,
-        lm.steps.iter().map(|&(c, _)| c).collect(),
+        ladder,
         lm.prefill_packed.iter().map(|&(c, _)| c).collect(),
     );
+    // Warm-up speech runs before the engine serves a model: nobody reads its counts.
+    let mut metrics = Arc::new(Metrics::default());
+    let mut counted = false;
+    let mut ceiling = 0;
+    for &(batch, ms) in rung_ms {
+        for _ in 0..StepPacer::MIN_RUNG_SAMPLES {
+            pacer.record_step(batch, ms);
+        }
+    }
     let mut vmm_dirty = false;
     let mut idle_since: Option<Instant> = None;
     let mut last_oom_warn: Option<Instant> = None;
@@ -1395,10 +1549,11 @@ fn worker_loop(
         Some(slot_id)
     };
 
+    let mut t_loop = Instant::now();
     loop {
         // Block when completely idle; use a 1 s timeout while VMM pages are still mapped so idle
         // cooldown reclamation returns physical VRAM back to the GPU without needing a new request.
-        if active.is_empty() && pending.is_empty() {
+        if active.is_empty() && pending.is_empty() && clips.waiting.is_empty() {
             if lm.scratch_slot.is_some() && vmm_dirty {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 match rx.recv_timeout(Duration::from_secs(1)) {
@@ -1450,46 +1605,81 @@ fn worker_loop(
             }
         }
 
+        if let (false, Some(m)) = (counted, served.get()) {
+            counted = true;
+            metrics = Arc::clone(m);
+            let caps = |rungs: &[(usize, usize)]| rungs.iter().map(|r| r.0).collect::<Vec<_>>();
+            let b = &metrics.buckets;
+            b.declare(Family::Decode, caps(&lm.steps));
+            b.declare(Family::Prefill, caps(&lm.prefill_packed));
+            let groups = vae.steps.iter().filter(|s| s.0 <= VAE_MAX_BATCH);
+            b.declare(Family::Codec, groups.map(|s| s.0));
+        }
+
+        clips.take(&mut pending, &voices);
+        if !clips.waiting.is_empty() {
+            let now = Instant::now();
+            let runway_ms = active
+                .iter()
+                .filter_map(|s| s.runway_ms(now, chunk_ms))
+                .reduce(f64::min);
+            let budget = pacer.aside_ms(active.len(), runway_ms);
+            clips.run(
+                vae_rt,
+                vae,
+                lm.feat_dim,
+                Duration::from_secs_f64(budget / 1000.0),
+                &mut pending,
+            );
+        }
+
+        let settled = active.len();
         // Admit at most ONE prefill wave per decode step, paced by live playback runway so
         // incoming bursts never stall currently playing audio streams.
         if !pending.is_empty() && !free_slots.is_empty() {
             let now = Instant::now();
             let min_runway_ms = active
                 .iter()
-                .filter_map(|s| {
-                    let t0 = s.first_chunk_at?;
-                    let audio_ms = s.chunks_emitted as f64 * chunk_ms;
-                    let elapsed_ms = now.duration_since(t0).as_secs_f64() * 1000.0;
-                    Some(audio_ms - elapsed_ms)
-                })
+                .filter_map(|s| s.runway_ms(now, chunk_ms))
                 .reduce(f64::min);
             let has_packed = lm.pf_packed.is_some()
-                && pending.len() >= 2
-                && pending[0].ref_pcm.is_none()
-                && pending[1].ref_pcm.is_none()
-                && free_slots.len() >= 2;
+                && pending[0].packable(&voices)
+                && (pending[0].clip.is_some()
+                    || (pending.len() >= 2
+                        && pending[1].packable(&voices)
+                        && free_slots.len() >= 2));
+            let load = PlaybackLoad {
+                active: active.len(),
+                runway_ms: min_runway_ms,
+            };
+            (ceiling, _) = admit(&mut pacer, load, ceiling, &metrics);
             let (max_admit, tok_budget) = pacer.plan_admission(
                 active.len(),
                 min_runway_ms,
-                max_b,
-                free_slots.len(),
+                ceiling,
+                free_slots.len().min(pending.len()),
                 pending[0].tokens.len(),
                 has_packed,
             );
             if max_admit > 0 {
                 if let Some(pk) = lm.pf_packed.as_ref() {
                     let cap_reqs = max_admit.min(max_pk_reqs);
-                    if cap_reqs >= 2
-                        && pending.len() >= 2
-                        && pending[0].ref_pcm.is_none()
+                    let cached_voice = pending[0].clip.is_some();
+                    if (cached_voice || (cap_reqs >= 2 && pending.len() >= 2))
+                        && cap_reqs >= 1
+                        && pending[0].packable(&voices)
                         && pending[0].tokens.len() <= tok_budget
                     {
                         // CUDA backs slots through the requested index. Map a packed wave once,
                         // keeping the per-slot checks below for cancellations and partial OOM.
                         if lm.scratch_slot.is_some() {
-                            if let Some(hi) =
-                                packed_slot_target(&pending, &free_slots, cap_reqs, tok_budget)
-                            {
+                            if let Some(hi) = packed_slot_target(
+                                &pending,
+                                &free_slots,
+                                cap_reqs,
+                                tok_budget,
+                                |job| job.packable(&voices),
+                            ) {
                                 vmm_dirty = true;
                                 let _ = vae_rt
                                     .ensure_slot_mapped(hi, vae.max_slots as u32)
@@ -1505,7 +1695,7 @@ fn worker_loop(
                                 pending.pop_front();
                                 continue;
                             }
-                            if pending[0].ref_pcm.is_some() {
+                            if !pending[0].packable(&voices) {
                                 break;
                             }
                             let tlen = pending[0].tokens.len();
@@ -1529,21 +1719,23 @@ fn worker_loop(
                             tot_toks += tlen;
                             batch_jobs.push((slot_id, job));
                         }
-                        if batch_jobs.len() >= 2 {
+                        if batch_jobs.len() >= 2 || (cached_voice && !batch_jobs.is_empty()) {
                             let t_pf = Instant::now();
                             match run_prefill_packed(
                                 lm_rt,
                                 lm,
                                 pk,
+                                &mut voices,
                                 &mut pf_stage,
                                 &batch_jobs,
                                 tot_toks,
+                                None,
                             ) {
                                 Ok((t_cap, slots)) => {
-                                    pacer.record_packed_prefill(
-                                        t_cap,
-                                        t_pf.elapsed().as_secs_f64() * 1000.0,
-                                    );
+                                    let ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+                                    pacer.record_packed_prefill(t_cap, ms);
+                                    let us = Some((ms * 1000.0) as u64);
+                                    metrics.buckets.record(Family::Prefill, tot_toks, t_cap, us);
                                     active.extend(slots);
                                 }
                                 Err(e) => {
@@ -1564,7 +1756,8 @@ fn worker_loop(
                                 vae_rt,
                                 vae,
                                 &mut pf_stage,
-                                &mut enc_cache,
+                                &mut clips,
+                                &mut voices,
                                 slot_id,
                                 &job,
                             ) {
@@ -1598,7 +1791,8 @@ fn worker_loop(
                             vae_rt,
                             vae,
                             &mut pf_stage,
-                            &mut enc_cache,
+                            &mut clips,
+                            &mut voices,
                             slot_id,
                             &job,
                         ) {
@@ -1630,7 +1824,8 @@ fn worker_loop(
                         vae_rt,
                         vae,
                         &mut pf_stage,
-                        &mut enc_cache,
+                        &mut clips,
+                        &mut voices,
                         slot_id,
                         &job,
                     ) {
@@ -1658,6 +1853,19 @@ fn worker_loop(
         if active.is_empty() {
             continue;
         }
+        let admitted = active.len().saturating_sub(settled);
+        if admitted > 0 {
+            // New streams decode in the first group: they are the ones still waiting for audio.
+            active.rotate_right(admitted);
+            while let Ok(job) = rx.try_recv() {
+                pending.push_back(job);
+            }
+            let playing = active.iter().any(|s| s.first_chunk_at.is_some());
+            if !free_slots.is_empty() && gathers_burst(active.len(), playing, pending.len(), max_b)
+            {
+                continue;
+            }
+        }
 
         // Group active slots by `inference_timesteps`: default (10) takes the 1-launch fused
         // `step.b{B}` fast path; custom step counts take `step_head` + N*`dit_step` + `step_tail`.
@@ -1667,19 +1875,16 @@ fn worker_loop(
         }
         let mut next_active = Vec::with_capacity(lm.max_step_batch);
         let mut retired = false;
+        let lone_group = by_steps.len() == 1;
 
         for (n_steps, mut grp) in by_steps {
             let k = grp.len();
-            let Some(&(b_cap, lm_prog)) = lm.steps.iter().find(|&&(cap, _)| cap >= k) else {
+            let (b_cap, lm_prog) = lm.steps[pacer.rungs().covering(k)];
+            if b_cap < k {
                 tracing::error!(k, "voxcpm: no step rung covers active batch");
                 dead.store(true, Ordering::Relaxed);
                 return;
-            };
-            let Some(&(_, vae_prog)) = vae.steps.iter().find(|&&(cap, _)| cap == b_cap) else {
-                tracing::error!(b_cap, "voxcpm: no audiovae rung matches batch {b_cap}");
-                dead.store(true, Ordering::Relaxed);
-                return;
-            };
+            }
 
             for (idx, s) in grp.iter_mut().enumerate() {
                 st_lm_buf[idx * lm_bytes..(idx + 1) * lm_bytes].copy_from_slice(&s.lm_hidden);
@@ -1707,7 +1912,15 @@ fn worker_loop(
             }
 
             let t_step = Instant::now();
+            // Device time of this step's launches; the rest of its wall time is the host's.
+            let mut gpu_us = 0.0;
             let use_fused = n_steps == lm.default_steps || lm.dyn_step.is_none();
+            let split = lm
+                .split_steps
+                .iter()
+                .find(|&&(cap, ..)| use_fused && cap == b_cap)
+                .map(|&(_, audio, tail)| (audio, tail));
+            let mut done = Vec::with_capacity(k);
             let step_res = (|| -> Result<()> {
                 let writes = [
                     PacketWrite {
@@ -1749,7 +1962,7 @@ fn worker_loop(
                 if use_fused {
                     lm_rt.step_programs(
                         &writes,
-                        &[lm_prog],
+                        &[split.map_or(lm_prog, |(audio, _)| audio)],
                         Some((
                             lm.st_out_latent,
                             0,
@@ -1809,40 +2022,89 @@ fn worker_loop(
                         )),
                     )?;
                 }
+                gpu_us += lm_rt.last_run_us();
                 lm_rt.read_tensor_at(lm.st_out_stop, 0, as_bytes_mut(&mut st_stop_buf[..k * 2]))?;
-                lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
-                lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])?;
                 lm_rt.read_tensor_at(
                     lm.st_out_cond,
                     0,
                     &mut st_cond_buf[..k * patch_bf16_bytes],
                 )?;
 
-                vae_rt.step_programs(
-                    &[
-                        PacketWrite {
-                            tensor: vae.latent,
-                            offset: 0,
-                            data: PacketData::Host(&st_latent_buf[..k * patch_elems * 4]),
-                        },
-                        PacketWrite {
-                            tensor: vae.slot,
-                            offset: 0,
-                            data: PacketData::Host(as_bytes(&st_slots_buf[..b_cap])),
-                        },
-                        PacketWrite {
-                            tensor: vae.pos,
-                            offset: 0,
-                            data: PacketData::Host(as_bytes(&vae_pos_buf[..b_cap])),
-                        },
-                    ],
-                    &[vae_prog],
-                    Some((
-                        vae.pcm,
-                        0,
-                        as_bytes_mut(&mut vae_pcm_buf[..k * chunk_samples]),
-                    )),
-                )?;
+                let mut at = 0;
+                while at < k {
+                    let n = (k - at).min(VAE_MAX_BATCH);
+                    let &(cap, vae_prog) = vae
+                        .steps
+                        .iter()
+                        .find(|&&(cap, _)| cap >= n)
+                        .ok_or_else(|| RuntimeError::Msg(format!("missing audiovae step.b{n}")))?;
+                    // The step rung's own padding rows pad the last group.
+                    vae_rt.step_programs(
+                        &[
+                            PacketWrite {
+                                tensor: vae.latent,
+                                offset: 0,
+                                data: PacketData::Host(
+                                    &st_latent_buf
+                                        [at * patch_elems * 4..(at + n) * patch_elems * 4],
+                                ),
+                            },
+                            PacketWrite {
+                                tensor: vae.slot,
+                                offset: 0,
+                                data: PacketData::Host(as_bytes(&st_slots_buf[at..at + cap])),
+                            },
+                            PacketWrite {
+                                tensor: vae.pos,
+                                offset: 0,
+                                data: PacketData::Host(as_bytes(&vae_pos_buf[at..at + cap])),
+                            },
+                        ],
+                        &[vae_prog],
+                        Some((
+                            vae.pcm,
+                            0,
+                            as_bytes_mut(&mut vae_pcm_buf[..n * chunk_samples]),
+                        )),
+                    )?;
+                    let vae_us = vae_rt.last_run_us();
+                    gpu_us += vae_us;
+                    metrics
+                        .buckets
+                        .record(Family::Codec, n, cap, Some(vae_us as u64));
+                    let now_emit = Instant::now();
+                    for (idx, s) in grp[at..at + n].iter_mut().enumerate() {
+                        let pcm =
+                            vae_pcm_buf[idx * chunk_samples..(idx + 1) * chunk_samples].to_vec();
+                        let stop = &st_stop_buf[(at + idx) * 2..(at + idx) * 2 + 2];
+                        let send_ok = s.out.send(Ok(pcm)).is_ok();
+                        if send_ok {
+                            if s.first_chunk_at.is_none() {
+                                s.first_chunk_at = Some(now_emit);
+                                let ms = |from: Instant, to: Instant| {
+                                    to.duration_since(from).as_secs_f64() * 1000.0
+                                };
+                                let (start, end) = s.prefill;
+                                tracing::debug!(
+                                    queued_ms = ms(s.submitted, start),
+                                    prefill_ms = ms(start, end),
+                                    audio_ms = ms(end, now_emit),
+                                    prompt_rows = s.pos,
+                                    streams = k,
+                                    "voxcpm2 first audio"
+                                );
+                            }
+                            s.chunks_emitted = s.chunks_emitted.saturating_add(1);
+                        }
+                        done.push(
+                            !send_ok
+                                || (s.step_idx > s.min_len && stop[1] > stop[0])
+                                || s.step_idx + 1 >= s.max_len
+                                || (s.pos as usize) + 1 >= lm.max_ctx,
+                        );
+                    }
+                    at += n;
+                }
                 Ok(())
             })();
 
@@ -1857,25 +2119,146 @@ fn worker_loop(
                 }
                 continue;
             }
-            if use_fused {
-                pacer.record_step(b_cap, t_step.elapsed().as_secs_f64() * 1000.0);
+            let now_emit = Instant::now();
+            // A finished stream ends here, not after the language models: its caller's next request
+            // can then join the pass after them.
+            for (s, _) in grp.iter_mut().zip(&done).filter(|(_, finished)| **finished) {
+                s.out = tokio::sync::mpsc::unbounded_channel().0;
             }
 
-            let now_emit = Instant::now();
-            for (idx, mut s) in grp.drain(..).enumerate() {
-                let pcm = vae_pcm_buf[idx * chunk_samples..(idx + 1) * chunk_samples].to_vec();
-                let stop_flag = st_stop_buf[idx * 2 + 1] > st_stop_buf[idx * 2];
-                let send_ok = s.out.send(Ok(pcm)).is_ok();
-                if send_ok {
-                    if s.first_chunk_at.is_none() {
-                        s.first_chunk_at = Some(now_emit);
-                    }
-                    s.chunks_emitted = s.chunks_emitted.saturating_add(1);
+            // Requests that arrived while the audio was made join this step's tail: their text
+            // prefill reads the same weights, so it rides instead of taking a pass of its own.
+            let mut riders: Vec<(u32, Job)> = Vec::new();
+            let mut ride_toks = 0usize;
+            let staying = done.iter().filter(|d| !**d).count();
+            let ride_cap = lm
+                .ride_tails
+                .iter()
+                .filter(|&&(b, ..)| b == b_cap && split.is_some() && lone_group && staying > 0)
+                .map(|&(_, rows, _)| rows - b_cap)
+                .max()
+                .unwrap_or(0);
+            if ride_cap > 0 {
+                while let Ok(job) = rx.try_recv() {
+                    pending.push_back(job);
                 }
-                let finished = !send_ok
-                    || (s.step_idx > s.min_len && stop_flag)
-                    || s.step_idx + 1 >= s.max_len
-                    || (s.pos as usize) + 1 >= lm.max_ctx;
+                pending.retain(|j| !j.out.is_closed());
+                clips.take(&mut pending, &voices);
+            }
+            if ride_cap > 0 && !pending.is_empty() {
+                let min_runway_ms = grp
+                    .iter()
+                    .zip(&done)
+                    .filter(|(_, finished)| !**finished)
+                    .filter_map(|(s, _)| s.runway_ms(now_emit, chunk_ms))
+                    .reduce(f64::min);
+                let load = PlaybackLoad {
+                    active: staying,
+                    runway_ms: min_runway_ms,
+                };
+                (ceiling, _) = admit(&mut pacer, load, ceiling, &metrics);
+                let (max_admit, max_rows) = pacer.plan_ride(
+                    staying,
+                    min_runway_ms,
+                    ceiling,
+                    free_slots.len().min(pending.len()),
+                );
+                let ride_cap = ride_cap.min(max_rows.saturating_sub(b_cap));
+                while riders.len() < max_admit.min(max_pk_reqs) {
+                    let Some(job) = pending.front() else { break };
+                    if !job.packable(&voices) || ride_toks + job.tokens.len() > ride_cap {
+                        break;
+                    }
+                    let Some(slot_id) = alloc_slot(
+                        lm_rt,
+                        vae_rt,
+                        &mut free_slots,
+                        &mut live_slots,
+                        &mut vmm_dirty,
+                        &mut last_oom_warn,
+                    ) else {
+                        break;
+                    };
+                    let job = pending.pop_front().expect("checked above");
+                    ride_toks += job.tokens.len();
+                    riders.push((slot_id, job));
+                }
+            }
+
+            let joined = riders.len();
+            // The hidden states of the next patch; nobody needs them when every stream ended.
+            if staying > 0 {
+                let advanced = (|| -> Result<()> {
+                    if let (Some(pk), false) = (&lm.pf_packed, riders.is_empty()) {
+                        let live = LiveRows {
+                            slots: &st_slots_buf[..b_cap],
+                            pos: &st_pos_buf[..b_cap],
+                            out_lm: &mut st_lm_buf[..k * lm_bytes],
+                            out_res: &mut st_res_buf[..k * lm_bytes],
+                        };
+                        let (rows, joined) = run_prefill_packed(
+                            lm_rt,
+                            lm,
+                            pk,
+                            &mut voices,
+                            &mut pf_stage,
+                            &riders,
+                            ride_toks,
+                            Some(live),
+                        )?;
+                        metrics
+                            .buckets
+                            .record(Family::Prefill, b_cap + ride_toks, rows, None);
+                        next_active.extend(joined);
+                        return Ok(());
+                    }
+                    if let Some((_, tail)) = split {
+                        lm_rt.step_programs(
+                            &[],
+                            &[tail],
+                            Some((lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])),
+                        )?;
+                    } else {
+                        lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
+                    }
+                    lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])
+                })();
+                if let Err(e) = advanced {
+                    let msg = format!("voxcpm2 step failed: {e}");
+                    tracing::error!("{msg}");
+                    for (slot_id, job) in riders {
+                        let _ = job.out.send(Err(msg.clone()));
+                        live_slots.remove(&slot_id);
+                        free_slots.insert(slot_id);
+                        retired = true;
+                    }
+                    for (s, finished) in grp.iter().zip(done.iter_mut()) {
+                        if !*finished {
+                            let _ = s.out.send(Err(msg.clone()));
+                            *finished = true;
+                        }
+                    }
+                }
+                gpu_us += lm_rt.last_run_us();
+                let ms = t_step.elapsed().as_secs_f64() * 1000.0;
+                if use_fused {
+                    pacer.record_step(b_cap, ms);
+                }
+                metrics
+                    .buckets
+                    .record(Family::Decode, k, b_cap, Some((ms * 1000.0) as u64));
+            }
+
+            tracing::debug!(
+                streams = k,
+                joined,
+                gpu_ms = gpu_us / 1000.0,
+                step_ms = t_step.elapsed().as_secs_f64() * 1000.0,
+                loop_ms = t_loop.elapsed().as_secs_f64() * 1000.0,
+                "voxcpm2 step"
+            );
+            t_loop = Instant::now();
+            for ((idx, mut s), finished) in grp.drain(..).enumerate().zip(done) {
                 if finished {
                     live_slots.remove(&s.slot_id);
                     free_slots.insert(s.slot_id);
@@ -1910,79 +2293,67 @@ fn run_prefill_job(
     vae_rt: &mut dyn PacketRuntime,
     vae: &VaeHandles,
     stage: &mut PrefillStage,
-    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
+    clips: &mut Clips,
+    voices: &mut VoicePrefixes,
     slot_id: u32,
     job: &Job,
 ) -> Result<ActiveSlot> {
-    if let Some(ref pcm) = job.ref_pcm {
-        run_prefill_with_audio(lm_rt, lm, vae_rt, vae, stage, enc_cache, slot_id, job, pcm)
+    if let Some(clip) = &job.clip {
+        let slot =
+            run_prefill_with_audio(lm_rt, lm, vae_rt, vae, stage, clips, slot_id, job, clip)?;
+        if let Some(voice) = job.voice() {
+            let rows = (slot.pos as usize).saturating_sub(job.tokens.len());
+            voices.store(lm_rt, voice, slot_id, rows);
+        }
+        Ok(slot)
     } else {
         run_prefill(lm_rt, lm, stage, slot_id, job)
     }
 }
 
-/// Encode 16 kHz mono reference PCM patch-by-patch via AudioVAE V2 `enc.f4` into BF16 `[N, 4, 64]`.
-fn encode_ref_audio(
+/// Encode the next patch of a 16 kHz mono reference clip via AudioVAE V2 `enc.f4`, after those in
+/// `out`, as BF16 `[4, 64]`; whether it was the last.
+fn encode_patch(
     vae_rt: &mut dyn PacketRuntime,
     vae: &VaeHandles,
-    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
     pcm: &[f32],
     feat_dim: usize,
-) -> Result<Vec<u8>> {
-    if let Some(i) = enc_cache.iter().position(|(k, _)| k.as_slice() == pcm) {
-        let hit = enc_cache.remove(i);
-        let out = hit.1.clone();
-        enc_cache.push(hit);
-        return Ok(out);
-    }
+    out: &mut Vec<u8>,
+) -> Result<bool> {
     let enc = vae.enc.as_ref().ok_or_else(|| {
         RuntimeError::Msg("voxcpm audiovae packet lacks 16 kHz enc.f4 encoder".into())
     })?;
     let patch_samples = vae.patch_size * enc.frame_samples;
-    let n_patches = pcm.len().div_ceil(patch_samples).max(1);
     let patch_elems = vae.patch_size * feat_dim;
+    let patch = out.len() / (patch_elems * 2);
+    let start = (patch * patch_samples).min(pcm.len());
+    let end = (start + patch_samples).min(pcm.len());
     let mut pcm_chunk = vec![0.0f32; patch_samples];
-    let mut lat_f32 = vec![0.0f32; patch_elems];
-    let mut out_bf16 = Vec::with_capacity(n_patches * patch_elems * 2);
-    let slot_arr = [0u32];
-    for p_idx in 0..n_patches {
-        let start = p_idx * patch_samples;
-        let end = (start + patch_samples).min(pcm.len());
-        pcm_chunk.fill(0.0);
-        if start < pcm.len() {
-            pcm_chunk[..end - start].copy_from_slice(&pcm[start..end]);
-        }
-        let pos_arr = [p_idx as u32];
-        vae_rt.step_programs(
-            &[
-                PacketWrite {
-                    tensor: enc.pcm,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&pcm_chunk)),
-                },
-                PacketWrite {
-                    tensor: enc.slot,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&slot_arr)),
-                },
-                PacketWrite {
-                    tensor: enc.pos,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&pos_arr)),
-                },
-            ],
-            &[enc.prog],
-            Some((enc.latent, 0, as_bytes_mut(&mut lat_f32))),
-        )?;
-        for &v in &lat_f32 {
-            out_bf16.extend_from_slice(&f32_to_bf16_le(v));
-        }
-    }
-    if enc_cache.len() >= 8 {
-        enc_cache.remove(0);
-    }
-    enc_cache.push((pcm.to_vec(), out_bf16.clone()));
-    Ok(out_bf16)
+    pcm_chunk[..end - start].copy_from_slice(&pcm[start..end]);
+    let mut latent = vec![0.0f32; patch_elems];
+    vae_rt.step_programs(
+        &[
+            PacketWrite {
+                tensor: enc.pcm,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&pcm_chunk)),
+            },
+            PacketWrite {
+                tensor: enc.slot,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&[0u32])),
+            },
+            PacketWrite {
+                tensor: enc.pos,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&[patch as u32])),
+            },
+        ],
+        &[enc.prog],
+        Some((enc.latent, 0, as_bytes_mut(&mut latent))),
+    )?;
+    out.extend(latent.iter().flat_map(|&v| f32_to_bf16_le(v)));
+    Ok(end == pcm.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1992,16 +2363,20 @@ fn run_prefill_with_audio(
     vae_rt: &mut dyn PacketRuntime,
     vae: &VaeHandles,
     stage: &mut PrefillStage,
-    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
+    clips: &mut Clips,
     slot_id: u32,
     job: &Job,
-    ref_pcm: &[f32],
+    clip: &Clip,
 ) -> Result<ActiveSlot> {
+    let t_prefill = Instant::now();
     let pf_audio = lm.pf_audio.as_ref().ok_or_else(|| {
         RuntimeError::Msg("voxcpm2 packet lacks multimodal prefill.t{T} programs".into())
     })?;
     let patch_bf16_bytes = lm.patch_size * lm.feat_dim * 2;
-    let ref_bf16 = encode_ref_audio(vae_rt, vae, enc_cache, ref_pcm, lm.feat_dim)?;
+    let ref_bf16 = match &job.latents {
+        Some(latents) => Arc::clone(latents),
+        None => clips.encode_whole(vae_rt, vae, clip, lm.feat_dim)?,
+    };
     let n_patches = ref_bf16.len() / patch_bf16_bytes;
     let seq_len = if job.continuation {
         job.tokens.len() + n_patches
@@ -2099,6 +2474,8 @@ fn run_prefill_with_audio(
         cfg_value: job.cfg_value,
         inference_timesteps: job.inference_timesteps,
         rng: job.seed ^ 0x517C_C1B7_2722_0A95,
+        submitted: job.submitted,
+        prefill: (t_prefill, Instant::now()),
         first_chunk_at: None,
         chunks_emitted: 0,
         lm_hidden,
@@ -2115,6 +2492,7 @@ fn run_prefill(
     slot_id: u32,
     job: &Job,
 ) -> Result<ActiveSlot> {
+    let t_prefill = Instant::now();
     let seq_len = job.tokens.len();
     let &(t_cap, prog) = lm
         .prefill_text
@@ -2173,6 +2551,8 @@ fn run_prefill(
         cfg_value: job.cfg_value,
         inference_timesteps: job.inference_timesteps,
         rng: job.seed ^ 0x517C_C1B7_2722_0A95,
+        submitted: job.submitted,
+        prefill: (t_prefill, Instant::now()),
         first_chunk_at: None,
         chunks_emitted: 0,
         lm_hidden,
@@ -2186,28 +2566,56 @@ fn run_prefill_packed(
     lm_rt: &mut dyn PacketRuntime,
     lm: &LmHandles,
     pk: &PackedPrefillHandles,
+    voices: &mut VoicePrefixes,
     stage: &mut PrefillStage,
     batch: &[(u32, Job)],
     tot_toks: usize,
+    live: Option<LiveRows<'_>>,
 ) -> Result<(usize, Vec<ActiveSlot>)> {
-    let &(t_cap, prog) = lm
-        .prefill_packed
-        .iter()
-        .find(|&&(cap, _)| cap >= tot_toks)
-        .ok_or_else(|| {
-            RuntimeError::Msg(format!(
-                "voxcpm packed prefill: {tot_toks} tokens exceeds max capacity"
-            ))
-        })?;
+    let t_prefill = Instant::now();
+    // The live streams' rows of a token-batched step tail lead; their padding rows count.
+    let lead = live.as_ref().map_or(0, |l| l.slots.len());
+    let tot_toks = lead + tot_toks;
+    let rung = match &live {
+        Some(_) => ride_rung(&lm.ride_tails, lead, tot_toks),
+        None => lm
+            .prefill_packed
+            .iter()
+            .copied()
+            .find(|&(cap, _)| cap >= tot_toks),
+    };
+    let (t_cap, prog) = rung.ok_or_else(|| {
+        RuntimeError::Msg(format!(
+            "voxcpm packed prefill: {tot_toks} rows exceed max capacity"
+        ))
+    })?;
     let n_reqs = batch.len();
-    let mut off = 0usize;
+    let mut off = lead;
+    if let Some(l) = &live {
+        stage.ids[..lead].fill(0);
+        stage.tmask[..lead].fill(0.0);
+        stage.tok_slot[..lead].copy_from_slice(l.slots);
+        stage.tok_pos[..lead].copy_from_slice(l.pos);
+        stage.amask[..lead].fill(1.0);
+        stage.amask[lead..t_cap].fill(0.0);
+        let amask = lm.pf_audio.as_ref().map(|a| a.pf_amask).ok_or_else(|| {
+            RuntimeError::Msg("voxcpm token batch: the packet has no audio mask".into())
+        })?;
+        lm_rt.write_tensor_at(amask, 0, as_bytes(&stage.amask[..t_cap]))?;
+    }
+    let mut first = Vec::with_capacity(n_reqs);
     for (r, (slot_id, job)) in batch.iter().enumerate() {
         let len = job.tokens.len();
+        let base = match job.voice() {
+            Some(voice) => voices.restore(lm_rt, voice, *slot_id)?.unwrap_or(0),
+            None => 0,
+        };
+        first.push(base);
         stage.ids[off..off + len].copy_from_slice(&job.tokens);
         stage.tmask[off..off + len].fill(1.0);
         stage.tok_slot[off..off + len].fill(*slot_id);
         for p in 0..len {
-            stage.tok_pos[off + p] = p as u32;
+            stage.tok_pos[off + p] = base + p as u32;
         }
         stage.req_last[r] = (off + len - 1) as u32;
         off += len;
@@ -2262,18 +2670,24 @@ fn run_prefill_packed(
         Some((pk.out_lm, 0, &mut stage.all_lm[..n_reqs * lm_bytes])),
     )?;
     lm_rt.read_tensor_at(pk.out_res, 0, &mut stage.all_res[..n_reqs * lm_bytes])?;
+    if let Some(l) = live {
+        lm_rt.read_tensor_at(lm.st_out_lm, 0, l.out_lm)?;
+        lm_rt.read_tensor_at(lm.st_out_res, 0, l.out_res)?;
+    }
 
     let mut out = Vec::with_capacity(n_reqs);
     for (r, &(slot_id, ref job)) in batch.iter().enumerate() {
         out.push(ActiveSlot {
             slot_id,
-            pos: job.tokens.len() as u32,
+            pos: first[r] + job.tokens.len() as u32,
             step_idx: 0,
             min_len: job.min_len,
             max_len: job.max_len,
             cfg_value: job.cfg_value,
             inference_timesteps: job.inference_timesteps,
             rng: job.seed ^ 0x517C_C1B7_2722_0A95,
+            submitted: job.submitted,
+            prefill: (t_prefill, Instant::now()),
             first_chunk_at: None,
             chunks_emitted: 0,
             lm_hidden: stage.all_lm[r * lm_bytes..(r + 1) * lm_bytes].to_vec(),
@@ -2297,30 +2711,64 @@ fn as_bytes_mut<T>(s: &mut [T]) -> &mut [u8] {
 mod tests {
     use super::*;
 
-    #[test]
-    fn packed_mapping_stops_at_the_last_eligible_slot() {
-        let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let job = |n| Job {
-            tokens: vec![0; n],
-            ref_pcm: None,
+    fn test_job(tokens: usize) -> Job {
+        // A dropped receiver is a caller who left.
+        let (out, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        Job {
+            tokens: vec![0; tokens],
+            clip: None,
+            latents: None,
             continuation: false,
             cfg_value: 2.0,
             inference_timesteps: 10,
             seed: 0,
             min_len: 1,
             max_len: 10,
-            out: out.clone(),
-        };
-        let mut jobs = VecDeque::from([job(2), job(3), job(4), job(1)]);
+            _ticket: QueueTicket(Default::default()),
+            submitted: Instant::now(),
+            out,
+        }
+    }
+
+    #[test]
+    fn a_full_queue_refuses_until_a_request_leaves_it() {
+        let queued = Arc::new(AtomicUsize::new(0));
+        let first = QueueTicket::take(&queued, 2);
+        let second = QueueTicket::take(&queued, 2);
+        assert!(first.is_some() && second.is_some());
+        assert!(QueueTicket::take(&queued, 2).is_none());
+        assert_eq!(queued.load(Ordering::Relaxed), 2);
+        drop(first);
+        assert!(QueueTicket::take(&queued, 2).is_some());
+    }
+
+    #[test]
+    fn a_ride_takes_the_narrowest_tail_of_its_step_rung() {
+        let tails = [(8, 128, 1), (8, 256, 2), (16, 128, 3), (16, 256, 4)];
+        assert_eq!(ride_rung(&tails, 8, 128), Some((128, 1)));
+        assert_eq!(ride_rung(&tails, 16, 129), Some((256, 4)));
+        assert_eq!(ride_rung(&tails, 16, 257), None);
+        assert_eq!(ride_rung(&tails, 12, 64), None);
+    }
+
+    #[test]
+    fn packed_mapping_stops_at_the_last_eligible_slot() {
+        let mut jobs = VecDeque::from([2, 3, 4, 1].map(test_job));
         let free = BTreeSet::from([0, 3, 7]);
-        assert_eq!(packed_slot_target(&jobs, &free, 4, 4), None);
-        assert_eq!(packed_slot_target(&jobs, &free, 4, 5), Some(3));
-        assert_eq!(packed_slot_target(&jobs, &free, 2, 10), Some(3));
-        assert_eq!(packed_slot_target(&jobs, &free, 4, 10), Some(7));
-        jobs[2].ref_pcm = Some(vec![0.0]);
-        assert_eq!(packed_slot_target(&jobs, &free, 4, 10), Some(3));
+        let target = |jobs: &VecDeque<Job>, cap, budget| {
+            packed_slot_target(jobs, &free, cap, budget, |j| j.clip.is_none())
+        };
+        assert_eq!(target(&jobs, 4, 4), None);
+        assert_eq!(target(&jobs, 4, 5), Some(3));
+        assert_eq!(target(&jobs, 2, 10), Some(3));
+        assert_eq!(target(&jobs, 4, 10), Some(7));
+        jobs[2].clip = Some(Clip::new(vec![0.0]));
+        assert_eq!(target(&jobs, 4, 10), Some(3));
+        // A cached voice joins the wave.
+        assert_eq!(packed_slot_target(&jobs, &free, 4, 10, |_| true), Some(7));
         jobs[1].out = tokio::sync::mpsc::unbounded_channel().0;
-        assert_eq!(packed_slot_target(&jobs, &free, 4, 10), None);
+        assert_eq!(target(&jobs, 4, 10), None);
     }
 
     #[test]
@@ -2346,6 +2794,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_clip_waits_and_a_known_one_does_not() {
+        let job = |pcm: Option<f32>| {
+            let mut j = test_job(4);
+            j.clip = pcm.map(|v| Clip::new(vec![v; 8]));
+            j
+        };
+        let voices = VoicePrefixes::new(Vec::new(), 1, 1);
+        let mut clips = Clips::default();
+        let known = Clip::new(vec![0.5; 8]);
+        clips.keep(known.key, vec![7]);
+        let mut pending: VecDeque<Job> =
+            [job(None), job(Some(0.1)), job(Some(0.5)), job(Some(0.2))].into();
+        clips.take(&mut pending, &voices);
+        assert_eq!((pending.len(), clips.waiting.len()), (2, 2));
+        assert_eq!(pending[1].latents.as_deref(), Some(&vec![7]));
+        // Encoded since, and pushed out of the recent clips: the request still has its own.
+        for v in 0..Clips::RECENT {
+            clips.keep(Clip::new(vec![v as f32]).key, Vec::new());
+        }
+        clips.take(&mut pending, &voices);
+        assert_eq!((pending.len(), clips.waiting.len()), (2, 2));
+        assert!(clips.recall(&known).is_none());
+    }
+
+    #[test]
     fn gaussian_bf16_is_deterministic_and_unit_normal() {
         let mut r1 = 42u64;
         let mut r2 = 42u64;
@@ -2362,59 +2835,5 @@ mod tests {
         let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32;
         assert!(mean.abs() < 0.08, "mean={mean}");
         assert!((var - 1.0).abs() < 0.12, "var={var}");
-    }
-
-    #[test]
-    fn step_pacer_protects_runway_and_absorbs_burst_peaks() {
-        let rungs = vec![1, 2, 4, 8, 16, 24, 32, 40, 48, 64];
-        let pf = vec![64, 128, 256, 512, 1024];
-        let mut p = StepPacer::new(160.0, true, rungs, pf);
-
-        // Cold idle admits immediately without delay.
-        assert_eq!(p.plan_admission(0, None, 64, 512, 80, true), (64, 512));
-
-        // Calibrate measured rungs up to b=64 (where b=40 is <160ms, b=48 is a wave dip, b=64 is 200ms).
-        for &(b, ms) in &[
-            (16, 88.0),
-            (32, 127.0),
-            (40, 146.0),
-            (48, 180.0),
-            (64, 200.0),
-        ] {
-            p.record_step(b, ms);
-            p.record_step(b, ms);
-        }
-        p.record_packed_prefill(256, 28.0);
-        p.record_packed_prefill(512, 52.0);
-        p.record_packed_prefill(1024, 96.0);
-
-        // At active=32 with tight runway (160 ms), t512 (52 ms) + b40 (146 ms) = 198 > 160 -> defer!
-        assert_eq!(p.plan_admission(32, Some(160.0), 64, 480, 80, true), (0, 0));
-
-        // Once active=32 banks 185 ms runway, b40 (146 ms <= 152 ms) fits t256 (185-146=39ms >= 28ms).
-        assert_eq!(
-            p.plan_admission(32, Some(185.0), 64, 480, 80, true),
-            (8, 256)
-        );
-
-        // At active=40 with 260 ms runway, b=48 is skipped (48/180 < 40/146) and b=64 needs 380 ms -> hold!
-        assert_eq!(p.plan_admission(40, Some(260.0), 64, 472, 80, true), (0, 0));
-
-        // With 400 ms banked runway (>= 140 + 6*40 = 380) and +17% higher throughput at b=64, absorb peak burst!
-        let (admit, tok_cap) = p.plan_admission(40, Some(400.0), 64, 472, 80, true);
-        assert_eq!(admit, 24);
-        assert!(tok_cap >= 1024, "tok_cap={tok_cap}");
-
-        // Non-realtime mode fills up to max_step_batch immediately without runway deferral.
-        let mut p_tput = StepPacer::new(
-            160.0,
-            false,
-            vec![1, 16, 32, 40, 64],
-            vec![64, 256, 512, 1024],
-        );
-        assert_eq!(
-            p_tput.plan_admission(32, Some(50.0), 64, 480, 80, true),
-            (32, 1024)
-        );
     }
 }

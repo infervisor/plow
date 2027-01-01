@@ -1310,6 +1310,13 @@ impl Builder {
         self.ops[counter as usize].isolated = true;
     }
 
+    /// [`Self::isolate`] every op whose instruction `pick` names.
+    pub fn isolate_where(&mut self, pick: impl Fn(&DevInst) -> bool) {
+        for op in &mut self.ops {
+            op.isolated |= pick(&op.inst);
+        }
+    }
+
     /// Global-queue order only: rank op `counter` WITH its latest producer instead of after it,
     /// so the ASAP sort queues it right behind that producer's slices (ties keep emit order,
     /// which is topological) rather than behind the wide ops of the producer's successor rank.

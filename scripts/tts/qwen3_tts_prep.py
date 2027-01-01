@@ -150,6 +150,9 @@ def main():
     # The reference processor loads it with `fix_mistral_regex=True` (qwen3_tts_model.py).
     tok = AutoTokenizer.from_pretrained(src, fix_mistral_regex=True)
     tok.save_pretrained(a.out)
+    # Some `transformers` releases ignore the flag, which splits Hindi and mixed-case words apart.
+    if "\\p{M}" not in json.load(open(f"{a.out}/tokenizer.json"))["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"]:
+        raise RuntimeError("fix_mistral_regex was not applied; use transformers 4.57.3 as the reference does")
     for f in ("vocab.json", "merges.txt"):
         shutil.copy(f"{src}/{f}", f"{a.out}/{f}")
     json.dump(prompt, open(f"{a.out}/dual_stream.json", "w"), indent=1)
