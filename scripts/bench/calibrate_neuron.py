@@ -464,18 +464,22 @@ def collectives():
         for rows in (1, 8, 32, 128):
             x, t = rnd(BF, (128, 22 * rows), 1), []
             try:
-                for n in (4, 20):
+                # Host clock: device tracing takes one core per process. Long chains outweigh the launch.
+                for n in (10, 110):
                     ck, inp = build(k_collective, x, kind, n, ranks)
                     slow = [0.0] * ranks
 
                     def timed(c, inputs, _outputs, rank_id, world_size, slow=slow):
-                        r = c.benchmark(warmup=2, iterations=10, rank_id=rank_id, world_size=world_size, **inputs)
-                        slow[rank_id] = r.latency_min
+                        from nki.runtime import NrtpyTensor
+
+                        model = c._ensure_loaded(rank_id, world_size)
+                        at = {k: NrtpyTensor.from_numpy(v, name=k, core_id=rank_id) for k, v in inputs.items()}
+                        slow[rank_id] = model.benchmark(at, warmup_iter=3, benchmark_iter=20, mode="host").min_ms / 1e3
 
                     _, errors = multirank_run_from_compiled_kernel(ck, [inp] * ranks, executor=timed)
                     assert not any(errors), errors
                     t.append(max(slow))
-                res[f"{kind}, {rows} rows"] = f"{(t[1] - t[0]) / 16 * 1e6:.1f} us"
+                res[f"{kind}, {rows} rows"] = f"{(t[1] - t[0]) / 100 * 1e6:.1f} us"
             except Exception as e:
                 res[f"{kind}, {rows} rows"] = f"{type(e).__name__}: {str(e)[:200]}"
     return json.dumps(res)
