@@ -142,10 +142,19 @@ const AMX: &[MmaShape] = &[MmaShape {
     k: 32,
 }];
 
+/// NeuronCore `nc_matmul` (bf16/f16): a stationary tile of 128 columns against a moving tile of up
+/// to 512, one PSUM bank of fp32 results.
+const NEURONCORE: &[MmaShape] = &[MmaShape {
+    m: 128,
+    n: 512,
+    k: 128,
+}];
+
 pub fn shapes_for(arch: Arch) -> &'static [MmaShape] {
     match arch {
         Arch::AppleM3 | Arch::AppleM4 => APPLE,
         Arch::GraniteRapids => AMX,
+        Arch::NeuronCoreV3 | Arch::NeuronCoreV4 => NEURONCORE,
         Arch::AdaLovelace => &ADA,
         Arch::Hopper => &HOPPER,
         Arch::Blackwell => &BLACKWELL,

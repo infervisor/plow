@@ -18,6 +18,8 @@ pub enum Vendor {
     Apple,
     /// Intel Xeon CPU, run by the plowrt CPU engine (no device; one executor per core).
     Intel,
+    /// AWS Trainium: NeuronCores with software-managed SRAM (see [`crate::aws`]).
+    Aws,
 }
 
 /// Microarchitecture generation. Drives tile-shape selection in the cost model.
@@ -40,11 +42,17 @@ pub enum Arch {
     AppleM4,
     /// Intel Xeon 6 P-core (Granite Rapids): AVX-512 + AMX-BF16/FP16.
     GraniteRapids,
+    /// AWS Trainium2 (trn2).
+    NeuronCoreV3,
+    /// AWS Trainium3 (trn3).
+    NeuronCoreV4,
 }
 
 /// On-package memory technology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemKind {
+    /// HBM of a generation the vendor does not state (Trainium).
+    Hbm,
     Hbm2e,
     Hbm3,
     Hbm3e,
@@ -207,6 +215,8 @@ pub enum InterconnectKind {
     NvLink,
     /// AMD Infinity Fabric (xGMI).
     InfinityFabric,
+    /// AWS NeuronLink.
+    NeuronLink,
 }
 
 /// A GPU's fast peer interconnect. `None` on a [`GpuSpec`] means no fast fabric:

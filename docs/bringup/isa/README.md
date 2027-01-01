@@ -23,6 +23,8 @@ primary source, treat as a hypothesis.
 | `Gfx1201` | `gfx1201` | Radeon AI PRO R9700 | [gfx1201.md](gfx1201.md) | none | `runtime/amd/` (`PLOW_GFX12` arms) | `PLOW_HIP_ARCH=gfx1201 scripts/build_gfx942.sh` |
 | `Metal3` | `metal3` | Apple M4 Pro | [apple-gpu.md](apple-gpu.md) | `recipes/infervisor/*/metal3-*` | `runtime/apple/*.metal` | MSL source compiled at load by plowrt (no offline step) |
 | `Amx`, `Avx512`, `CpuRef` | `amx`, `avx512`, `cpu` | Xeon 6 (Granite Rapids); avx512 tier also EPYC Zen 4 | [x86-avx512-amx.md](x86-avx512-amx.md) | `recipes/infervisor/*/xeon6-*` | `runtime/cpu/dev/{amx,avx512}` | `crates/plowrt/build.rs` |
+| `Trn2` | `trn2` | none yet (Trainium2 is described, not supported) | [trn2.md](trn2.md) | none | none | none: `plowc` refuses the target |
+| `Trn3` | `trn3` | none yet (Trainium3, documentation only) | [trn3.md](trn3.md), on top of trn2.md | none | none | none: `plowc` refuses the target |
 
 `Sm100a` (B200, `tcgen05`/TMEM) exists in `IsaLevel` but no plow recipe ships it; it has no
 reference file yet. Do not use `sm120.md` for it: the two levels share a product name, not
@@ -30,10 +32,11 @@ instructions.
 
 ## Where the numbers live
 
-* Datasheet capability per SKU: `GpuSpec` in `crates/hwspec/src/{nvidia,amd,apple,intel}/`.
+* Datasheet capability per SKU: `GpuSpec` in `crates/hwspec/src/{nvidia,amd,apple,intel,aws}/`.
   `MemorySpec::bandwidth_for_bound()` falls back to the datasheet peak when no measured value is
   registered ([target.md](../target.md) "Two denominators").
-* Instruction availability: `IsaLevel::caps()`; AMD LDS/tile budget: `IsaLevel::geometry()`.
+* Instruction availability: `IsaLevel::caps()`; AMD LDS/tile budget: `IsaLevel::geometry()`;
+  NeuronCore engines, operand types and matmul rates: `IsaLevel::neuron()`.
 * AMD instruction primitives: `runtime/amd/amd_arch.h`; layer ownership:
   [docs/arch/14-amd-arch-divergence.md](../../arch/14-amd-arch-divergence.md) §3.
 * Calibrated ceilings: `scripts/bench/calibrate_ceilings.py` (one short lease per box) feeding

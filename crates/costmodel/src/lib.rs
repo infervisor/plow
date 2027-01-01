@@ -70,6 +70,8 @@ pub fn kernel_reservation_bytes(arch: Arch) -> u64 {
         Arch::AppleM3 | Arch::AppleM4 => 2 * 1024,
         // CPU core: the L2 budget holds operand tiles only; no barrier/descriptor carve-out.
         Arch::GraniteRapids => 0,
+        // NeuronCore: the compiler places every SBUF tile; nothing is resident.
+        Arch::NeuronCoreV3 | Arch::NeuronCoreV4 => 0,
     }
 }
 
