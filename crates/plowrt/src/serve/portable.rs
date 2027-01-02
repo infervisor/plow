@@ -1,6 +1,7 @@
 //! Explicit residency control for the slot engines: CPU, Metal and Trainium.
 use super::{
     admin::{err, LoadRequest, LoadResponse, UnloadRequest},
+    dp::MAX_DP,
     engine::CpuServe,
     mux::{self, MuxConfig},
     placement::DpSpec,
@@ -293,6 +294,7 @@ fn first_core(rank: usize, cores: u32) -> u32 {
 fn ranks_on(chips: Option<usize>, dp: &DpSpec, slug: &str) -> Result<usize, String> {
     match (chips, dp.ranks(slug, chips.unwrap_or(1))) {
         (_, 1) => Ok(1),
+        (Some(_), n) if n > MAX_DP => Err(format!("{slug}: --dp {n} exceeds {MAX_DP} ranks")),
         (Some(chips), n) if n <= chips => Ok(n),
         (Some(chips), n) => Err(format!(
             "{slug}: --dp {n} needs {n} Trainium chips, {chips} visible (NEURON_RT_VISIBLE_CORES)"
@@ -337,6 +339,10 @@ mod tests {
         assert_eq!(ranks(Some(4), "other=3"), Ok(1));
         let e = ranks(Some(4), "5").unwrap_err();
         assert!(e.contains("5 Trainium chips, 4 visible"), "{e}");
+        for dp in ["all", "33"] {
+            let e = ranks(Some(128), dp).unwrap_err();
+            assert!(e.contains("exceeds 32 ranks"), "{e}");
+        }
         for chips in [None, Some(1)] {
             assert_eq!(ranks(chips, "1"), Ok(1));
             assert_eq!(ranks(chips, "all"), Ok(1));
