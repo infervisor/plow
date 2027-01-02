@@ -8,6 +8,7 @@ import sys
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -19,6 +20,8 @@ if HAS_NKI:
     import nki
     import nki.language as nl
     import neuron_ops as ops
+    import step_program
+    import tile_program
     from nki._simulator import simulate_kernel, simulate_kernel_multi_rank
     # Two sums fill their PSUM tiles in turns, which the simulator takes for a missing first matmul.
     warnings.filterwarnings("ignore", r"nc_matmul\(accumulate=True\) without")
@@ -121,13 +124,16 @@ class Ops(unittest.TestCase):
         x, r, post, gain = random(P, 3, 2), random(P, 3, 2, seed=1), random(P, 3, seed=2), random(P, 3, seed=3)
         scale = np.full((P, 1), 0.7, np.float32)
         hidden = (r + rms_norm(x, post)) * 0.7
+        rms_scale, rms_bias = (np.full((P, 1), v / 0.7 ** 2, np.float32) for v in (1 / (3 * P), EPS))
         self.check(lambda o, *t: o.norm_residual_scale_norm(*t), [hidden, rms_norm(hidden, gain)],
-                   x, r, post, scale, gain, rows=2)
+                   x, r, post, rms_scale, rms_bias, scale, gain, rows=2)
 
     def test_norm_pair_add(self):
-        a, b, ga, gb = random(P, 3, 1), random(P, 3, 1, seed=1), random(P, 3, seed=2), random(P, 3, seed=3)
-        self.check(lambda o, a, ga, b, gb: [o.norm_pair_add(a, ga, b, gb)],
-                   [rms_norm(a, ga) + rms_norm(b, gb)], a, ga, b, gb)
+        for rows in (1, 2):
+            a, b, ga, gb = random(P, 3, rows), random(P, 3, rows, seed=1), random(P, 3, seed=2), random(P, 3, seed=3)
+            with self.subTest(rows=rows):
+                self.check(lambda o, *t: [o.norm_pair_add(*t)], [rms_norm(a, ga) + rms_norm(b, gb)],
+                           np.concatenate([a, 5 * b], 1), ga, gb, rows=rows)
 
     def test_linear(self):
         x, w, scale = random(P, 3, 2), random(P, 2 * 3 * P, seed=1), random(P, 2, seed=2)
@@ -148,12 +154,16 @@ class Ops(unittest.TestCase):
         self.check(body, [gelu(y[:, :2]) * y[:, 2:]], x, w, scale, rows=2)
 
     def test_norm_rope_sliding(self):
-        rows = 2
-        qkv, q_gain, k_gain = random(P, 8, rows), random(P, 2, seed=1), random(P, 2, seed=2)
-        angle = np.linspace([0, 1], [3, 7], P, dtype=np.float32)
+        for rows in (1, 2):
+            with self.subTest(rows=rows):
+                self.rope_sliding(rows)
+
+    def rope_sliding(self, rows):
+        qkv, q_gain, k_gain = random(P, 8, rows), *(np.full((P, 1), g, np.float32) for g in (0.8, 1.3))
+        angle = np.linspace(np.arange(rows), 3 + 4 * np.arange(rows), P, dtype=np.float32)
         want = []
         for h, gain in enumerate((q_gain, q_gain, k_gain)):
-            a, b = rms_norm(qkv[:, 2 * h:2 * h + 2], gain).transpose(1, 0, 2)
+            a, b = rms_norm(qkv[:, 2 * h:2 * h + 2], np.tile(gain, 2)).transpose(1, 0, 2)
             want += [a * np.cos(angle) - b * np.sin(angle), b * np.cos(angle) + a * np.sin(angle)]
         value = rms_norm(qkv[:, 6:], np.ones((P, 2)))
         self.check(lambda o, *t: o.norm_rope_sliding(*t), [np.stack(want, 1), value],
@@ -214,7 +224,7 @@ class Ops(unittest.TestCase):
         cores, half, heads, tiles, blocks = 8, 4, SHAPE["heads"], SHAPE["global_head"], SHAPE["global_blocks"]
         held = shape(rows)["open_rows"]
         raw = random(cores, P, tiles * heads + 1, rows, seed=1)
-        q_gain, k_gain = (np.abs(random(P, tiles, seed=s)) / 16 for s in (2, 3))
+        q_gain, k_gain = (np.full((P, 1), g, np.float32) for g in (0.05, 0.04))
         angle = np.linspace(np.zeros(rows), 3 + np.arange(rows), P, dtype=np.float32)
         keys, values = (random(cores, rows, blocks, P, 512, seed=s) for s in (4, 5))
         keys /= 8
@@ -232,10 +242,10 @@ class Ops(unittest.TestCase):
         for c in range(cores):
             group, rank = range(c // half * half, (c // half + 1) * half), c % half
             joined = np.concatenate([raw[g][:, -1:] for g in group], 1)
-            key = features(rotate(rms_norm(joined, k_gain)))
+            key = features(rotate(rms_norm(joined, np.tile(k_gain, tiles))))
             value = features(rms_norm(joined, np.ones((P, tiles))))
             mine = raw[c][:, :-1].reshape(P, tiles, heads * rows)
-            q = features(rotate(rms_norm(mine, q_gain))).reshape(-1, heads, rows)
+            q = features(rotate(rms_norm(mine, np.tile(q_gain, tiles)))).reshape(-1, heads, rows)
             out = np.zeros((P, tiles * heads, rows), np.float32)
             for n in range(rows):
                 weight = np.exp(np.einsum("fh,gbpf->hgbp", q[:, :, n], keys[group, n]))
@@ -302,13 +312,92 @@ class Ops(unittest.TestCase):
             # As many columns as a load: gate and up, both parts of down, and what the last view reads past.
             buffer = ops.sbuf(P, 2 * hidden * (share + P) + P, dtype=ops.BF16)
             tiles = o.expert_tiles(buffer)
-            for tile, part in zip((buffer[:, :2 * hidden * share], *tiles[1]), (into, top, low)):
+            for tile, part in zip((tiles.into, *tiles.down), (into, top, low)):
                 ops.nisa.tensor_copy(dst=tile, src=part)
             o.expert(ops.copied(x, ops.BF16), tiles, scale, weight, "gelu_tanh", start)
             return [start]
 
         self.check(body, [want + 1], x, into, down[:P], down[P:], scale, np.tile(weight, (P, 1)),
                    np.ones((P, hidden, rows), np.float32), rows=rows)
+
+    def test_the_cores_of_a_stack_share_out_the_listed_experts(self):
+        rows, slots, distinct = 4, 10, 17
+        hidden, share, experts = SHAPE["hidden"], SHAPE["expert_hidden"], SHAPE["experts"]
+        x, pairs, rest = random(P, hidden, rows), slots // 2, share - P
+        into = random(experts, P, 2 * hidden * share, seed=1) / 16
+        down = random(experts, share, hidden * P, seed=2)
+        scale = np.abs(random(experts, 4 + hidden, P, seed=3)) + 0.1
+        scale[:, [1, 3], 64:64 + rest] = scale[:, [1, 3], :rest]
+        weights = np.zeros((rows, experts), np.float32)
+        chosen = np.sort(np.random.default_rng(4).permutation(experts)[:distinct])
+        weights[np.arange(distinct) % rows, chosen] = np.linspace(0.1, 0.4, distinct)
+        weights[0, chosen[-1]] = 0.2
+        # Row 3 runs for nobody: what it chose is not run, and it gets nothing.
+        live = np.tile(np.float32([1, 1, 1, 0]), (P, 1))
+        chosen = np.array([e for e in chosen if weights[:3, e].any()])
+        want = np.zeros((rows, hidden * P), np.float32)
+        for e in chosen:
+            features = [np.concatenate([scale[e, 2 * h], scale[e, 2 * h + 1, :rest]]) for h in range(2)]
+            gate, up = (np.einsum("pkn,pkh->nh", x, into[e].reshape(P, 2, hidden, share)[:, h]) * features[h]
+                        for h in range(2))
+            want += (gelu(gate) * up * weights[:, e:e + 1] * live[0][:, None]) @ down[e] * scale[e, 4:].reshape(-1)
+
+        # Which slot of a pair row `i` of the load of down goes to, and its place there.
+        def down_row(i):
+            at, column = divmod(i, 3)
+            if column < 2:
+                return column, at
+            return at // 64, P + at % 64 if at % 64 < rest else 1e7
+
+        ids, tiles = np.arange(experts)[:, None], np.arange(P)[None]
+        column = np.arange(3 * P).reshape(3, 1, P)
+        to = np.vectorize(lambda i: down_row(i)[0])(column)
+        numbers = [ids < tiles, np.ones((experts, P))] + [ids * (tiles % 2 == j) for j in range(2)]
+        numbers += [ids * (to[c] == j) for c in range(3) for j in range(2)]
+        numbers = np.concatenate(numbers, 1).astype(np.float32)
+        select = np.repeat(np.eye(experts, slots, dtype=np.float32), P, 1)
+        zeros, got = np.zeros((P, hidden, rows), np.float32), []
+        bf16 = tile_program.numpy_dtype("bfloat16")
+        into, down, numbers, select = (t.astype(bf16) for t in (into, down, numbers, select))
+
+        def kernel(x, into, down, scale, weights, live, numbers, places, select, start):
+            o, out = ops.Ops(shape(rows), 8, rows), ops.load(start)
+            select = ops.load(select)
+            hot, weight, indices, needed = o.list_experts(ops.load(weights), ops.load(live), ops.load(numbers),
+                                                          ops.load(places), slots)
+            scales = o.slot_scales(ops.load(scale), hot)
+            pair = [ops.sbuf(P, 2, 2 * hidden * share, dtype=ops.BF16), ops.sbuf(P, 3, hidden * P, dtype=ops.BF16)]
+            for tile in pair:
+                ops.nisa.memset(tile, 0.0)
+            for s in range(slots):
+                if s % 2 == 0:
+                    o.load_pair(pair, into, down, 0, indices, s // 2)
+                o.expert(ops.copied(ops.load(x), ops.BF16), o.slot_tiles(pair, s % 2),
+                         scales[:, s * (4 + hidden):(s + 1) * (4 + hidden)],
+                         o.slot_weight(weight, select[:slots, s * P:(s + 1) * P]), "gelu_tanh", out)
+            result = []
+            for tile in (out, needed):
+                result.append(nl.ndarray(tile.shape, dtype=tile.dtype, buffer=nl.shared_hbm))
+                ops.nisa.dma_copy(dst=result[-1], src=tile)
+            return tuple(result)
+
+        for core in range(2):
+            def rank(slot):
+                return 2 * slot + core
+
+            slot, row = 2 * np.arange(pairs)[None, :, None], np.arange(P)[:, None, None]
+            gate_up, lower = row + P * np.arange(2), row + P * np.arange(3)
+            to, place = np.vectorize(down_row)(lower)
+            places = [np.tile(rank(np.arange(slots)), (P, 1)), rank(slot + gate_up % 2), rank(slot + to),
+                      np.tile(gate_up // 2, (1, pairs, 1)), np.tile(place, (1, pairs, 1))]
+            places = np.concatenate([p.reshape(P, -1) for p in places], 1).astype(np.float32)
+            out, needed = simulate_kernel(nki.jit(kernel), (x, into, down, scale.reshape(experts, -1), weights, live, numbers,
+                                                            places, select, zeros), {})
+            np.testing.assert_array_equal(np.asarray(needed), np.full((P, 1), len(chosen)))
+            got.append(np.asarray(out, np.float32))
+        want = want.reshape(rows, hidden, P).transpose(2, 1, 0)
+        self.assertLess(np.abs(sum(got) - want).max(), 2e-2 * np.abs(want).max())
+        self.assertGreater(min(np.abs(g).max() for g in got), 0)
 
     def test_router_keeps_the_best_eight_of_every_row(self):
         for rows in (1, 4):
@@ -333,16 +422,6 @@ class Ops(unittest.TestCase):
 
         self.check(body, [np.full((P, 1), weights[0, e]) for e in ids], weights, logits,
                    np.float32([[0, 0, 0, 2, 3]]))
-
-    def test_a_fixed_expert_takes_its_weight_of_every_row(self):
-        weights, select = random(4, P), np.zeros((P, 2 * P), np.float32)
-        select[64], select[65] = np.repeat([[1, 0]], P, 1), np.repeat([[0, 1]], P, 1)
-
-        def body(o, weights, select):
-            by_expert, select = o.by_expert(weights), ops.copied(select, ops.BF16)
-            return [o.fixed_routing_weight(by_expert, select[:, i * P:(i + 1) * P]) for i in range(2)]
-
-        self.check(body, [np.tile(weights[:, e], (P, 1)) for e in (64, 65)], weights, select, rows=4)
 
     def test_quantized_rows_round_trip(self):
         x = random(P, 256)
@@ -375,6 +454,9 @@ class Ops(unittest.TestCase):
             kv_row = (g * P * group * 2 + within * group * 2 + 2 * a + 1) * blocks + block
             scale_row = (within * rows + np.arange(rows)) * blocks + block
             row = np.stack([open_row, kv_row, scale_row, open_row], 1).astype(np.uint32)
+            # The first of several rows runs for nobody and writes past the end.
+            live = np.arange(rows) >= (rows > 1)
+            row[~live] = [2 * layer, 4 * blocks * layer, 2 * blocks * layer, 2 * layer]
             places = np.int32([[open_row[n] - within[n] * group, kv_row[n] - (within[n] * group * 2 + 1) * blocks,
                                 n * blocks + block, n * blocks]])
             key, value, opened = random(P, 2, rows), random(P, 2, rows, seed=1), random(P, 256, seed=2)
@@ -388,11 +470,11 @@ class Ops(unittest.TestCase):
                 o.append_sliding(slot, row, key, value, caches[0], caches[1], caches[2])
 
             kv, open_keys, v_scale = self.caches(append, [kv, open_keys, v_scale], row, key, value, rows=rows)
-            np.testing.assert_allclose(open_keys[layer + open_row], features(key).T, rtol=1e-2)
-            self.assertEqual(np.count_nonzero(open_keys.any(1)), rows)
+            np.testing.assert_allclose(open_keys[layer + open_row[live]], features(key).T[live], rtol=1e-2)
+            self.assertEqual(np.count_nonzero(open_keys.any(1)), live.sum())
             got = kv[2 * blocks * layer + kv_row] * v_scale[blocks * layer + scale_row]
-            np.testing.assert_allclose(got, features(value).T, atol=0.1 * np.abs(value).max())
-            self.assertEqual(np.count_nonzero(kv.any(1)), rows)
+            np.testing.assert_allclose(got[live], features(value).T[live], atol=0.1 * np.abs(value).max())
+            self.assertEqual(np.count_nonzero(kv.any(1)), live.sum())
 
             def seal(o, caches, places):
                 o.seal_sliding(slot, [ops.register(places, i) for i in range(4)], *caches)
@@ -446,17 +528,63 @@ class Ops(unittest.TestCase):
         got, = self.caches(cut, [scales], keep, np.int32([[n * blocks]]), rows=rows)
         np.testing.assert_array_equal(got, want.reshape(-1, 1))
 
-    def next_tokens(self, logits, draws):
-        """The ids `[rows]` for `logits [cores, chunks, 512]`, the same for every row of `draws`."""
+    def test_an_exchange_sums_the_cores_of_its_group(self):
+        cores, halves = 8, np.arange(8).reshape(2, 4)
+        for columns in (ops.GATHERED, ops.GATHERED + 8):
+            x = random(cores, P, 2, columns // 2)
+
+            def kernel(x):
+                o, out = ops.Ops(SHAPE, cores, 1), []
+                # The same site twice: the second sum takes the first one's buffer.
+                for group in (o.chip, o.halves, o.chip):
+                    tile = o.exchange(ops.load(x), group, "site", ops.FP32)
+                    out.append(nl.ndarray(tile.shape, dtype=tile.dtype, buffer=nl.shared_hbm))
+                    ops.nisa.dma_copy(dst=out[-1], src=tile)
+                return tuple(out)
+
+            got = simulate_kernel_multi_rank(nki.jit(kernel), [(v,) for v in x], [{}] * cores, cores)
+            for c in range(cores):
+                half = x[halves[c // 4]].sum(0)
+                for g, want in zip(got[c], (x.sum(0), half, x.sum(0))):
+                    np.testing.assert_allclose(np.asarray(g), want, atol=1e-4)
+
+    def test_a_row_with_a_nan_is_told_apart(self):
+        x = random(P, 2, 3)
+        x[77, 1, 1] = np.nan
+        self.check(lambda o, x: [o.nan_rows(ops.copied(x, ops.BF16))], [np.float32([[0], [1], [0]])], x, rows=3)
+
+    def test_held_loads_go_out_on_release(self):
+        issued = []
+        loads = [(layer, lambda buffer, i=i: issued.append((i, buffer))) for i, layer in enumerate("aaabbb")]
+        stream = step_program.LayerStream([np.zeros((1, 1)) for _ in range(3)], loads)
+        stream.start()
+        stream.hold("a")
+        next(stream), next(stream), next(stream)
+        self.assertEqual([i for i, _ in issued], [0, 1, 2])
+        with mock.patch.object(ops, "nisa") as isa:
+            stream.release(None)
+            self.assertEqual(isa.tensor_copy.call_count, 2)
+        next(stream)
+        self.assertEqual([i for i, _ in issued], [0, 1, 2, 3, 4, 5])
+        for i, buffer in issued:
+            self.assertIs(buffer, stream.buffers[i % 3])
+
+    def next_tokens(self, logits, draws, nan=None):
+        """The ids `[rows]` for `logits [cores, chunks, 512]`, the same for every row of `draws`, and those the
+        host gets. `nan`: where a core's input is one."""
         (cores, chunks, _), rows = logits.shape, len(draws)
 
-        def kernel(chunk, x, core, draw):
+        def kernel(chunk, x, core, draw, needed):
             o = ops.Ops(shape(rows) | {"vocab_chunks": chunks}, cores, rows)
-            core = ops.load(core)
-            best, where = o.head(ops.load(x), iter([ops.load(chunk[c]) for c in range(chunks)]))
-            token = o.next_token(best, where, core[:, :cores], core[:, cores:], ops.load(draw), SOFTCAP, 64)
-            out = nl.ndarray((rows, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
-            ops.nisa.dma_copy(dst=out, src=token)
+            core, x = ops.load(core), ops.load(x)
+            best, where = o.head(x, iter([ops.load(chunk[c]) for c in range(chunks)]))
+            token, nan, most = o.next_token(
+                best, where, core[:, :cores], core[:, cores:], ops.load(draw), SOFTCAP, 64,
+                o.nan_rows(ops.copied(x, ops.BF16)), ops.load(needed))
+            out = nl.ndarray((2 * rows + 1, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
+            values = ops.copied(token, ops.UINT32), o.flagged(token, nan, 2 ** 30), most
+            for at, value in zip((0, rows, 2 * rows), values):
+                ops.nisa.dma_copy(dst=out[at:at + value.shape[0]], src=value)
             return out
 
         x = np.zeros((P, 3, rows), np.float32)
@@ -467,17 +595,25 @@ class Ops(unittest.TestCase):
             chunk[:, 0] = logits[c][:, None]
             first = [(c * chunks + k) * 512 for k in range(chunks)]
             core = np.tile(np.float32([float(i == c) for i in range(cores)] + first), (P, 1))
-            args.append((chunk, x, core, np.float32(draws)))
+            args.append((chunk, x.copy(), core, np.float32(draws), np.full((P, 1), 60 - c, np.float32)))
+        if nan:
+            args[nan[0]][1][nan[1:]] = np.nan
         got = simulate_kernel_multi_rank(nki.jit(kernel), args, [{}] * cores, cores)
         got = np.stack([np.asarray(g).ravel() for g in got])
         self.assertTrue((got == got[0]).all())
-        return got[0]
+        self.assertEqual(got[0, -1], 60)
+        return got[0, :rows], got[0, rows:-1]
 
     def test_next_token_is_the_best_over_all_cores(self):
         logits = random(4, 8, 512)
         # Whatever else a greedy row draws.
-        got = self.next_tokens(logits, [[0, 0, 1, 1e9], [0, 0.99, 0.5, 3]])
-        self.assertEqual(got.tolist(), [logits.argmax()] * 2)
+        draws = [[0, 0, 1, 1e9], [0, 0.99, 0.5, 3]]
+        for ids in self.next_tokens(logits, draws):
+            self.assertEqual(ids.tolist(), [logits.argmax()] * 2)
+        # A NaN on one core, in its last tile, reaches the ids every core reports.
+        ids, reported = self.next_tokens(logits, draws, nan=(2, 5, 2, 1))
+        self.assertEqual([ids[0], reported[0]], [logits.argmax()] * 2)
+        self.assertGreaterEqual(reported[1], 2 ** 30)
 
     def test_next_token_samples_like_the_host(self):
         logits = 2 * random(4, 8, 512)
@@ -488,7 +624,21 @@ class Ops(unittest.TestCase):
         draws = [(1 / (0.5 + i % 4 / 2), u[i], *limits[i % 6]) for i in range(64)]
         want = [sampled(logits, *draw) for draw in draws]
         self.assertGreater(sum(past for _, past in want), 3)
-        self.assertEqual(self.next_tokens(logits, draws).tolist(), [token for token, _ in want])
+        for ids in self.next_tokens(logits, draws):
+            self.assertEqual(ids.tolist(), [token for token, _ in want])
+
+    def test_a_row_that_runs_for_nobody_keeps_its_token(self):
+        def kernel(live, new, old):
+            o = ops.Ops(SHAPE, 1, 4)
+            new, old = (ops.copied(ops.load(x), ops.FP32) for x in (new, old))
+            out = nl.ndarray((4, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
+            ops.nisa.dma_copy(dst=out, src=ops.copied(o.live_rows(ops.load(live), new, old), ops.UINT32))
+            return out
+
+        live = np.tile(np.float32([1, 0, 1, 0]), (P, 1))
+        new, old = np.uint32([[262143], [1 << 30], [0], [5]]), np.uint32([[3], [262142], [7], [0]])
+        got = simulate_kernel(nki.jit(kernel), (live, new, old), {})
+        np.testing.assert_array_equal(np.asarray(got), [[262143], [262142], [0], [0]])
 
 
 if __name__ == "__main__":

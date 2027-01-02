@@ -11,10 +11,11 @@ Every core runs the same program, so what differs by core is a run-time address 
 with one costs at least 265 ns: copy such a slice to a fixed tile once instead (docs/bringup/isa/trn2.md §3).
 """
 import math
+import typing
 
 import nki.isa as nisa
 import nki.language as nl
-from nki.collectives import ReplicaGroup, all_reduce
+from nki.collectives import ReplicaGroup, all_gather, all_reduce
 
 FP32, BF16, FP8, INT32, UINT32 = nl.float32, nl.bfloat16, nl.float8_e4m3, nl.int32, nl.uint32
 P = 128
@@ -24,6 +25,8 @@ FP8_MAX = 240.0
 BANK = 512
 # What a score is replaced by once it is taken.
 LOWEST = -3e38
+# Up to this many columns it is faster to gather every core's tile and add them here than to all-reduce.
+GATHERED = 88
 ACTIVATIONS = {"gelu_tanh": nl.gelu_apprx_tanh}
 
 
@@ -102,6 +105,18 @@ def span(tensor, count, width, at=0, step=None, row=None):
     return tensor.ap([[step or width, count], [1, width]], offset=at, **moving)
 
 
+class ExpertTiles(typing.NamedTuple):
+    """An expert's weights in SBUF."""
+    # `[128, n]` that gate and up load to.
+    into: object
+    # `(k, part)`: stationary view of output part `part` for input tile `k`, gate's tiles before up's.
+    gate_up: typing.Callable
+    # `[partitions of the part, hidden tiles x 128]`.
+    down: list
+    # Partition on which the second part of the hidden features starts.
+    rest_at: int
+
+
 class Ops:
     """The kernels, with the tiles they share."""
 
@@ -112,40 +127,53 @@ class Ops:
         self.first_routed = 3
         # Query heads that read one global key-value head, over the cores of a half.
         self.half_heads = half * shape["heads"]
-        self.chip = ReplicaGroup([list(range(cores))])
-        self.halves = ReplicaGroup([list(range(half)), list(range(half, cores))])
-        self.ones, self.ones_row, self.ones_bf16 = sbuf(P, 1), sbuf(1, P), sbuf(P, 1, dtype=BF16)
-        for tile in (self.ones, self.ones_row, self.ones_bf16):
+        # The cores that exchange, and how many.
+        self.chip = ReplicaGroup([list(range(cores))]), cores
+        self.halves = ReplicaGroup([list(range(half)), list(range(half, cores))]), half
+        self.exchanged = {}
+        self.ones, self.ones_bf16 = sbuf(P, P), sbuf(P, 1, dtype=BF16)
+        for tile in (self.ones, self.ones_bf16):
             nisa.memset(tile, 1.0)
 
-    # Reductions along the partitions run on the Tensor Engine against a vector of ones.
+    # Reductions along the partitions run on the Tensor Engine against ones. A chained instruction costs
+    # about 200 ns whatever its size, so a sum and its spread over the partitions are one product.
 
-    def sum_features(self, x):
-        """`[128, tiles, n]` summed over features and tiles: `[1, n]` in PSUM."""
-        total = psum(1, x.shape[2])
-        for t in range(x.shape[1]):
-            nisa.nc_matmul(dst=total, stationary=self.ones, moving=x[:, t], accumulate=t > 0)
-        return total
+    def over_partitions(self, x):
+        """`[128, n]` summed over the partitions, on all of them, in PSUM."""
+        result = psum(P, x.shape[1])
+        nisa.nc_matmul(dst=result, stationary=self.ones, moving=x)
+        return result
 
     def on_all_partitions(self, row):
         """`[1, n]` repeated on 128 partitions."""
         result = psum(P, row.shape[1])
-        nisa.nc_matmul(dst=result, stationary=self.ones_row, moving=row)
+        nisa.nc_matmul(dst=result, stationary=self.ones[0:1], moving=row)
         return copied(result)
 
-    def inverse_rms(self, x):
-        """`1 / sqrt(mean(x^2) + eps)` of each of the `n` columns of `[128, tiles, n]`, on all partitions."""
-        total = self.sum_features(binary(x, x))
-        inverse = sbuf(1, x.shape[2])
-        nisa.activation(dst=inverse, op=nl.rsqrt, data=total, scale=1 / (P * x.shape[1]),
-                        bias=self.shape["eps"])
-        return self.on_all_partitions(inverse)
+    def inverse_rms(self, x, groups=1, scale=None, bias=None):
+        """`1 / sqrt(mean(x^2) + eps)` of each column over each of `groups` equal runs of tiles of
+        `[128, tiles, n]`: `[128, groups, n]`, the same on all partitions. `scale` and `bias [128, 1]`
+        replace one over the features and `eps`."""
+        tiles, n = x.shape[1] // groups, x.shape[2]
+        per_partition, inverse = sbuf(P, groups, n), sbuf(P, groups * n)
+        nisa.tensor_reduce(dst=per_partition, op=nl.add, axis=3,
+                           data=view(binary(x, x), (tiles * n, groups), (1, n), (n, tiles)))
+        nisa.activation(dst=inverse, op=nl.rsqrt,
+                        data=self.over_partitions(per_partition.reshape((P, groups * n))),
+                        scale=1 / (P * tiles) if scale is None else scale,
+                        bias=self.shape["eps"] if bias is None else bias)
+        return inverse.reshape((P, groups, n))
 
     def normed(self, x, inverse, gain, dtype=FP32):
         """`x * inverse * gain`; every feature of a tile has its own gain, every row its own inverse."""
         tiles, rows = x.shape[1:]
-        unit = binary(x, view(inverse, (0, tiles), (1, rows)))
-        return binary(unit, view(gain, (1, tiles), (0, rows)), dtype=dtype)
+        gain = view(gain, (1, tiles), (0, rows))
+        if rows == 1:
+            out = sbuf(*x.shape, dtype=dtype)
+            nisa.scalar_tensor_tensor(dst=out, data=x, op0=nl.multiply, operand0=inverse.reshape((P, 1)),
+                                      op1=nl.multiply, operand1=gain)
+            return out
+        return binary(binary(x, view(inverse, (0, tiles), (1, rows))), gain, dtype=dtype)
 
     # Linear algebra.
 
@@ -204,66 +232,84 @@ class Ops:
         inverse = self.inverse_rms(hidden)
         return hidden, [self.normed(hidden, inverse, gain, BF16) for gain in gains]
 
-    def norm_pair_add(self, a, a_gain, b, b_gain):
-        return binary(self.normed(a, self.inverse_rms(a), a_gain),
-                      self.normed(b, self.inverse_rms(b), b_gain), nl.add)
+    def norm_pair_add(self, both, a_gain, b_gain):
+        """The two halves of `both`'s tiles, each under its own norm, added. They share one reduction."""
+        half, inverse = both.shape[1] // 2, self.inverse_rms(both, 2)
+        return binary(self.normed(both[:, :half], inverse[:, 0], a_gain),
+                      self.normed(both[:, half:], inverse[:, 1], b_gain), nl.add)
 
-    def norm_residual_scale_norm(self, x, residual, post_gain, scale, gain):
-        total = binary(self.normed(x, self.inverse_rms(x), post_gain), residual, nl.add)
-        hidden = sbuf(*total.shape)
-        nisa.tensor_scalar(dst=hidden, data=total, op0=nl.multiply, operand0=scale)
+    def norm_residual_scale_norm(self, x, residual, post_gain, rms_scale, rms_bias, scale, gain):
+        """`rms_scale` and `rms_bias` are those of `inverse_rms` over `scale^2`: that puts the scale of `x`
+        into its norm, and the residual's into the addition."""
+        unit = self.normed(x, self.inverse_rms(x, 1, rms_scale, rms_bias), post_gain)
+        hidden = sbuf(*unit.shape)
+        nisa.scalar_tensor_tensor(dst=hidden, data=residual, op0=nl.multiply, operand0=scale, op1=nl.add,
+                                  operand1=unit)
         return hidden, self.norm(hidden, gain)
 
-    def exchange(self, x, group, dtype=BF16, parts=1):
-        """`x` summed over the cores of `group`, in `parts` collectives of equal width."""
+    def exchange(self, x, group, site, dtype=BF16):
+        """`x` summed over the cores of `group`. Every `site` has an output buffer of its own that lives on:
+        two exchanges of a group in a row then never share memory, and the runtime leaves out a handshake
+        of 4 us."""
+        group, cores = group
         x = x if x.dtype == dtype else copied(x, dtype)
-        out = sbuf(*x.shape, dtype=dtype)
-        flat = (x.shape[0], math.prod(x.shape[1:]))
-        wide = flat[1] // parts
-        for at in range(0, flat[1], wide):
-            all_reduce([x.reshape(flat)[:, at:at + wide]], [out.reshape(flat)[:, at:at + wide]], group, nl.add)
+        rows, wide = x.shape[0], math.prod(x.shape[1:])
+        gathers = wide <= GATHERED
+        shape = (rows, (cores if gathers else 1) * wide)
+        if (site, shape) not in self.exchanged:
+            self.exchanged[site, shape] = sbuf(*shape, dtype=dtype, name=f"exchanged{len(self.exchanged)}")
+        result = self.exchanged[site, shape]
+        if not gathers:
+            all_reduce([x.reshape((rows, wide))], [result], group, nl.add)
+            return result.reshape(x.shape)
+        all_gather([x.reshape((rows, wide))], [result], group, 1)
+        out = sbuf(*x.shape)
+        nisa.tensor_reduce(dst=out.reshape((rows, wide)), op=nl.add, data=view(result, (1, wide), (wide, cores)),
+                           axis=2)
         return out
 
     # Sliding attention: a core owns one key-value head and the two query heads that read it.
 
-    def rotated(self, a, b, cos, sin):
-        """Features `a` and `b` of a head, `[128, n]` each, rotated against each other."""
-        ac, bs, bc, as_ = binary(a, cos), binary(b, sin), binary(b, cos), binary(a, sin)
-        return ac, bs, bc, as_
-
     def norm_rope_sliding(self, qkv, q_gain, k_gain, cos, sin):
         """`qkv`: two query heads, a key head and a value head, two tiles each. Returns the rotated
-        queries and key `[128, 6, rows]` and the value, which takes only the norm."""
-        rows, tiles = self.rows, self.shape["sliding_head"]
-        queries = self.shape["heads"]
-        inverse = [self.inverse_rms(qkv[:, h * tiles:(h + 1) * tiles]) for h in range(queries + 2)]
-        for h, r in enumerate(inverse):
-            for t in range(h * tiles, (h + 1) * tiles):
-                binary(qkv[:, t], r, dst=qkv[:, t])
-        out = sbuf(P, (queries + 1) * tiles, rows)
-        for h in range(queries + 1):
-            gain, pair = q_gain if h < queries else k_gain, []
-            for t in range(2):
-                pair.append(sbuf(P, rows))
-                nisa.tensor_scalar(dst=pair[t], data=qkv[:, h * 2 + t], op0=nl.multiply,
-                                   operand0=gain[:, t:t + 1])
-            ac, bs, bc, as_ = self.rotated(*pair, cos, sin)
-            binary(ac, bs, nl.subtract, dst=out[:, h * 2])
-            binary(bc, as_, nl.add, dst=out[:, h * 2 + 1])
-        return out, qkv[:, (queries + 1) * tiles:]
+        queries and key `[128, 6, rows]` and the value, which takes only the norm. A gain is one tile wide:
+        it is the same number for a whole head."""
+        rows, queries, turning = self.rows, self.shape["heads"], self.shape["heads"] + 1
+        inverse = self.inverse_rms(qkv, queries + 2)
+        unit = sbuf(P, turning, 2, rows)
+        gains = (0, queries, q_gain), (queries, 1, k_gain)
+        if rows == 1:
+            for h, n, gain in gains:
+                nisa.scalar_tensor_tensor(
+                    dst=unit.reshape((P, turning, 2))[:, h:h + n], data=view(qkv, (2, n), (1, 2), at=h * 2),
+                    op0=nl.multiply, operand0=gain, op1=nl.multiply, operand1=view(inverse, (1, n), (0, 2), at=h))
+        else:
+            scale = sbuf(P, turning, rows)
+            for h, n, gain in gains:
+                nisa.tensor_scalar(dst=scale[:, h:h + n], data=inverse[:, h:h + n], op0=nl.multiply, operand0=gain)
+            binary(view(qkv, (2 * rows, turning), (rows, 2), (1, rows)),
+                   view(scale, (rows, turning), (0, 2), (1, rows)), dst=unit)
+        value = binary(qkv[:, 2 * turning:], view(inverse, (0, 2), (1, rows), at=turning * rows))
+        by_cos, by_sin = (binary(unit, view(angle, (0, turning), (0, 2), (1, rows))) for angle in (cos, sin))
+        out = sbuf(P, 2 * turning, rows)
+
+        def half(tile, t):
+            return view(tile, (2 * rows, turning), (1, rows), at=t * rows)
+
+        binary(half(by_cos, 0), half(by_sin, 1), nl.subtract, dst=half(out, 0))
+        binary(half(by_cos, 1), half(by_sin, 0), nl.add, dst=half(out, 1))
+        return out, value
 
     def self_scores(self, q, k):
         """Each query head of `q` against the token's own key: `[128, heads, rows]`, on all partitions."""
-        tiles, heads = self.shape["sliding_head"], self.shape["heads"]
-        out = sbuf(P, heads, self.rows)
-        for h in range(heads):
-            total = psum(1, self.rows)
-            for t in range(tiles):
-                nisa.nc_matmul(dst=total, stationary=self.ones, moving=binary(q[:, h * tiles + t], k[:, t]),
-                               accumulate=t > 0)
-            result = psum(P, self.rows)
-            nisa.nc_matmul(dst=result, stationary=self.ones_row, moving=copied(total))
-            nisa.tensor_copy(dst=out[:, h], src=result)
+        tiles, heads, rows = self.shape["sliding_head"], self.shape["heads"], self.rows
+        products = binary(view(q, (tiles * rows, heads), (rows, tiles), (1, rows)),
+                          view(k, (0, heads), (rows, tiles), (1, rows)))
+        per_partition, out = sbuf(P, heads, rows), sbuf(P, heads, rows)
+        nisa.tensor_reduce(dst=per_partition, op=nl.add, axis=3,
+                           data=view(products, (tiles * rows, heads), (1, rows), (rows, tiles)))
+        nisa.tensor_copy(dst=out.reshape((P, heads * rows)),
+                         src=self.over_partitions(per_partition.reshape((P, heads * rows))))
         return out
 
     def attention_sliding(self, ring, open_keys, q, v, self_scores, k_scale, v_scale, mask, is_open,
@@ -309,10 +355,8 @@ class Ops:
         nisa.tensor_reduce(dst=over_blocks, op=nl.add, data=weight, axis=3)
         nisa.tensor_copy(dst=own_score, src=view(self_scores, (1, group), (rows, heads), at=first))
         nisa.activation(dst=own, op=nl.exp, data=own_score)
-        total, inverse = psum(1, width), sbuf(1, width)
-        nisa.nc_matmul(dst=total, stationary=self.ones, moving=over_blocks.reshape((P, width)))
-        nisa.reciprocal(dst=inverse, data=binary(total, own[0:1].reshape((1, width)), nl.add))
-        inverse = self.on_all_partitions(inverse).reshape((P, group, heads))
+        total, inverse = self.over_partitions(over_blocks.reshape((P, width))), sbuf(P, group, heads)
+        nisa.reciprocal(dst=inverse.reshape((P, width)), data=binary(total, own.reshape((P, width)), nl.add))
 
         summed = psum(P, tiles, group, heads)
         for row in range(group):
@@ -335,12 +379,12 @@ class Ops:
     # heads. Each projects a key tile and two query heads, and holds every fourth block of the cache.
 
     def rotated_global(self, x, inverse, gain, cos, sin):
-        """`[128, 4, n]` normed; only tiles 0 and 2 rotate."""
+        """`[128, 4, n]` normed under a gain that is the same number for the whole head; only tiles 0 and 2
+        rotate."""
         tiles, n = x.shape[1:]
         z, out = sbuf(P, tiles, n), sbuf(P, tiles, n)
-        for t in range(tiles):
-            nisa.scalar_tensor_tensor(dst=z[:, t], data=x[:, t], op0=nl.multiply, operand0=gain[:, t:t + 1],
-                                      op1=nl.multiply, operand1=inverse)
+        nisa.scalar_tensor_tensor(dst=z, data=x, op0=nl.multiply, operand0=gain, op1=nl.multiply,
+                                  operand1=view(inverse, (0, tiles), (1, n)))
         each = ((0, n // self.rows), (1, self.rows))
         ac, bs, bc, as_ = (
             binary(view(z[:, t], (self.rows, n // self.rows), (1, self.rows)), view(turn, *each),
@@ -365,7 +409,7 @@ class Ops:
         nisa.memset(shared, 0.0)
         nisa.tensor_copy(dst=view(shared, (half_width, tiles), (1, width), register=first_query), src=own)
         nisa.tensor_copy(dst=view(shared, (1, rows), at=keys, register=first_key), src=qkv[:, tiles * heads])
-        shared = self.exchange(shared, self.halves)
+        shared = self.exchange(shared, self.halves, "queries")
         def by_row(count, register=None):
             """Heads innermost: a row's eight are then the columns of one product."""
             tile = sbuf(P, tiles, count, self.half_heads, dtype=BF16)
@@ -414,12 +458,11 @@ class Ops:
         width, half_width, planes = heads * rows, all_heads * rows, rows * blocks
         k_scale, ln_v_scale = scales[:, :planes], scales[:, planes:2 * planes]
         over_v_scale = copied(scales[:, 2 * planes:], BF16)
-        own_score = sbuf(1, width)
-        nisa.activation(dst=own_score, op=nl.exp, data=self.sum_features(
-            binary(view(own, (width, tiles), (rows, heads), (1, rows)),
-                   view(key, (rows, tiles), (0, heads), (1, rows)),
-                   dst=sbuf(P, tiles, heads, rows)).reshape((P, tiles, width))))
-        own_weight = self.on_all_partitions(own_score)
+        products = binary(view(own, (width, tiles), (rows, heads), (1, rows)),
+                          view(key, (rows, tiles), (0, heads), (1, rows)))
+        own_score, own_weight = sbuf(P, width), sbuf(P, width)
+        nisa.tensor_reduce(dst=own_score, op=nl.add, data=view(products, (1, width), (width, tiles)), axis=2)
+        nisa.activation(dst=own_weight, op=nl.exp, data=self.over_partitions(own_score))
 
         # Per tile, then the weights: heads outermost, so that this core's are contiguous.
         part, total_row = sbuf(P, (tiles + 1) * half_width), sbuf(1, half_width)
@@ -454,7 +497,7 @@ class Ops:
             binary(view(tile, *dims, register=place), added, nl.add, dst=view(tile, *dims, register=place))
 
         nisa.tensor_copy(dst=part[:, tiles * half_width:], src=self.on_all_partitions(total_row))
-        part = self.exchange(part, self.halves, FP32)
+        part = self.exchange(part, self.halves, "values", FP32)
 
         def mine(t):
             return view(part, (1, width), at=t * half_width, register=first_query)
@@ -496,10 +539,10 @@ class Ops:
         return codes, scale, inverse
 
     def write_rows(self, tensor, first, row, tile):
-        """`tile [rows, n]` to rows `first + row` of `tensor [_, n]`."""
+        """`tile [rows, n]` to rows `first + row` of `tensor [_, n]`. A row past the end is not written."""
         n = tensor.shape[1]
         nisa.dma_copy(dst=tensor.ap([[n, tile.shape[0]], [1, n]], offset=first * n, vector_offset=row,
-                                    indirect_dim=0), src=tile)
+                                    indirect_dim=0), src=tile, oob_mode=nisa.oob_mode.skip)
 
     def append_sliding(self, slot, row, key, value, kv, open_keys, v_scale):
         """The key stays BF16 until its block is full; the value is FP8 from the start."""
@@ -524,11 +567,12 @@ class Ops:
         """Softmax over each row's best eight experts, times each one's scale. Returns the routing weights
         and the logits `[rows, experts]`, and the best eight logits."""
         rows, experts = self.rows, self.shape["experts"]
-        logits = psum(rows, experts)
+        by_expert, by_row = psum(experts, rows), psum(rows, experts)
         for t in range(self.shape["hidden"]):
-            nisa.nc_matmul(dst=logits, stationary=x[:, t], moving=weight[:, t], accumulate=t > 0)
-        logits, best = copied(logits), sbuf(rows, 8)
-        nisa.max8(dst=best, src=logits)
+            nisa.nc_matmul(dst=by_expert, stationary=weight[:, t], moving=x[:, t], accumulate=t > 0)
+        nisa.nc_transpose(dst=by_row, data=copied(by_expert))
+        logits, best = copied(by_row), sbuf(rows, 8)
+        nisa.max8(dst=best, src=by_row)
 
         def exp_below_best(scores):
             lowered, out = sbuf(*scores.shape), sbuf(*scores.shape)
@@ -552,58 +596,61 @@ class Ops:
     def expert_tiles(self, buffer, back=None):
         """Where an expert lies in a buffer `[128, n]`: gate and up, then the two parts of down. `back`:
         buffers of its own for down."""
-        wide, narrow = 2 * self.shape["hidden"] * self.shape["expert_hidden"], self.shape["hidden"] * P
+        hidden, share = self.shape["hidden"], self.shape["expert_hidden"]
+        wide, narrow = 2 * hidden * share, hidden * P
         back = back or [buffer[:, wide + i * narrow:wide + (i + 1) * narrow] for i in range(2)]
-        return buffer, [tile[:n] for tile, n in zip(back, self.expert_parts())]
+
+        def gate_up(k, part):
+            # Output features are packed `share` wide. A full-width view reads past the second part's 48;
+            # a narrower one runs the matmul slower (docs/bringup/isa/trn2.md §2).
+            return view(buffer, (1, P), at=k * share + part * P)
+
+        return ExpertTiles(buffer[:, :wide], gate_up, [tile[:n] for tile, n in zip(back, self.expert_parts())], 0)
 
     def load_expert(self, tiles, experts_in, experts_out, at, expert=None):
         """Start the loads of expert `at` of the tensors, or of the one a register puts after it."""
-        hidden, share = self.shape["hidden"], self.shape["expert_hidden"]
-        into, back = tiles
-        wide, narrow = 2 * hidden * share, hidden * P
-        moving = {} if expert is None else dict(scalar_offset=expert, indirect_dim=0)
-        nisa.dma_copy(dst=into[:, :wide],
-                      src=experts_in.ap([[wide, P], [1, wide]], offset=at * P * wide, **moving))
+        share, moving = self.shape["expert_hidden"], {} if expert is None else dict(scalar_offset=expert, indirect_dim=0)
+        wide = tiles.into.shape[1]
+        nisa.dma_copy(dst=tiles.into, src=experts_in.ap([[wide, P], [1, wide]], offset=at * P * wide, **moving))
         first = 0
-        for tile in back:
-            nisa.dma_copy(dst=tile, src=experts_out.ap([[narrow, tile.shape[0]], [1, narrow]],
+        for tile in tiles.down:
+            rows, narrow = tile.shape
+            nisa.dma_copy(dst=tile, src=experts_out.ap([[narrow, rows], [1, narrow]],
                                                        offset=(at * share + first) * narrow, **moving))
-            first += tile.shape[0]
+            first += rows
 
-    def load_expert_scales(self, scales, first, count=1, expert=None):
-        """`[128, count x (4 + hidden tiles)]` of the experts from `first` of the model on."""
+    def load_expert_scales(self, scales, first, expert):
+        """`[128, 4 + hidden tiles]` of the expert a register puts after expert `first` of the model."""
         experts, columns = self.shape["experts"], 4 + self.shape["hidden"]
-        return load(span(scales, P, count * columns, at=first * P * columns, step=experts * columns,
-                         row=expert))
+        return load(span(scales, P, columns, at=first * P * columns, step=experts * columns, row=expert))
 
     def expert(self, x, tiles, scale, weight, act, out):
         """`out += weight * down(act(gate(x)) * up(x))` over this stack's share of the hidden features.
         `weight [128, rows]`, the same on all partitions."""
-        hidden, share, rows = self.shape["hidden"], self.shape["expert_hidden"], self.rows
-        into, back = tiles
+        hidden, rows = self.shape["hidden"], self.rows
+        whole, rest = self.expert_parts()
+        parts = slice(0, whole), slice(tiles.rest_at, tiles.rest_at + rest)
         gate, inner = [], []
         for half in range(2):
-            for t, used in enumerate(self.expert_parts()):
-                # Output features are packed `share` wide. A full-width view reads past the second tile's
-                # 48; a narrower one runs the matmul slower (docs/bringup/isa/trn2.md §2).
+            for t, used in enumerate(parts):
                 result = psum(P, rows)
                 for k in range(hidden):
-                    nisa.nc_matmul(dst=result, stationary=view(
-                        into, (1, P), at=(half * hidden + k) * share + t * P), moving=x[:, k],
-                        accumulate=k > 0)
-                column = scale[:used, half * 2 + t:half * 2 + t + 1]
+                    stationary = tiles.gate_up(half * hidden + k, t)
+                    nisa.nc_matmul(dst=result[:stationary.shape[1]], stationary=stationary, moving=x[:, k],
+                                   accumulate=k > 0)
+                column = scale[used, half * 2 + t:half * 2 + t + 1]
                 if half == 0:
-                    gate.append(sbuf(P, rows)[:used])
-                    nisa.activation(dst=gate[t], op=ACTIVATIONS[act], data=result[:used], scale=column)
+                    gate.append(sbuf(P, rows)[used])
+                    nisa.activation(dst=gate[t], op=ACTIVATIONS[act], data=result[used], scale=column)
                 else:
-                    up = sbuf(P, rows)[:used]
-                    nisa.scalar_tensor_tensor(dst=up, data=result[:used], op0=nl.multiply, operand0=column,
+                    up = sbuf(P, rows)[used]
+                    nisa.scalar_tensor_tensor(dst=up, data=result[used], op0=nl.multiply, operand0=column,
                                               op1=nl.multiply, operand1=gate[t])
-                    inner.append(binary(up, weight[:used], dst=sbuf(P, rows, dtype=BF16)[:used]))
+                    inner.append(binary(up, weight[used], dst=sbuf(P, rows, dtype=BF16)[used]))
         # As many output tiles per PSUM tile as a bank holds.
         most = BANK // rows
         down = [psum(P, min(most, hidden - c), rows) for c in range(0, hidden, most)]
-        for t, tile in enumerate(back):
+        for t, tile in enumerate(tiles.down):
             for m in range(hidden):
                 nisa.nc_matmul(dst=down[m // most][:, m % most], stationary=tile[:, m * P:(m + 1) * P],
                                moving=inner[t], accumulate=t > 0)
@@ -611,6 +658,102 @@ class Ops:
             n = result.shape[1]
             part = out[:, c:c + n]
             binary(part, binary(result, view(scale, (1, n), (0, rows), at=4 + c)), nl.add, dst=part)
+
+    # A wide batch routes to fewer than all experts. The two cores of a stack list the distinct ones and
+    # run every second each, in a fixed number of slots. An indirect load costs GpSimd 1.6 us whatever its
+    # size, so a pair of slots takes two: `[128, 2, n]` with gate and up of both, and `[128, 3, n]` with the
+    # 128 first rows of down of both, then the 48 others of slot 0 on partitions 0.. and of slot 1 on 64...
+
+    def list_experts(self, weights, live, numbers, places, slots):
+        """`weights [rows, experts]` are zero where a row did not choose an expert. `live [128, rows]` is zero
+        for a row that runs for no sequence: what it chose does not count, or it would take slots and change
+        the order in which the others add up theirs. `numbers` and `places` are the host's tables
+        (`devgen::neuron_step::tables`). Returns the slots' experts one-hot
+        `[experts, slots]`, their weights `[slots, rows]` BF16, the row indices of both loads per pair
+        `[128, pairs, n]`, and how many experts the batch needs, on all partitions."""
+        experts, rows, pairs = self.shape["experts"], self.rows, slots // 2
+        by_expert = self.by_expert(weights)
+        by_expert = binary(by_expert, live[:experts], dtype=BF16)
+        largest, chosen = sbuf(experts, 1), sbuf(experts, 1, dtype=BF16)
+        nisa.tensor_reduce(dst=largest, op=nl.maximum, data=by_expert, axis=1)
+        nisa.tensor_scalar(dst=chosen, data=largest, op0=nl.greater, operand0=0.0)
+        flag = copied(chosen)
+
+        def number(i):
+            return numbers[:, i * P:(i + 1) * P]
+
+        def summed(i):
+            result = psum(P, 1)
+            nisa.nc_matmul(dst=result, stationary=number(i), moving=chosen)
+            return copied(result)
+
+        # Chosen experts before each one, then all of them.
+        rank, needed = summed(0), summed(1)
+        hot = sbuf(experts, slots, dtype=BF16)
+        nisa.tensor_scalar(dst=hot, data=places[:, :slots], op0=nl.equal, operand0=rank, op1=nl.multiply,
+                           operand1=flag)
+        one_hot, picked = copied(hot), psum(slots, rows)
+        nisa.nc_matmul(dst=picked, stationary=hot, moving=by_expert)
+        slot_weights = copied(picked, BF16)
+
+        indices, tile, at = [], 2, slots
+        for n, rows_each in ((2, P), (3, self.shape["expert_hidden"])):
+            # The expert of each row's slot, by a product with its number on the experts of slot 0 or 1.
+            expert = psum(P, n, pairs)
+            for c in range(n):
+                for j in range(2):
+                    nisa.nc_matmul(dst=expert[:, c], stationary=number(tile + j + (2 * c if n == 3 else 0)),
+                                   moving=view(hot, (2, pairs), at=j), accumulate=j > 0)
+            tile += 2 if n == 2 else 6
+            ranks, offsets = (places[:, first:first + n * pairs].reshape((P, pairs, n))
+                              for first in (at, at + 5 * pairs))
+            at += n * pairs
+            # A slot with no expert points past the end, and its rows are not loaded.
+            skipped, first_row, index = (sbuf(P, pairs, n) for _ in range(3))
+            nisa.tensor_scalar(dst=skipped, data=ranks, op0=nl.greater_equal, operand0=needed, op1=nl.multiply,
+                               operand1=1e7)
+            binary(skipped, offsets, nl.add, dst=skipped)
+            nisa.tensor_scalar(dst=first_row, data=view(expert, (1, pairs), (pairs, n)), op0=nl.multiply,
+                               operand0=float(rows_each))
+            binary(first_row, skipped, nl.add, dst=index)
+            indices.append(copied(index, UINT32))
+        return one_hot, slot_weights, indices, needed
+
+    def load_pair(self, tiles, experts_in, experts_out, at, indices, pair):
+        """Start the loads of a pair of slots; `at`: the layer's first expert in the tensors."""
+        share = self.shape["expert_hidden"]
+        for tile, tensor, each, index in zip(tiles, (experts_in, experts_out), (P, share), indices):
+            n, wide = tile.shape[1:]
+            nisa.dma_copy(dst=tile, src=tensor.reshape((tensor.shape[0] * each, wide)).ap(
+                [[wide, P * n], [1, wide]], offset=at * each * wide, vector_offset=index[:, pair],
+                indirect_dim=0), oob_mode=nisa.oob_mode.skip)
+
+    def slot_tiles(self, pair, j):
+        """Slot `j` of a loaded pair."""
+        into, down = pair
+        share, rest = self.shape["expert_hidden"], self.expert_parts()[1]
+        wide, rest_at = into.shape[2], j * P // 2
+        flat = into.reshape((P, 2 * wide))
+
+        def gate_up(k, part):
+            first = j * wide + k * share + part * (P - rest_at)
+            return flat[:, first:min(first + P, 2 * wide)]
+
+        return ExpertTiles(None, gate_up, [down[:, j], down[rest_at:rest_at + rest, 2]], rest_at)
+
+    def slot_scales(self, by_expert, one_hot):
+        """`by_expert [experts, columns x 128]`, an expert's scale of every feature, as
+        `[128, slots x columns]` for the experts of `one_hot`."""
+        slots, columns = one_hot.shape[1], 4 + self.shape["hidden"]
+        out, most = sbuf(P, slots * columns), BANK // slots
+        for first in range(0, columns, most):
+            n = min(most, columns - first)
+            result = psum(P, n, slots)
+            for c in range(n):
+                at = (first + c) * P
+                nisa.nc_matmul(dst=result[:, c], stationary=by_expert[:, at:at + P], moving=one_hot)
+            nisa.tensor_copy(dst=view(out, (1, n), (columns, slots), at=first), src=result)
+        return out
 
     def routed_experts(self, logits, best, rank):
         """Which of its best experts a one-row step runs on this core, as registers."""
@@ -633,10 +776,10 @@ class Ops:
         nisa.nc_transpose(dst=turned, data=weights)
         return copied(turned, BF16)
 
-    def fixed_routing_weight(self, by_expert, one_hot):
-        """The row of `by_expert` that is one in `one_hot [experts, 128]`, on all partitions."""
+    def slot_weight(self, weights, one_hot):
+        """The row of `weights [slots, rows]` that is one in `one_hot [slots, 128]`, on all partitions."""
         picked = psum(P, self.rows)
-        nisa.nc_matmul(dst=picked, stationary=one_hot, moving=by_expert)
+        nisa.nc_matmul(dst=picked, stationary=one_hot, moving=weights)
         return copied(picked)
 
     # The tied head.
@@ -675,12 +818,22 @@ class Ops:
         nisa.tensor_reduce(dst=out, op=nl.maximum, data=binary(chosen, ids), axis=1)
         return top, out
 
-    def next_token(self, best, where, one_hot, first_ids, draw, softcap, most):
+    def nan_rows(self, x):
+        """`[rows, 1]`: one where row `n` of `x [128, tiles, n]` holds a NaN, else zero. Comparing scores with
+        a NaN finds none of them the best, which reads as token 0."""
+        total = psum(self.rows, 1)
+        for t in range(x.shape[1]):
+            nisa.nc_matmul(dst=total, stationary=x[:, t], moving=self.ones_bf16, accumulate=t > 0)
+        number = scaled(copied(total), nl.greater_equal, LOWEST)
+        return scaled(number, nl.multiply, -1.0, nl.add, 1.0)
+
+    def next_token(self, best, where, one_hot, first_ids, draw, softcap, most, nan, needed=None):
         """A token per row, `draw [rows, 4]`: 1 / temperature, u, top_p, top_k. The probabilities are the
         softmax of `softcap * tanh(score / softcap) / temperature`. A row keeps its `top_k` most likely ids, of
         those the fewest that reach `top_p`, and takes the id at `u` of their mass from the most likely one
         down. Past `most` ids a row without either limit goes on chunk by chunk.
-        1 / temperature = 0: the most likely id."""
+        1 / temperature = 0: the most likely id. Returns the ids FP32, and the largest of all cores' flags
+        `nan [rows, 1]` and of `needed [128, 1]`."""
         rows, cores = self.rows, one_hot.shape[1]
         n = self.shape["vocab_chunks"] * 8
         one_hot = one_hot[:rows]
@@ -705,19 +858,20 @@ class Ops:
             nisa.activation(dst=out, op=nl.exp, data=scaled(x, nl.subtract, highest, nl.multiply, sharpness))
             return out
 
-        # Every core fills its own slot of a zeroed row: its largest scores, then its mass, best score and id.
+        # Every core fills its own slot of a zeroed row: its largest scores, then the other values.
         squashed = squash(scores)
         mass = reduced(weigh(squashed, reduced(squashed, nl.maximum)), nl.add)
-        own, slots = self.largest(scores, most), sbuf(rows, cores * (most + 3))
+        values = [mass, top, top_id, nan] + ([] if needed is None else [needed[:rows]])
+        own, slots = self.largest(scores, most), sbuf(rows, cores * (most + len(values)))
         for c in range(cores):
             nisa.tensor_scalar(dst=slots[:, c * most:(c + 1) * most], data=own, op0=nl.multiply,
                                operand0=one_hot[:, c:c + 1])
-        for i, value in enumerate((mass, top, top_id)):
+        for i, value in enumerate(values):
             nisa.tensor_scalar(dst=slots[:, cores * (most + i):cores * (most + i + 1)], data=one_hot,
                                op0=nl.multiply, operand0=value)
-        slots = self.exchange(slots, self.chip, FP32)
+        slots = self.exchange(slots, self.chip, "scores", FP32)
         all_own = slots[:, :cores * most]
-        masses, tops, top_ids = (slots[:, cores * (most + i):cores * (most + i + 1)] for i in range(3))
+        masses, tops, top_ids, nans = (slots[:, cores * (most + i):cores * (most + i + 1)] for i in range(4))
         greedy = self.argmax(tops, top_ids)[1]
 
         # The most likely ids of all cores, their running mass, and the ones the row keeps.
@@ -758,12 +912,28 @@ class Ops:
         other_id = reduced(binary(binary(passed, shifted(passed), nl.subtract), ids), nl.add)
 
         found = self.either(among_likely, likely_id, binary(other_id, here))
-        sampled = reduced(self.exchange(scaled(one_hot, nl.multiply, found), self.chip, FP32), nl.maximum)
-        return copied(self.either(scaled(per_degree, nl.greater, 0.0), sampled, greedy), UINT32)
+        sampled = reduced(self.exchange(scaled(one_hot, nl.multiply, found), self.chip, "token", FP32), nl.maximum)
+        token = self.either(scaled(per_degree, nl.greater, 0.0), sampled, greedy)
+        if needed is not None:
+            needed = copied(reduced(slots[0:1, cores * (most + 4):], nl.maximum), UINT32)
+        return token, reduced(nans, nl.maximum), needed
+
+    def flagged(self, ids, flags, bit):
+        """`ids [rows, 1]` as UINT32, with `bit` where `flags` is one: an id that is NaN itself can become any
+        number."""
+        return binary(copied(ids, UINT32), copied(scaled(flags, nl.multiply, float(bit)), UINT32), nl.bitwise_or,
+                      dtype=UINT32)
 
     def either(self, condition, a, b):
         """`a` where `condition` is one, `b` where it is zero."""
         return binary(binary(a, condition), binary(b, scaled(condition, nl.multiply, -1.0, nl.add, 1.0)), nl.add)
+
+    def live_rows(self, live, new, old):
+        """`new [rows, 1]` where `live [128, rows]` is one, `old` where it is zero. FP32 and exact for ids."""
+        by_row = psum(self.rows, P, dtype=FP32)
+        nisa.nc_transpose(dst=by_row, data=live)
+        change = binary(binary(new, old, nl.subtract), copied(by_row[:, :1]))
+        return binary(old, change, nl.add)
 
     # Cache upkeep for one sequence. A `row` is a register with the sequence's row in the tensor.
 

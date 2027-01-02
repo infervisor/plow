@@ -1,16 +1,19 @@
 //! Decode of a Trainium packet on one chip through the serving wrapper, from caches saved for already
-//! prefilled prompts: `neuron_decode PACKET_DIR START_DIR.. [--steps N] [--temperature T] [--top-k K]
-//! [--top-p P]`, greedy by default. A start directory
+//! prefilled prompts: `neuron_decode PACKET_DIR START_DIR.. [--steps N] [--save FILE] [--temperature T]
+//! [--top-k K] [--top-p P]`, greedy by default. A start directory
 //! holds the one-slot cache tensors and `start.json`: `{"position": P, "token": T, "expect": {"<rows>":
 //! [..]}}`, with the tokens a reference gave for it in a run of that many rows.
 //!
 //! Runs each of the first prompts alone, all of them together, all in other slots, the same slots with
 //! prompts joining and leaving at different steps, and one prompt that others join and leave; each
 //! waiting for every step and with one step queued ahead. Prints a JSON line per run and fails when the
-//! steps queued ahead give other tokens than the same steps one at a time, or when a prompt's tokens
-//! depend on what the other slots did. They may depend on its own slot: that decides which core holds its
-//! part of a sum, and so the order of the sum. And they may depend on the rung of each step: with one
-//! step queued ahead a prompt changes rungs a step later than without.
+//! steps queued ahead give other tokens than the same steps one at a time. A prompt's tokens may depend on
+//! its slot and on the other prompts: they decide which core adds which part of a sum, and so its last bit.
+//! And they may depend on the rung of each step: with one step queued ahead a prompt changes rungs a step
+//! later than without.
+//!
+//! `--save` writes the tokens of every run. Two packets that differ only in their limited programs must
+//! give the same file.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -252,7 +255,7 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 }
 
 fn main() -> Result<()> {
-    let (mut dirs, mut steps) = (Vec::<PathBuf>::new(), 96);
+    let (mut dirs, mut steps, mut save) = (Vec::<PathBuf>::new(), 96, None);
     let mut params = SamplingParams {
         temperature: 0.0,
         ..Default::default()
@@ -262,6 +265,7 @@ fn main() -> Result<()> {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--steps" => steps = value()?.parse()?,
+            "--save" => save = Some(value()?),
             "--temperature" => params.temperature = value()?.parse()?,
             "--top-k" => params.top_k = value()?.parse()?,
             "--top-p" => params.top_p = value()?.parse()?,
@@ -269,7 +273,7 @@ fn main() -> Result<()> {
         }
     }
     let [packet, dirs @ ..] = &dirs[..] else {
-        return Err("usage: neuron_decode PACKET_DIR START_DIR.. [--steps N]".into());
+        return Err("usage: neuron_decode PACKET_DIR START_DIR.. [--steps N] [--save FILE]".into());
     };
     let mut starts = Vec::new();
     for dir in dirs {
@@ -341,6 +345,7 @@ fn main() -> Result<()> {
     };
     let mut together = Vec::<Vec<u32>>::new();
     let mut failed = Vec::new();
+    let mut saved = Vec::new();
     for (name, turns) in runs {
         let before = together.clone();
         let waiting = run(&mut serve, &starts, &turns, &params, false)?;
@@ -349,7 +354,9 @@ fn main() -> Result<()> {
         }
         let ahead = run(&mut serve, &starts, &turns, &params, true)?;
         let same_steps = agrees_one_at_a_time()?;
-        if !same_steps || (name != "switching" && waiting.ids != ahead.ids) {
+        // In the others a prompt joins a step later when one is queued ahead.
+        let same_batches = !["staggered", "switching"].contains(&name);
+        if !same_steps || (same_batches && waiting.ids != ahead.ids) {
             failed.push(format!("{name}: queueing ahead changed the tokens"));
         }
         if ["together", "moved"].contains(&name) {
@@ -364,11 +371,6 @@ fn main() -> Result<()> {
                 .is_some_and(|all| all.starts_with(ids))
         });
         let same = same.count();
-        if name == "staggered" && same != turns.len() {
-            failed.push(format!(
-                "{name}: a prompt's tokens depend on the other slots"
-            ));
-        }
         let mut equal = serde_json::Map::new();
         for rows in ["1", "32", "fp32"] {
             let with = turns.iter().zip(&waiting.ids).filter_map(|(t, ids)| {
@@ -393,6 +395,12 @@ fn main() -> Result<()> {
                 "equal_before_first_difference": equal,
             })
         );
+        saved.push(
+            serde_json::json!({ "run": name, "waiting": waiting.ids, "one_ahead": ahead.ids }),
+        );
+    }
+    if let Some(file) = save {
+        std::fs::write(file, serde_json::to_vec(&saved)?)?;
     }
     if !failed.is_empty() {
         return Err(failed.join("; ").into());

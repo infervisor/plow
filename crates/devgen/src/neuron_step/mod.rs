@@ -4,7 +4,8 @@
 //!
 //! The split follows the measured placement rules (docs/bringup/isa/trn2.md §1, §4): every core reads
 //! weights from its own HBM stack only, and an expert is cut across the four stacks. For one row each
-//! stack's two cores run half of the routed experts; for more, half of all experts.
+//! stack's two cores run half of the routed experts. For more, half of the distinct experts the batch
+//! chose, as far as the program has slots for them.
 
 mod packet;
 mod tables;
@@ -12,6 +13,7 @@ mod weights;
 
 use hwspec::aws::isa::PARTITIONS;
 use hwspec::IsaLevel;
+use plow_asset::neuron_packet::NAN_ID;
 use plow_asset::step_plan::{
     Cache, Columns, ModelShape, Op, Reader, Site, StepOp, StepPlan, Tiles, VERSION,
 };
@@ -34,11 +36,12 @@ const CHUNK: u32 = 512;
 /// The most ids a sampled row keeps.
 const TOP_K: u32 = 64;
 const ACT: &str = "gelu_tanh";
-/// Above about this many, neuronx-cc 2.29 builds a coarse dependency graph and the 32-row step takes
-/// half as long again.
-const MAX_INSTRUCTIONS: u32 = 300_000;
+/// Two programs of about 300,000 gave NaN from their 11th layer on with neuronx-cc 2.29; parts were right.
+const MAX_INSTRUCTIONS: u32 = 250_000;
 /// Rows whose sliding caches fill one load.
 const GROUP: u32 = 4;
+/// Pairs of listed experts that load ahead (docs/bringup/isa/trn2.md §4).
+const PAIRS_AHEAD: u32 = 3;
 /// The most rows and positions a step was compiled and run for.
 const MAX_ROWS: u32 = 32;
 const MAX_CONTEXT: u32 = 16384;
@@ -49,6 +52,60 @@ pub struct StepSpec {
     pub rows: Vec<u32>,
     /// Positions a global layer holds per row.
     pub context: u32,
+}
+
+/// The slots a core has for listed experts, in three groups: those a batch usually fills, then up to those
+/// of the rung's limited program, then up to its own. Each later group lies spread between the ones before,
+/// so that a slot which loads nothing gives the next loads time. A rung's programs so add up the experts of
+/// a batch that fits them all in one order, and agree to the last bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpertSlots {
+    pub(crate) usual: u32,
+    pub(crate) limited: u32,
+    pub(crate) all: u32,
+}
+
+impl ExpertSlots {
+    /// The program that is right for any batch, and before it a faster one that is not. Measured on
+    /// prompts of many languages and topics (docs/bringup/isa/trn2.md §6): one step in 1,400 needs more
+    /// than its slots, and with two fewer one in 25 to 80 does.
+    fn of(chip: &Chip) -> Vec<ExpertSlots> {
+        let most = chip.most_listed();
+        let (usual, limited) = match chip.rows {
+            8 => (28, most),
+            16 => (40, 46),
+            32 => (54, 58),
+            _ => (most, most),
+        };
+        let slots = |all| ExpertSlots {
+            usual,
+            limited,
+            all,
+        };
+        let mut out = vec![slots(limited), slots(most)];
+        out.dedup();
+        out
+    }
+
+    /// The most distinct experts a stack has slots for, if a batch can choose more.
+    pub(crate) fn limit(self, chip: &Chip) -> Option<u32> {
+        (self.all < chip.most_listed()).then_some(chip.cores_per_stack * self.all)
+    }
+}
+
+/// Which experts a decode step runs.
+#[derive(Clone, Copy, Debug)]
+enum Experts {
+    /// Those of its one row.
+    Routed,
+    /// The distinct ones of all rows.
+    Listed(ExpertSlots),
+}
+
+/// A program that steps a rung.
+pub(crate) struct Step {
+    experts: Experts,
+    stages: Vec<Vec<StepOp>>,
 }
 
 /// The checks every later index relies on, and the sizes they justify.
@@ -152,9 +209,10 @@ impl Chip {
         core / self.cores_per_stack
     }
 
-    /// Experts a core runs when it runs a fixed set.
-    pub(crate) fn fixed_experts(&self) -> u32 {
-        self.shape.experts / self.cores_per_stack
+    /// Distinct experts a core runs at most.
+    pub(crate) fn most_listed(&self) -> u32 {
+        let chosen = self.rows * self.shape.routed;
+        chosen.min(self.shape.experts / self.cores_per_stack)
     }
 
     /// The core's place in its half.
@@ -190,6 +248,9 @@ struct LayerColumns {
     q: Columns,
     k: Columns,
     layer_scalar: Columns,
+    /// One over the hidden features, and `eps`, over the square of the layer scalar.
+    rms_scale: Columns,
+    rms_bias: Columns,
     expert_scale: Columns,
     qkv_scale: Columns,
     o_scale: Columns,
@@ -217,6 +278,7 @@ impl Layer {
 struct Plan<'a> {
     sites: &'a RewriteSites,
     chip: &'a Chip,
+    experts: Experts,
     /// The ops of each NEFF.
     stages: Vec<Vec<StepOp>>,
 }
@@ -291,7 +353,7 @@ fn layer(pack: &mut Packing, chip: &Chip, cfg: &Cfg, index: u32, slot: u32) -> L
     let norm = |pack: &mut Packing, name: &str| {
         pack.features(&format!("{prefix}{name}.weight"), &hidden, 1.0)
     };
-    let head = chip.whole(if global { cfg.hd_full } else { cfg.hd_slide });
+    let scalar = format!("{prefix}layer_scalar");
     let first = pack.columns;
     let mut columns = LayerColumns {
         all: Columns { at: first, n: 0 },
@@ -307,9 +369,11 @@ fn layer(pack: &mut Packing, chip: &Chip, cfg: &Cfg, index: u32, slot: u32) -> L
         post_mlp: norm(pack, "post_feedforward_layernorm_1"),
         post_experts: norm(pack, "post_feedforward_layernorm_2"),
         post_both: norm(pack, "post_feedforward_layernorm"),
-        q: pack.features(&(attn("q_norm") + ".weight"), &head, 1.0),
-        k: pack.features(&(attn("k_norm") + ".weight"), &head, 1.0),
-        layer_scalar: pack.repeated(&format!("{prefix}layer_scalar"), 1),
+        q: pack.uniform(&(attn("q_norm") + ".weight")),
+        k: pack.uniform(&(attn("k_norm") + ".weight")),
+        layer_scalar: pack.uniform(&scalar),
+        rms_scale: pack.over_square(&scalar, 1.0 / f64::from(cfg.hidden)),
+        rms_bias: pack.over_square(&scalar, f64::from(cfg.eps)),
         expert_scale: pack.repeated(&format!("{prefix}router.per_expert_scale"), cfg.n_exp),
         qkv_scale: pack.scales(&qkv),
         o_scale: pack.scales(&[(attn("o_proj"), hidden.clone())]),
@@ -369,12 +433,11 @@ impl Plan<'_> {
         self.push(at, linear("attended", l.o, c.o_scale, "attention"), &[])?;
         self.push(at, append, &[])?;
 
-        let exchange = |x: &str, parts: u32, out: &str| Op::Exchange {
+        let exchange = |x: &str, out: &str| Op::Exchange {
             x: x.into(),
-            parts,
             out: out.into(),
         };
-        self.push(at, exchange("attention", 1, "attention_sum"), &[])?;
+        self.push(at, exchange("attention", "attention_sum"), &[])?;
         let seam = Op::NormResidualNorm {
             x: "attention_sum".into(),
             post_gain: c.post_attention,
@@ -398,11 +461,28 @@ impl Plan<'_> {
             expert_scale: c.expert_scale,
         };
         self.push(at, route, &[])?;
-        let one_row = self.chip.rows == 1;
         let experts = weights::experts_of(self.chip, l.index);
-        if one_row {
-            self.push(at, Op::FetchExperts { experts }, &[])?;
-        }
+        let (x, act, out) = (
+            "experts_in".into(),
+            ACT.into(),
+            "branches.experts".to_string(),
+        );
+        // They start to load ahead of the dense MLP.
+        let (fetch, run) = match self.experts {
+            Experts::Routed => (
+                Op::FetchExperts { experts },
+                Op::RoutedExperts { x, act, out },
+            ),
+            Experts::Listed(slots) => (
+                Op::ListExperts {
+                    experts,
+                    slots: slots.all,
+                    ahead: PAIRS_AHEAD,
+                },
+                Op::ListedExperts { x, act, out },
+            ),
+        };
+        self.push(at, fetch, &[])?;
 
         // Both branches land in one value, so one exchange sums them.
         let glu = Op::GatedLinear {
@@ -415,40 +495,19 @@ impl Plan<'_> {
         let gated = [&gate, &up].map(|w| (Lowering::GatedMlp, w.as_str()));
         self.push(at, glu, &gated)?;
         let down = linear("mlp_hidden", l.down, c.down_scale, "branches.mlp");
-        let (x, act, out) = (
-            "experts_in".into(),
-            ACT.into(),
-            "branches.experts".to_string(),
-        );
         // The next layer's inputs load while the last long op of this one runs.
-        if one_row {
-            self.push(next.index, next.inputs.clone(), &[])?;
-            self.push(at, down, &[])?;
-            self.push(at, Op::RoutedExperts { x, act, out }, &[])?;
-        } else {
-            self.push(at, down, &[])?;
-            self.push(next.index, next.inputs.clone(), &[])?;
-            let fixed = Op::FixedExperts {
-                experts,
-                count: self.chip.fixed_experts(),
-                x,
-                act,
-                out,
-            };
-            self.push(at, fixed, &[])?;
-        }
-        // A wide batch fills two collectives.
-        let parts = if one_row { 1 } else { 2 };
-        self.push(at, exchange("branches", parts, "branch_sums"), &[])?;
+        self.push(next.index, next.inputs.clone(), &[])?;
+        self.push(at, down, &[])?;
+        self.push(at, run, &[])?;
+        self.push(at, exchange("branches", "branch_sums"), &[])?;
 
         let (post_mlp, post_experts) = (
             w("post_feedforward_layernorm_1"),
             w("post_feedforward_layernorm_2"),
         );
         let join = Op::NormPairAdd {
-            a: "branch_sums.mlp".into(),
+            x: "branch_sums".into(),
             a_gain: c.post_mlp,
-            b: "branch_sums.experts".into(),
             b_gain: c.post_experts,
             out: "feed_forward".into(),
         };
@@ -457,6 +516,8 @@ impl Plan<'_> {
         let end = Op::NormResidualScaleNorm {
             x: "feed_forward".into(),
             post_gain: c.post_both,
+            rms_scale: c.rms_scale,
+            rms_bias: c.rms_bias,
             scale: c.layer_scalar,
             reader: reader(next.gain, "normed"),
         };
@@ -479,8 +540,7 @@ struct NextLayer {
 }
 
 impl NextLayer {
-    fn of(l: &Layer, chip: &Chip) -> NextLayer {
-        let one_row = chip.rows == 1;
+    fn of(l: &Layer, chip: &Chip, experts: Experts) -> NextLayer {
         NextLayer {
             index: Some(l.index),
             norm: l.weight("input_layernorm"),
@@ -489,19 +549,19 @@ impl NextLayer {
                 columns: l.columns.all,
                 router: l.index,
                 cache: l.cache,
-                open: one_row,
-                expert_scales: if one_row { 0 } else { chip.fixed_experts() },
+                open: chip.rows == 1,
+                expert_scales: matches!(experts, Experts::Listed(_)),
             },
         }
     }
 
     /// The same layer seen from the stage before it, which only runs its first norm.
-    fn in_next_stage(l: &Layer, chip: &Chip) -> NextLayer {
+    fn in_next_stage(l: &Layer, chip: &Chip, experts: Experts) -> NextLayer {
         NextLayer {
             inputs: Op::NormInputs {
                 columns: l.columns.input,
             },
-            ..NextLayer::of(l, chip)
+            ..NextLayer::of(l, chip, experts)
         }
     }
 }
@@ -519,7 +579,8 @@ fn products(chip: &Chip, op: &Op) -> u32 {
             (rows * s.global_blocks + s.open_rows) * (2 * s.global_head + 1)
         }
         Op::RoutedExperts { .. } => s.routed * expert,
-        Op::FixedExperts { count, .. } => count * expert,
+        // Each slot is two products and a share of the scales more, which the op that lists them counts.
+        Op::ListExperts { slots, .. } => slots * expert,
         Op::Head { .. } => s.vocab_chunks * s.hidden,
         _ => 0,
     }
@@ -563,6 +624,7 @@ fn decode(
     sites: &RewriteSites,
     cfg: &Cfg,
     chip: &Chip,
+    experts: Experts,
     layers: &[Layer],
     head: &NextLayer,
     cuts: &[u32],
@@ -570,8 +632,10 @@ fn decode(
     let mut plan = Plan {
         sites,
         chip,
+        experts,
         stages: vec![vec![]],
     };
+    let counted = matches!(experts, Experts::Listed(slots) if slots.limit(chip).is_some());
     let first = layers.first().ok_or("no layers")?;
     plan.push(None, Op::StepInputs, &[])?;
     let table = format!("{}embed_tokens.weight", cfg.prefix);
@@ -583,7 +647,7 @@ fn decode(
         embedding,
         &[(Lowering::EmbeddingScale, table.as_str())],
     )?;
-    let start = NextLayer::of(first, chip);
+    let start = NextLayer::of(first, chip, experts);
     plan.push(start.index, start.inputs.clone(), &[])?;
     let norm = Op::Norm {
         reader: reader(start.gain, "normed"),
@@ -604,13 +668,14 @@ fn decode(
         let cut = next.filter(|n| cuts.contains(&n.index));
         let feeds = match (next, cut) {
             (None, _) => None,
-            (Some(next), None) => Some(NextLayer::of(next, chip)),
-            (Some(next), Some(_)) => Some(NextLayer::in_next_stage(next, chip)),
+            (Some(next), None) => Some(NextLayer::of(next, chip, experts)),
+            (Some(next), Some(_)) => Some(NextLayer::in_next_stage(next, chip, experts)),
         };
         plan.layer(l, feeds.as_ref().unwrap_or(head))?;
         if let Some(next) = cut {
-            let values: Vec<String> = ["hidden", "normed"].map(String::from).into();
-            let inputs = NextLayer::of(next, chip).inputs;
+            let mut values: Vec<String> = ["hidden", "normed"].map(String::from).into();
+            values.extend(counted.then(|| "needed".into()));
+            let inputs = NextLayer::of(next, chip, experts).inputs;
             plan.push(
                 None,
                 Op::Send {
@@ -631,6 +696,8 @@ fn decode(
     let token = Op::NextToken {
         softcap: cfg.softcap,
         top_k: TOP_K,
+        counted,
+        nan: NAN_ID,
     };
     plan.push(None, token, &[])?;
     Ok(plan.stages)
@@ -684,9 +751,22 @@ pub fn lower(
     };
     let mut steps = vec![];
     for chip in &rungs {
-        let stages = |cuts: &[u32]| decode(sites, &cfg, chip, &layers, &head, cuts);
-        let whole = stages(&[])?.concat();
-        steps.push(stages(&cuts(chip, &whole))?);
+        let step = |experts: Experts| -> Result<Step, String> {
+            let stages = |cuts: &[u32]| decode(sites, &cfg, chip, experts, &layers, &head, cuts);
+            let whole = stages(&[])?.concat();
+            let stages = stages(&cuts(chip, &whole))?;
+            Ok(Step { experts, stages })
+        };
+        let experts = match chip.rows {
+            1 => vec![Experts::Routed],
+            _ => (ExpertSlots::of(chip).into_iter().map(Experts::Listed)).collect(),
+        };
+        steps.push(
+            experts
+                .into_iter()
+                .map(step)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
     }
     NeuronStep::new(level, cfg, rungs, spec.context, steps, pack)
 }

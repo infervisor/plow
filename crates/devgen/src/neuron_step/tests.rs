@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use plow_asset::neuron_packet::{Kind, Place, Role};
+use plow_asset::neuron_packet::{Kind, Limit, Place, Role};
 
 use super::*;
 
@@ -85,9 +85,13 @@ fn name(op: &Op) -> String {
 #[test]
 fn every_layer_is_the_same_fused_ops_with_its_own_attention() {
     let step = lowered(sites()).unwrap();
-    let wide = ["decode_r32_c2048_0", "decode_r32_c2048_1"].map(|n| plan(&step, n));
-    let rungs = [vec![plan(&step, "decode_r1_c2048")], wide.into()];
-    for (rows, plans) in [1, 32].into_iter().zip(rungs) {
+    let stages = |name: &str| [0, 1].map(|i| plan(&step, &format!("{name}_r32_c2048_{i}")));
+    let rungs = [
+        (1, vec![plan(&step, "decode_r1_c2048")], "fetch", "routed"),
+        (32, stages("decode_listed").into(), "list", "listed"),
+        (32, stages("decode").into(), "list", "listed"),
+    ];
+    for (rows, plans, fetch, run) in rungs {
         let all: Vec<&StepOp> = plans.iter().flat_map(|p| &p.ops).collect();
         for l in 0..30 {
             // A later stage loads its first layer's inputs again and takes the values of the one before.
@@ -103,13 +107,8 @@ fn every_layer_is_the_same_fused_ops_with_its_own_attention() {
             let mut want = if l == 0 { vec!["norm"] } else { vec![] };
             want.extend(["linear", &norm_rope, &attention, "linear", &append]);
             want.extend(["exchange", "norm_residual_norm", "router"]);
-            want.extend((rows == 1).then_some("fetch_experts"));
-            want.extend(["gated_linear", "linear"]);
-            want.push(if rows == 1 {
-                "routed_experts"
-            } else {
-                "fixed_experts"
-            });
+            let [fetch, run] = [fetch, run].map(|what| format!("{what}_experts"));
+            want.extend([&fetch, "gated_linear", "linear", &run]);
             want.extend(["exchange", "norm_pair_add", "norm_residual_scale_norm"]);
             assert_eq!(ops, want, "{rows} rows, layer {l}");
         }
@@ -129,7 +128,7 @@ fn a_long_step_is_cut_at_a_layer_into_the_fewest_equal_stages() {
         let stages: Vec<_> = step
             .plans
             .iter()
-            .filter(|p| p.name.starts_with("decode"))
+            .filter(|p| p.name.starts_with("decode_r"))
             .collect();
         assert_eq!(stages.len(), 2, "{context}");
         let (_, chip) = chip(32, context);
@@ -214,7 +213,8 @@ fn the_rungs_share_one_copy_of_weights_that_every_core_reads_from_its_stack() {
         assert!(stacks.iter().all(|b| *b == stacks[0]), "{stacks:?}");
         let weights = step.packet.tensors.iter().filter(|t| match &t.kind {
             Kind::Weight { file } => {
-                !file.starts_with("rank") && !file.starts_with("expert_select")
+                let small = ["rank", "slot_select", "expert_numbers", "expert_places"];
+                !small.iter().any(|name| file.starts_with(name))
             }
             _ => false,
         });
@@ -223,8 +223,19 @@ fn the_rungs_share_one_copy_of_weights_that_every_core_reads_from_its_stack() {
             .collect::<BTreeMap<_, _>>()
     };
     let both = bytes_of_weights(&[1, 32]);
-    assert_eq!(both, bytes_of_weights(&[1]));
-    assert_eq!(both, bytes_of_weights(&[32]));
+    // But for the scales of the experts, which the two kinds of rung read in layouts of their own.
+    for (rows, own, other) in [
+        (1, "expert_scale", "scale_by_expert"),
+        (32, "scale_by_expert", "expert_scale"),
+    ] {
+        let alone = bytes_of_weights(&[rows]);
+        let mut rest = both.clone();
+        rest.retain(|name, _| !name.starts_with(other));
+        assert_eq!(alone, rest);
+        let scales = alone.iter().filter(|(name, _)| name.starts_with(own));
+        let bytes: u64 = scales.map(|(_, b)| b).sum();
+        assert_eq!(bytes, 4 * 30 * 128 * 26 * 128 * 4);
+    }
     // Each expert once on the chip: the four quarters hold all of its FP8 codes.
     let experts = both.iter().filter(|(name, _)| name.starts_with("experts_"));
     assert_eq!(
@@ -253,12 +264,117 @@ fn every_rung_has_the_programs_that_keep_its_caches() {
         (seal, 1, 1, 0),
         (truncate, 1, 1, 0),
         (Role::Decode, 32, 32, 2),
+        (Role::Decode, 32, 32, 2),
         (seal, 1, 32, 0),
         (truncate, 1, 32, 0),
         (Role::Move { from: 1, to: 32 }, 1, 32, 0),
         (Role::Move { from: 32, to: 1 }, 1, 32, 0),
     ];
     assert_eq!(of, want);
+}
+
+#[test]
+fn a_limited_program_is_followed_by_the_exact_one() {
+    let limits = |rows: u32| {
+        let step = lower(
+            IsaLevel::Trn2,
+            &config(|_| ()),
+            sites(),
+            &spec(&[rows], 2048),
+        )
+        .unwrap();
+        let programs = step.packet.programs.into_iter();
+        let decodes = programs.filter(|p| p.role == Role::Decode);
+        decodes.map(|p| (p.rows, p.limit)).collect::<Vec<_>>()
+    };
+    for (rows, most) in [(16, 92), (32, 116)] {
+        let limit = Limit { most, exact: 1 };
+        assert_eq!(limits(rows), [(rows, Some(limit)), (rows, None)]);
+    }
+    for rows in [1, 4, 8] {
+        assert_eq!(limits(rows), [(rows, None)]);
+    }
+}
+
+/// Every batch's distinct experts each get one slot on one core of the stack, and every row of a pair's
+/// loads comes from the expert of its slot.
+#[test]
+fn the_listed_experts_are_dealt_to_the_slots_of_a_stack() {
+    let (_, chip) = chip(16, 2048);
+    let chosen: Vec<u32> = (0..128).filter(|e| e * 7 % 5 < 3 && e % 11 > 1).collect();
+    let numbers = tables::expert_numbers(&chip);
+    let wide = (tables::NUMBER_TILES * 128) as usize;
+    // Column `c` of the product of tile `t` with a one-hot, or with the flags of the chosen.
+    let product = |t: usize, c: usize, of: &[u32]| -> f32 {
+        of.iter()
+            .map(|e| numbers[*e as usize * wide + t * 128 + c])
+            .sum()
+    };
+    let rank = |e: u32| product(0, e as usize, &chosen);
+    assert_eq!(product(1, 0, &chosen), chosen.len() as f32);
+    let [limited, whole] = ExpertSlots::of(&chip)[..] else {
+        panic!("a limited program and one for any batch")
+    };
+    let (slots, usual) = (limited.all as usize, limited.usual);
+    let mut runs = vec![];
+    for core in [4, 5] {
+        let places = tables::expert_places(&chip, core, limited);
+        let wide = tables::PLACE_COLUMNS as usize * slots;
+        assert_eq!(places.len(), 128 * wide);
+        let of_slot: Vec<Option<u32>> = (0..slots)
+            .map(|s| chosen.iter().copied().find(|e| rank(*e) == places[s]))
+            .collect();
+        runs.extend(of_slot.iter().flatten().copied());
+        let pairs = slots / 2;
+        for (columns, tile, first) in [(2, 2, slots), (3, 4, slots + 2 * pairs)] {
+            for (pair, held) in of_slot.chunks(2).enumerate() {
+                let mut seen = BTreeMap::new();
+                for (p, c) in (0..128).flat_map(|p| (0..columns).map(move |c| (p, c))) {
+                    let at = p * wide + first + pair * columns + c;
+                    let (rank_of_row, place) = (places[at], places[at + 5 * pairs]);
+                    let t = tile + if columns == 3 { 2 * c } else { 0 };
+                    let number = (0..2).map(|j| held[j].map_or(0.0, |e| product(t + j, p, &[e])));
+                    // The row's slot is the one whose rank it has.
+                    let j = (0..2)
+                        .find(|j| rank_of_row == places[2 * pair + j])
+                        .unwrap();
+                    assert_eq!(number.sum::<f32>(), held[j].map_or(0.0, |e| e as f32));
+                    let load = p + 128 * c;
+                    if place < 1e6 {
+                        // Row `load` lands on partition `load / columns`.
+                        assert!(seen.insert((j, place as usize), load).is_none());
+                    }
+                }
+                let rows = if columns == 2 { 128 } else { 176 };
+                assert_eq!(seen.len(), 2 * rows, "every row of both experts once");
+                for ((j, row), load) in seen {
+                    let (on, column) = (load / columns, load % columns);
+                    match (columns, row) {
+                        (2, _) | (3, 0..128) => assert_eq!((on, column), (row, j)),
+                        _ => assert_eq!((on, column), (64 * j + row - 128, 2)),
+                    }
+                }
+            }
+        }
+        // A batch of the usual size leaves no two neighbouring slots empty.
+        let empty = |s: &f32| *s >= 2.0 * usual as f32;
+        let firsts: Vec<bool> = places[..slots].iter().map(empty).collect();
+        assert_eq!(
+            firsts.iter().filter(|e| **e).count(),
+            slots - usual as usize
+        );
+        assert!(firsts.windows(2).all(|w| !(w[0] && w[1])));
+    }
+    runs.sort_unstable();
+    assert_eq!(runs, chosen, "every chosen expert once");
+    // Both programs add up a batch that fits the limited one in the same order.
+    let order = |slots: ExpertSlots| -> Vec<f32> {
+        let places = tables::expert_places(&chip, 1, slots);
+        let ranks = places[..slots.all as usize].iter().copied();
+        ranks.filter(|r| *r < 92.0).collect()
+    };
+    assert_eq!(order(whole).len(), 46);
+    assert_eq!(order(whole), order(limited));
 }
 
 /// Every cell of a sequence's caches goes to one cell of the other rung's, and none to another's.
@@ -406,7 +522,7 @@ fn a_position_says_what_a_row_may_see() {
     let p = 1500; // block 11, position 92 in it; ring slot 2
     let entry = tables::position(&cfg, &one.shape, p);
     let wide = tables::position_columns(&one) as usize;
-    assert_eq!(wide, 23);
+    assert_eq!(wide, 24);
     let see = |rank| written(&tables::position_table(&one, rank), &entry, 1, wide);
     let t = see(0);
     let seen = |b: usize| (0..128).filter(|r| t[r * wide + 4 + b] == 0.0).count();
@@ -430,10 +546,10 @@ fn a_position_says_what_a_row_may_see() {
 
     let (_, many) = chip(32, 2048);
     let wide = tables::position_columns(&many) as usize;
-    assert_eq!(wide, 32 * 22 + 8);
+    assert_eq!(wide, 32 * 23 + 8);
     let w = written(&tables::position_table(&many, 3), &entry, 32, wide);
     assert!(w.iter().all(|v| !v.is_nan()), "every cell is written");
-    let (narrow, n) = (23, 7);
+    let (narrow, n) = (24, 7);
     for r in 0..128 {
         let (w, t) = (&w[r * wide..], &t[r * narrow..]);
         (0..4).for_each(|i| assert_eq!(w[32 * i + n], t[i]));
@@ -441,13 +557,25 @@ fn a_position_says_what_a_row_may_see() {
         assert_eq!(w[128 + 9 * 32 + 9 * n..][..9], t[13..22]);
     }
     assert_eq!(open(&w, wide, 32 * 22 + 7), 92);
+    assert!((0..128).all(|r| w[r * wide + 32 * 22 + 8..][..32].iter().all(|v| *v == 1.0)));
+
+    // A row that runs for no sequence sees no position, and counts for nothing.
+    let none = tables::no_position(&many.shape);
+    assert_eq!(none.len(), entry.len());
+    let w = written(&tables::position_table(&many, 3), &none, 32, wide);
+    for row in w.chunks_exact(wide) {
+        assert!(row[128..][..9 * 32].iter().all(|v| *v == -1e9));
+        assert!(row[128 + 9 * 32..][..9 * 32].iter().all(|v| *v == 0.0));
+        assert!(row[32 * 22..][..8].iter().all(|v| *v == -200.0));
+        assert!(row[32 * 22 + 8..].iter().all(|v| *v == 0.0));
+    }
 }
 
 #[test]
 fn cache_rows_follow_the_cache_rules() {
     let (_, one) = chip(1, 2048);
     assert_eq!(
-        tables::cache_row(&one, 0, 0, 1500),
+        tables::cache_row(&one, 0, 0, Some(1500)),
         [92, 185 * 9 + 2, 92 * 9 + 2, 92]
     );
     assert_eq!(tables::seal_row(&one, 3, 0, 11), [0, 0, 2, 2, 3, 2, 2]);
@@ -462,7 +590,7 @@ fn cache_rows_follow_the_cache_rules() {
     // Slot 6 is row 2 of group 1; a core keeps the eight open blocks it reads in front.
     let (group, row) = (128 * 4, 2);
     assert_eq!(
-        tables::cache_row(&many, 1, 6, 1500),
+        tables::cache_row(&many, 1, 6, Some(1500)),
         [
             group + 92 * 4 + row,
             (group * 2 + 92 * 8 + 2 * row + 1) * 9 + 2,
@@ -470,7 +598,7 @@ fn cache_rows_follow_the_cache_rules() {
             92 * 32 + (6 + 32 - 8),
         ]
     );
-    assert_eq!(tables::cache_row(&many, 0, 6, 1500)[3], 92 * 32 + 6);
+    assert_eq!(tables::cache_row(&many, 0, 6, Some(1500))[3], 92 * 32 + 6);
     let blocks = 4;
     assert_eq!(
         tables::seal_row(&many, 3, 6, 11),
@@ -484,6 +612,21 @@ fn cache_rows_follow_the_cache_rules() {
             6 * blocks + 2,
         ]
     );
+    // A row that runs for no sequence writes past the end of each cache, whatever the layer.
+    let step = lowered(sites()).unwrap();
+    let past = tables::cache_row(&many, 1, 6, None);
+    for (name, row) in [
+        "sliding_open",
+        "sliding_kv",
+        "sliding_v_scale",
+        "global_open",
+    ]
+    .iter()
+    .zip(past)
+    {
+        let arg = plan(&step, "decode_r32_c2048_1").arg(name).unwrap();
+        assert_eq!(row, arg.shape[0], "{name}");
+    }
     assert_eq!(tables::rank(&many, 6)[..3], [128, 64, 16]);
 }
 

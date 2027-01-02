@@ -31,6 +31,10 @@ enum Fill {
     Features { split: Split, times: f32 },
     /// Value `j` in every partition of column `j`.
     Repeated,
+    /// The one value that every feature has.
+    Uniform,
+    /// This over the square of the one value.
+    OverSquare(f64),
 }
 
 struct Constant {
@@ -91,6 +95,14 @@ impl Packing {
 
     pub(super) fn repeated(&mut self, tensor: &str, values: u32) -> Columns {
         self.constant(tensor.into(), values, Fill::Repeated)
+    }
+
+    pub(super) fn uniform(&mut self, tensor: &str) -> Columns {
+        self.constant(tensor.into(), 1, Fill::Uniform)
+    }
+
+    pub(super) fn over_square(&mut self, tensor: &str, times: f64) -> Columns {
+        self.constant(tensor.into(), 1, Fill::OverSquare(times))
     }
 
     /// The output scales of FP8 matrices, in order. Halving the codes doubles them (see [`halved`]).
@@ -201,14 +213,23 @@ impl Packer<'_> {
                 let missing = || format!("{} has {} values", c.tensor, values.len());
                 values.get(i as usize).copied().ok_or_else(missing)
             };
+            let one = value(0)?;
+            if !matches!(c.fill, Fill::Features { .. } | Fill::Repeated)
+                && values.iter().any(|v| *v != one)
+            {
+                return Err(format!("{} differs between features", c.tensor));
+            }
             for (core, tensor) in out.iter_mut().enumerate() {
                 let at = |p: u32, column: u32| (p as usize) * wide + (c.at.at + column) as usize;
+                let mut everywhere = |v: f32| (0..PARTITIONS).for_each(|p| tensor[at(p, 0)] = v);
                 match &c.fill {
                     Fill::Features { split, times } => {
                         for (feature, tile, p) in places(&split[core]) {
                             tensor[at(p, tile)] = value(feature)? * times;
                         }
                     }
+                    Fill::Uniform => everywhere(one),
+                    Fill::OverSquare(times) => everywhere((times / f64::from(one).powi(2)) as f32),
                     Fill::Repeated => {
                         for column in 0..c.at.n {
                             let v = value(column)?;
@@ -351,7 +372,14 @@ impl Packer<'_> {
     }
 
     /// `expert_scale [layers, 128, experts x (4 + tiles)]`: gate, up (two tiles each), then down.
-    pub(super) fn expert_scale(&self, stack: u32, out: &mut dyn Write) -> Packed<()> {
+    /// `by_expert`, for the listed experts: `[layers, experts, (4 + tiles) x 128]`. There the second tile of
+    /// gate and up repeats from the middle of the partitions on, where every second slot has it.
+    pub(super) fn expert_scale(
+        &self,
+        stack: u32,
+        by_expert: bool,
+        out: &mut dyn Write,
+    ) -> Packed<()> {
         let s = &self.chip.shape;
         let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
         let (w, columns) = (s.expert_hidden as usize, 4 + k);
@@ -362,14 +390,29 @@ impl Packer<'_> {
             if gate_up.len() != e * 2 * inner || down.len() != e * k * p {
                 return Err(format!("layer {l}: expert scales of another shape"));
             }
+            if by_expert {
+                let scale = self.layer(l, "router.per_expert_scale");
+                if !self.float(&scale)?.iter().all(|v| *v > 0.0) {
+                    return Err(format!(
+                        "{scale}: a chosen expert is one with a positive weight"
+                    ));
+                }
+            }
             let mut packed = vec![0f32; p * e * columns];
             for x in 0..e {
                 let mut put = |column: usize, part: usize, v: f32| {
-                    packed[(part * e + x) * columns + column] = 2.0 * v;
+                    let at = match by_expert {
+                        true => (x * columns + column) * p + part,
+                        false => (part * e + x) * columns + column,
+                    };
+                    packed[at] = 2.0 * v;
                 };
                 for (half, i) in (0..2 * w).map(|i| (i / w, i % w)) {
                     let v = gate_up[(x * 2 + half) * inner + first + i];
                     put(half * 2 + i / p, i % p, v);
+                    if by_expert && i >= p {
+                        put(half * 2 + 1, p / 2 + i % p, v);
+                    }
                 }
                 (0..k * p).for_each(|i| put(4 + i / p, i % p, down[x * k * p + i]));
             }

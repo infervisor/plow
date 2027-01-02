@@ -12,7 +12,7 @@ use std::sync::Arc;
 use hwspec::aws::isa::PARTITIONS;
 use memmap2::Mmap;
 use plow_asset::neuron_packet::{
-    Binding, Kind, NeuronPacket, Place, PlacedTensor, Role, Table, TileState,
+    Binding, Kind, Limit, NeuronPacket, Place, PlacedTensor, Role, Table, TileState, NAN_ID,
 };
 use plow_asset::tile_program::Io;
 
@@ -60,6 +60,7 @@ struct Loaded {
     rows: u32,
     slots: u32,
     context: u32,
+    limit: Option<Limit>,
     /// By stage, then core.
     stages: Vec<Vec<Arc<Program>>>,
     /// By copy of the host's tensors, then stage and core.
@@ -225,6 +226,7 @@ impl NeuronPrograms {
                 rows: p.rows,
                 slots: p.slots,
                 context: p.context,
+                limit: p.limit,
                 stages,
                 running: bound.iter().map(|_| (0, Vec::new())).collect(),
                 bound,
@@ -267,6 +269,9 @@ impl NeuronPrograms {
                         .collect();
                     threads.into_iter().try_for_each(join)
                 })?;
+            }
+            if let Some(t) = p.sampled {
+                ids_of(&self.memory[t][0].read_queued()?.wait()?, p.limit)?;
             }
         }
         self.clear_state()
@@ -344,11 +349,9 @@ impl NeuronPrograms {
     /// The ids `run` sampled, one per row, once it is done.
     fn sampled(&mut self, run: Launch) -> Result<Vec<u32>> {
         self.finish(run)?;
-        let sampled = self.programs[run.program].sampled;
-        let t = sampled.expect("NeuronPacket::check found it");
-        let bytes = self.memory[t][run.copy].read_queued()?.wait()?;
-        let id = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        Ok(bytes.chunks_exact(4).map(id).collect())
+        let p = &self.programs[run.program];
+        let t = p.sampled.expect("NeuronPacket::check found it");
+        ids_of(&self.memory[t][run.copy].read_queued()?.wait()?, p.limit)
     }
 }
 
@@ -430,6 +433,27 @@ fn tile_pairs(tiles: &[Place]) -> impl Iterator<Item = bool> + '_ {
         (tiles.iter().enumerate())
             .map(move |(j, b)| j < i && used(a) && used(b) && a.slot == b.slot && b.first < a.first)
     })
+}
+
+/// The ids a run put in its `Sampled` tensor, if they can be right. A compiler fault can turn a whole
+/// program's values into NaN, and a program with a `limit` leaves out the experts beyond it.
+fn ids_of(sampled: &[u8], limit: Option<Limit>) -> Result<Vec<u32>> {
+    let ids = sampled.chunks_exact(4);
+    let mut ids: Vec<u32> = ids
+        .map(|id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
+        .collect();
+    if let Some(Limit { most, .. }) = limit {
+        let needed = ids.pop().expect("NeuronPacket::check sized it");
+        if needed > most {
+            return device(format!(
+                "a step needed {needed} experts per HBM stack, its program runs {most}"
+            ));
+        }
+    }
+    match ids.iter().position(|id| *id >= NAN_ID) {
+        Some(row) => device(format!("row {row} of a step computed NaN")),
+        None => Ok(ids),
+    }
 }
 
 /// Waits for every run, and reports the first that failed.
@@ -684,8 +708,10 @@ impl NeuronEngine {
                 .find(|(_, p)| p.slots == slots)
                 .map_or_else(Vec::new, |(_, p)| p.next_ids.clone()),
         };
+        let exact = (set.programs.iter()).filter_map(|p| Some(p.limit?.exact as usize));
+        let exact: Vec<_> = exact.collect();
         let mut rungs = Vec::new();
-        for (program, p) in decodes() {
+        for (program, p) in decodes().filter(|(i, _)| !exact.contains(i)) {
             if !(p.rows == 1 || p.rows == slots) || !(p.slots == 1 || p.slots == slots) {
                 let (rows, held) = (p.rows, p.slots);
                 return device(format!("a rung of {rows} rows on {held} of {slots} slots"));
@@ -1016,15 +1042,7 @@ impl NeuronEngine {
                     let id = id.or(held);
                     (pos, Some(Fed { id, draw }))
                 }
-                SlotStep::Park { pos } => {
-                    let pos = pos.min(self.context() - 1);
-                    // A guest's own row is stale until it moves back.
-                    if self.solo.as_ref().and_then(|s| s.guest) != Some(slot) {
-                        self.seal_before(slot, pos, solo, &mut plan)?;
-                        self.slots[slot].next = NextId::Unknown;
-                    }
-                    (pos, None)
-                }
+                SlotStep::Park { .. } => (self.context(), None),
             };
             run.push(Row {
                 slot,
@@ -1282,6 +1300,20 @@ mod tests {
         ] {
             assert!(tiles_of(&bad, FOUR).is_err());
         }
+    }
+
+    #[test]
+    fn a_step_that_cannot_be_right_has_no_ids() {
+        let ids = |ids: [u32; 3], limit| {
+            let ids = ids_of(&ids.map(u32::to_le_bytes).concat(), limit);
+            ids.map_err(|e| e.to_string())
+        };
+        assert_eq!(ids([0, 262_143, 56], None).unwrap(), [0, 262_143, 56]);
+        assert!(ids([7, NAN_ID, 0], None).unwrap_err().contains("row 1"));
+        let limit = Some(Limit { most: 92, exact: 1 });
+        assert_eq!(ids([0, 262_143, 92], limit).unwrap(), [0, 262_143]);
+        let e = ids([0, 5, 93], limit).unwrap_err();
+        assert!(e.contains("needed 93"), "{e}");
     }
 
     #[test]

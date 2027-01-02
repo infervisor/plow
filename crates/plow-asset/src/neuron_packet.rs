@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::tile_program::{dtype_name, Io};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The packet's file in a model bundle; every file it names is beside it.
 pub const BUNDLE_PATH: &str = "neuron/packet.json";
+
+/// No vocabulary is this large.
+pub const NAN_ID: u32 = 1 << 30;
 
 /// Suffix neuronx-cc gives the input name of a tensor the program updates in place.
 pub const IN_PLACE: &str = ".must_alias_input";
@@ -52,7 +55,7 @@ pub enum Kind {
     Scratch,
     /// Each slot's next token id. The host writes it when a sequence starts; a decode run updates it.
     NextToken,
-    /// Token ids a run sampled, one per row, for the host.
+    /// Token ids a run sampled, one per row, for the host. From [`NAN_ID`] on: the row's values were NaN.
     Sampled,
     /// Written by the host before a run, from the position and the slot of each of its rows, so the
     /// runtime needs no rope, mask or cache address rule.
@@ -69,7 +72,9 @@ pub enum Kind {
     Draw { top_k: u32 },
 }
 
-/// A row at `position` takes entry `position / every` of `file`, cut into `parts`.
+/// A row at `position` takes entry `position / every` of `file`, cut into `parts`. The last entry is for
+/// position [`Program::context`]: a decode's row there runs for no sequence, writes nothing and changes no
+/// other row's result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
@@ -231,15 +236,29 @@ pub enum Role {
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub role: Role,
-    /// Sequences a run steps. If its caches hold no more, row `i` is slot `i`; a free slot's row runs
-    /// too, and writes only that slot's caches.
+    /// Sequences a run steps. If its caches hold no more, row `i` is slot `i`.
     pub rows: u32,
     /// Sequences its caches hold. Programs with equal `slots` share them.
     pub slots: u32,
     /// Positions its caches hold per slot.
     pub context: u32,
+    /// Only of a decode: its result may be wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Limit>,
     /// Run in order.
     pub stages: Vec<Stage>,
+}
+
+/// After its ids, `Sampled` of such a program holds one more value: what the run needed. Above `most` the
+/// ids, and the cache rows the run wrote, are wrong. Running program `exact` at the same positions, from
+/// the same input ids, puts both right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limit {
+    pub most: u32,
+    /// Index in [`NeuronPacket::programs`] of a decode on the same caches without a limit. It is no rung
+    /// of its own.
+    pub exact: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -335,7 +354,19 @@ impl NeuronPacket {
             let name = || format!("{:?} of {} rows, {} slots", p.role, p.rows, p.slots);
             self.check_program(p, &map)
                 .map_err(|e| format!("{}: {e}", name()))?;
-            if !roles.insert((p.role, p.rows, p.slots)) {
+            if let Some(limit) = p.limit {
+                let same = |e: &&Program| {
+                    e.role == Role::Decode
+                        && e.limit.is_none()
+                        && (e.slots, e.context) == (p.slots, p.context)
+                        && e.rows >= p.rows
+                };
+                let exact = self.programs.get(limit.exact as usize).filter(same);
+                if p.role != Role::Decode || exact.is_none() {
+                    return Err(format!("{}: no decode can stand in for it", name()));
+                }
+            }
+            if !roles.insert((p.role, p.rows, p.slots, p.limit.is_some())) {
                 return Err(format!("{}: twice", name()));
             }
             if !p
@@ -456,7 +487,7 @@ impl NeuronPacket {
                 (Kind::Draw { .. }, role) => return Err(format!("{role:?} takes draws")),
                 (Kind::Sampled, _) => {
                     sampled += u32::from(b.io == Io::Out);
-                    p.rows
+                    p.rows + u32::from(p.limit.is_some())
                 }
                 (Kind::NextToken, Role::Move { from, to }) => {
                     let source = b.io == Io::In && !b.arg.ends_with(IN_PLACE);
@@ -569,7 +600,7 @@ impl Table {
 
     /// Bytes of its file, for caches of `context` positions.
     pub fn file_bytes(&self, context: u32) -> u64 {
-        u64::from(context / self.every) * self.entry
+        (u64::from(context / self.every) + 1) * self.entry
     }
 
     /// Write row `row` of a run, which works at `place`, into the tensor's bytes. `None` if the file
@@ -674,6 +705,7 @@ mod tests {
                 rows: 1,
                 slots: 1,
                 context: 4096,
+                limit: None,
                 stages: vec![Stage {
                     neff: "decode_r1.neff".into(),
                     collective: true,
@@ -724,6 +756,41 @@ mod tests {
         }
         let text = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<NeuronPacket>(&text).unwrap(), p);
+    }
+
+    #[test]
+    fn a_limited_decode_names_one_that_is_always_right() {
+        // The limited program first, with a count after its id; the exact one samples into tensors of its own.
+        let limited = |p: &mut NeuronPacket| {
+            let mut exact = p.programs[0].clone();
+            for core in 0..8 {
+                let ids = &p.tensors[12 + core];
+                let own = PlacedTensor {
+                    name: format!("exact{core}"),
+                    ..ids.clone()
+                };
+                exact.stages[0].cores[core][3].tensor = p.tensors.len() as u32;
+                p.tensors.push(own);
+                p.tensors[12 + core].shape = vec![2];
+                p.programs[0].stages[0].cores[core][3].bytes = 8;
+            }
+            p.programs[0].limit = Some(Limit { most: 56, exact: 1 });
+            p.programs.push(exact);
+        };
+        let mut p = packet();
+        limited(&mut p);
+        p.check(&NEURONCORE_V3).unwrap();
+        let broken = |edit: fn(&mut NeuronPacket)| {
+            refused(|p| {
+                limited(p);
+                edit(p);
+            })
+        };
+        let none = "no decode can stand in";
+        assert!(broken(|p| p.programs[0].limit.as_mut().unwrap().exact = 0).contains(none));
+        assert!(broken(|p| p.programs[0].limit.as_mut().unwrap().exact = 2).contains(none));
+        assert!(broken(|p| p.programs[1].context = 2048).contains(none));
+        assert!(broken(|p| p.programs[0].limit = None).contains("does not hold 1 values"));
     }
 
     #[test]

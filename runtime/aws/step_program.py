@@ -4,7 +4,7 @@
   step_program.py PLAN.json --neff OUT.neff     needs the Neuron SDK, no device
 
 The plan fixes every op, shape and weight; this file walks it, one call into `neuron_ops.py` per op. In the
-NEFF, parameters keep the plan's names and the sampled ids are `output_0`.
+NEFF, parameters keep the plan's names and what `next_token` hands the host is `output_0`.
 """
 import argparse
 import inspect
@@ -19,7 +19,7 @@ import neuron_ops as ops
 import tile_program
 from neuron_ops import BF16, FP8, P, UINT32
 
-VERSION = 3
+VERSION = 4
 # Column of `slot_row` with a sequence's row in the global caches.
 SLOT_GLOBAL = 4
 
@@ -68,6 +68,33 @@ class Stream:
         return self.buffers[(self.taken - 1) % len(self.buffers)]
 
 
+class LayerStream(Stream):
+    """A stream that can hold back the loads of later layers, so that they do not compete with loads the
+    current layer starts by itself. `loads` are `(layer, load)`."""
+
+    def __init__(self, buffers, loads):
+        super().__init__(buffers, [load for _, load in loads])
+        self.layers, self.only, self.held = [layer for layer, _ in loads], None, []
+
+    def issue(self, i):
+        if self.only is not None and self.layers[i] != self.only:
+            self.held.append(i)
+        else:
+            super().issue(i)
+
+    def hold(self, layer):
+        self.only = layer
+
+    def release(self, after):
+        """Issue what was held back. It waits for `after [1, 1, 1]`: the compiler moves a load that waits for
+        nothing up in front of the ones it was held back for."""
+        held, self.held, self.only = self.held, [], None
+        for i in held:
+            ops.nisa.tensor_copy(dst=self.buffers[i % len(self.buffers)][0:1, 0:1], src=after)
+        for i in held:
+            self.issue(i)
+
+
 class Step:
     """The program of one plan over the executable's parameters `mem`."""
 
@@ -77,9 +104,9 @@ class Step:
         self.values, self.returned, self.slot_rows = {}, [], {}
 
     def run(self):
-        loads = [item for op in self.plan["ops"] for item in self.loads(op)]
+        loads = [(op["layer"], item) for op in self.plan["ops"] for item in self.loads(op)]
         width = self.plan["load_tiles"] * P
-        self.weights = Stream(
+        self.weights = LayerStream(
             [ops.sbuf(P, width, dtype=FP8, name=f"weights{i}") for i in range(self.plan["loads"])], loads)
         started = False
         for op in self.plan["ops"]:
@@ -114,8 +141,6 @@ class Step:
             layer = self.mem["global_kv"].reshape((self.shape["global_layers"], P, total))[op["slot"]]
             most = self.plan["load_tiles"] * P // n * n
             return [self.load_range(layer, c, min(most, total - c)) for c in range(0, total, most)]
-        if kind == "fixed_experts":
-            return [self.load_expert(op["experts"], e) for e in range(op["count"])]
         return []
 
     def groups(self, name, slot, width):
@@ -126,10 +151,6 @@ class Step:
 
     def experts_of(self, experts):
         return [self.mem[f"experts_{way}_{experts['tensor']}"] for way in ("in", "out")]
-
-    def load_expert(self, experts, e):
-        return lambda buffer: self.ops.load_expert(
-            self.ops.expert_tiles(buffer), *self.experts_of(experts), experts["at"] + e)
 
     @staticmethod
     def load_range(tensor, at, n):
@@ -186,6 +207,7 @@ class Step:
         self.cos, self.sin, self.cos_global, self.sin_global = (columns(rows) for _ in range(4))
         self.mask, self.is_open = (columns(rows * blocks) for _ in range(2))
         self.open_mask = columns(self.shape["open_rows"])
+        self.live = columns(rows)
         self.cache_row = ops.copied(ops.load(self.mem["cache_row"]), UINT32)
         self.rank = ops.load(self.mem["rank"])
         self.first_query, self.first_key, self.first_open = (ops.register(self.rank, i) for i in range(3))
@@ -218,8 +240,8 @@ class Step:
             inputs["scales"] = of_layer("global_scale", self.shape["global_layers"],
                                         rows * 3 * self.shape["global_blocks"])
         if op["expert_scales"]:
-            inputs["expert_scales"] = self.ops.load_expert_scales(
-                self.mem["expert_scale"], op["router"] * self.shape["experts"], op["expert_scales"])
+            first, experts = op["router"] * self.shape["experts"], self.shape["experts"]
+            inputs["expert_scales"] = ops.load(self.mem["scale_by_expert"][first:first + experts])
         if op["open"]:
             inputs["open"] = list(self.open_keys(slot) if kind == "sliding" else self.open_blocks(slot))
         self.next_inputs = inputs
@@ -319,7 +341,7 @@ class Step:
         self.ops.append_global(op["slot"], self.cache_row, self.key, self.val, self.mem["global_open"])
 
     def exchange(self, op):
-        self.values[op["out"]] = self.ops.exchange(self.value(op["x"]), self.ops.chip, parts=op["parts"])
+        self.values[op["out"]] = self.ops.exchange(self.value(op["x"]), self.ops.chip, op["out"])
 
     def norm_residual_norm(self, op):
         self.values["hidden"], normed = self.ops.norm_residual_norm(
@@ -344,7 +366,7 @@ class Step:
         for tiles, expert in zip(self.expert_buffers,
                                  self.ops.routed_experts(self.logits, self.best_logits, self.rank)):
             self.ops.load_expert(tiles, *self.experts_of(experts), experts["at"], expert)
-            scale = self.ops.load_expert_scales(self.mem["expert_scale"], experts["of_model"], 1, expert)
+            scale = self.ops.load_expert_scales(self.mem["expert_scale"], experts["of_model"], expert)
             self.routed.append((expert, tiles, scale))
 
     def routed_experts(self, op):
@@ -352,38 +374,74 @@ class Step:
             self.ops.expert(self.value(op["x"]), tiles, scale, self.ops.routing_weight(self.routing, expert),
                             op["act"], self.value(op["out"]))
 
-    def fixed_experts(self, op):
-        if not hasattr(self, "expert_select"):
-            self.expert_select = ops.load(self.mem["expert_select"])
-        by_expert, columns = self.ops.by_expert(self.routing), 4 + self.shape["hidden"]
-        # The next layer's inputs are loading; this layer's scales are still the current ones.
-        scales = self.inputs["expert_scales"]
-        for e in range(op["count"]):
-            tiles = self.ops.expert_tiles(next(self.weights))
-            weight = self.ops.fixed_routing_weight(by_expert, self.expert_select[:, e * P:(e + 1) * P])
-            self.ops.expert(self.value(op["x"]), tiles, scales[:, e * columns:(e + 1) * columns], weight,
-                            op["act"], self.value(op["out"]))
+    def list_experts(self, op):
+        slots, hidden, ahead = op["slots"], self.shape["hidden"], op["ahead"]
+        if not hasattr(self, "expert_pairs"):
+            self.numbers = ops.load(self.mem["expert_numbers"])
+            self.places = ops.load(self.mem["expert_places"])
+            self.slot_select = ops.load(self.mem["slot_select"])
+            shapes = (2, 2 * hidden * self.shape["expert_hidden"]), (3, hidden * P)
+            self.expert_pairs = [[ops.sbuf(P, n, wide, dtype=FP8, name=f"expert_{way}{i}")
+                                  for way, (n, wide) in zip(("in", "out"), shapes)] for i in range(ahead)]
+            # A slot without an expert has weight zero, but whatever its tiles hold is multiplied too.
+            for tile in (tile for pair in self.expert_pairs for tile in pair):
+                ops.nisa.memset(tile, 0.0)
+        self.listed, self.slot_weights, indices, needed = self.ops.list_experts(
+            self.routing, self.live, self.numbers, self.places, slots)
+        before = self.values.get("needed")
+        self.values["needed"] = needed if before is None else ops.binary(before, needed, ops.nl.maximum)
+
+        def load_pair(pair):
+            self.ops.load_pair(self.expert_pairs[pair % ahead], *self.experts_of(op["experts"]),
+                               op["experts"]["at"], indices, pair)
+
+        self.load_pair = load_pair
+        for pair in range(min(ahead, slots // 2)):
+            load_pair(pair)
+        self.weights.hold(op["layer"])
+        self.slot_scales = self.ops.slot_scales(self.inputs["expert_scales"], self.listed)
+
+    def listed_experts(self, op):
+        slots, columns, ahead = self.listed.shape[1], 4 + self.shape["hidden"], len(self.expert_pairs)
+        out, pairs = self.value(op["out"]), slots // 2
+        for s in range(slots):
+            pair, j = divmod(s, 2)
+            weight = self.ops.slot_weight(self.slot_weights, self.slot_select[:slots, s * P:(s + 1) * P])
+            self.ops.expert(self.value(op["x"]), self.ops.slot_tiles(self.expert_pairs[pair % ahead], j),
+                            self.slot_scales[:, s * columns:(s + 1) * columns], weight, op["act"], out)
+            if j == 1 and pair + ahead < pairs:
+                self.load_pair(pair + ahead)
+            if j == 1 and pair + ahead == max(pairs - 1, ahead):
+                self.weights.release(out[0:1, 0:1, 0:1])
 
     def norm_pair_add(self, op):
         self.values[op["out"]] = self.ops.norm_pair_add(
-            self.value(op["a"]), self.column(op["a_gain"]), self.value(op["b"]), self.column(op["b_gain"]))
+            self.value(op["x"]), self.column(op["a_gain"]), self.column(op["b_gain"]))
 
     def norm_residual_scale_norm(self, op):
-        post_gain, scale = self.column(op["post_gain"]), self.column(op["scale"])
+        before = [self.column(op[c]) for c in ("post_gain", "rms_scale", "rms_bias", "scale")]
         self.use_loaded()
         self.values["hidden"], self.values[op["reader"]["out"]] = self.ops.norm_residual_scale_norm(
-            self.value(op["x"]), self.values["hidden"], post_gain, scale, self.column(op["reader"]["gain"]))
+            self.value(op["x"]), self.values["hidden"], *before, self.column(op["reader"]["gain"]))
 
     def head(self, op):
         self.best = self.ops.head(self.value(op["x"]), self.vocabulary)
+        self.head_x = self.value(op["x"])
 
     def next_token(self, op):
         cores = self.plan["cores"]
-        token = self.ops.next_token(*self.best, self.core[:, :cores], self.core[:, cores:],
-                                    ops.load(self.mem["draw"]), op["softcap"], op["top_k"])
-        sampled = ops.nl.ndarray(token.shape, dtype=UINT32, buffer=ops.nl.shared_hbm)
-        for dst in (self.mem["token"], sampled):
-            ops.nisa.dma_copy(dst=dst, src=token)
+        rows = self.plan["rows"]
+        needed = self.values["needed"] if op["counted"] else None
+        token, nan, most = self.ops.next_token(
+            *self.best, self.core[:, :cores], self.core[:, cores:], ops.load(self.mem["draw"]), op["softcap"],
+            op["top_k"], self.ops.nan_rows(self.head_x), needed)
+        sampled = ops.nl.ndarray((rows + op["counted"], 1), dtype=UINT32, buffer=ops.nl.shared_hbm)
+        # A row that runs for no sequence keeps its next token.
+        token = self.ops.live_rows(self.live, token, ops.copied(ops.load(self.mem["token"])))
+        ops.nisa.dma_copy(dst=self.mem["token"], src=ops.copied(token, UINT32))
+        ops.nisa.dma_copy(dst=sampled[:rows], src=self.ops.flagged(token, nan, op["nan"]))
+        if op["counted"]:
+            ops.nisa.dma_copy(dst=sampled[rows:], src=most)
         self.returned.append(sampled)
 
     def seal_sliding(self, op):

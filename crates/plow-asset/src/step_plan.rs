@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tile_program::dtype_name;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,14 +153,14 @@ pub enum Op {
         scale: f32,
     },
     /// Load a layer's small tensors ahead of their use: its `columns` of `constants`, the router matrix,
-    /// the scales of its cache and, where `open`, its open block. `expert_scales`: also the scales of that
-    /// many experts.
+    /// the scales of its cache, where `open` its open block, and where `expert_scales` those of all its
+    /// experts, as `[expert, feature]` tiles to pick from by a product.
     LayerInputs {
         columns: Columns,
         router: u32,
         cache: Cache,
         open: bool,
-        expert_scales: u32,
+        expert_scales: bool,
     },
     /// The constants of the norm that ends a stage.
     NormInputs {
@@ -216,10 +216,9 @@ pub enum Op {
     AppendGlobal {
         slot: u32,
     },
-    /// Sum `x` over all cores, as `parts` collectives.
+    /// Sum `x` over all cores.
     Exchange {
         x: String,
-        parts: u32,
         out: String,
     },
     /// `hidden += rmsnorm(x) * post_gain`, then each reader's `rmsnorm(hidden) * gain`.
@@ -243,26 +242,34 @@ pub enum Op {
         act: String,
         out: String,
     },
-    /// The same for `count` fixed experts, half of a stack's, whichever rows chose them.
-    FixedExperts {
+    /// List the distinct experts all rows chose and start the loads of this core's: it has `slots` for
+    /// them, every second of its stack's. `ahead` pairs of slots load ahead of the compute. A batch that
+    /// needs more than every slot of a stack gets a wrong result, and `NextToken` returns how many.
+    ListExperts {
         experts: LayerExperts,
-        count: u32,
+        slots: u32,
+        ahead: u32,
+    },
+    /// Those experts, each on its HBM stack's share of the hidden features, added to `out`.
+    ListedExperts {
         x: String,
         act: String,
         out: String,
     },
-    /// `out = rmsnorm(a) * a_gain + rmsnorm(b) * b_gain`.
+    /// `out = rmsnorm(a) * a_gain + rmsnorm(b) * b_gain` of the two halves of `x`.
     NormPairAdd {
-        a: String,
+        x: String,
         a_gain: Columns,
-        b: String,
         b_gain: Columns,
         out: String,
     },
-    /// `hidden = (hidden + rmsnorm(x) * post_gain) * scale`, then the reader's norm of it.
+    /// `hidden = (hidden + rmsnorm(x) * post_gain) * scale`, then the reader's norm of it. `rms_scale` and
+    /// `rms_bias` are one over the features of `x`, and `eps`, each over `scale^2`.
     NormResidualScaleNorm {
         x: String,
         post_gain: Columns,
+        rms_scale: Columns,
+        rms_bias: Columns,
         scale: Columns,
         reader: Reader,
     },
@@ -271,10 +278,14 @@ pub enum Op {
         x: String,
     },
     /// An id per row over all cores, for the host and for the next step, by the row's draw
-    /// (`neuron_packet::Kind::Draw`) from the softmax of `softcap * tanh(score / softcap)`.
+    /// (`neuron_packet::Kind::Draw`) from the softmax of `softcap * tanh(score / softcap)`. `counted`: after
+    /// them the host gets the most experts that a layer and a core of this step needed. A row whose values
+    /// are NaN gives the host `nan` instead.
     NextToken {
         softcap: f32,
         top_k: u32,
+        counted: bool,
+        nan: u32,
     },
     /// Quantize a sequence's full open block of keys and zero the scale of the block the ring opens next.
     SealSliding {

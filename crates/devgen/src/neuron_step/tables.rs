@@ -4,7 +4,7 @@
 use plow_asset::neuron_packet::{At, Part, Table};
 use plow_asset::step_plan::ModelShape;
 
-use super::{Chip, BLOCK, CHUNK};
+use super::{Chip, ExpertSlots, BLOCK, CHUNK};
 use crate::config::Cfg;
 
 const P: usize = BLOCK as usize;
@@ -14,15 +14,26 @@ const MASKED: f32 = -1e9;
 pub(super) const MASKED_BLOCK: f32 = -200.0;
 
 /// Columns of `position` in the program: cos and sin of sliding and of global layers per row, each row's
-/// ring mask, which of its ring blocks is open, and the open block's mask of this core's open rows.
+/// ring mask, which of its ring blocks is open, the open block's mask of this core's open rows, and one for
+/// each row that runs for a sequence.
 pub(super) fn position_columns(chip: &Chip) -> u32 {
     let s = &chip.shape;
-    chip.rows * (4 + 2 * s.ring_blocks) + s.open_rows
+    chip.rows * (5 + 2 * s.ring_blocks) + s.open_rows
 }
 
-/// The same of one position in the file: the last two are the open block's mask and one that hides it.
+/// The same of one position in the file: after the ring's, the open block's mask, one that hides it, and
+/// the one.
 fn entry_columns(s: &ModelShape) -> u32 {
-    4 + 2 * s.ring_blocks + 2
+    4 + 2 * s.ring_blocks + 3
+}
+
+/// The entry of a row that runs for no sequence: it sees its own token alone.
+pub(super) fn no_position(s: &ModelShape) -> Vec<f32> {
+    let ring = s.ring_blocks as usize;
+    let mut row = vec![0.0; entry_columns(s) as usize];
+    row[4..4 + ring].fill(MASKED);
+    row[4 + 2 * ring..][..2].fill(MASKED_BLOCK);
+    row.repeat(P)
 }
 
 /// Angles per partition: pairs `(i, i + half)` of a head of `dim` rotate, the first `rotary / 2` of
@@ -59,6 +70,7 @@ pub(super) fn position(cfg: &Cfg, s: &ModelShape, position: u32) -> Vec<f32> {
         let seen = (p as i64) < position % P as i64;
         row[4 + 2 * ring] = if seen { 0.0 } else { MASKED_BLOCK };
         row[4 + 2 * ring + 1] = MASKED_BLOCK;
+        row[4 + 2 * ring + 2] = 1.0;
     }
     out
 }
@@ -92,6 +104,11 @@ pub(super) fn position_table(chip: &Chip, group_rank: u32) -> Table {
         rows: s.open_rows,
         ..columns(1, 4 + 2 * ring + hidden, (4 + 2 * ring) * rows)
     });
+    parts.push(columns(
+        1,
+        4 + 2 * ring + 2,
+        (4 + 2 * ring) * rows + s.open_rows,
+    ));
     Table {
         file: "position.bin".into(),
         every: 1,
@@ -150,9 +167,19 @@ pub(super) fn slot_row(chip: &Chip, group_rank: u32, slot: u32) -> [u32; SLOT_CO
 }
 
 /// A row of `cache_row [rows, 4]`: where a token's sliding key, value and value scale and its global key
-/// and value go.
-pub(super) fn cache_row(chip: &Chip, group_rank: u32, slot: u32, position: u32) -> [u32; 4] {
+/// and value go. Past the end for a row that runs for no sequence.
+pub(super) fn cache_row(
+    chip: &Chip,
+    group_rank: u32,
+    slot: u32,
+    position: Option<u32>,
+) -> [u32; 4] {
     let (s, at) = (&chip.shape, place(chip, group_rank, slot));
+    let Some(position) = position else {
+        let (sliding, global) = (s.sliding_layers * BLOCK, s.global_layers * BLOCK);
+        let ring = sliding * chip.rows * s.ring_blocks;
+        return [sliding * chip.rows, 2 * ring, ring, global * chip.rows];
+    };
     let (within, block) = (position % BLOCK, position / BLOCK % s.ring_blocks);
     let ring = s.ring_blocks;
     [
@@ -252,15 +279,101 @@ pub(super) fn rank(chip: &Chip, core: u32) -> Vec<i32> {
     .collect()
 }
 
-/// `expert_select [128 experts, n x 128]`: tile `i` is one in the row of the core's expert `i`, so its
-/// product with `[expert, row]` weights puts that expert's on every partition. FP8 codes.
-pub(super) fn expert_select(chip: &Chip, core: u32) -> Vec<u8> {
+/// `slot_select [128, slots x 128]`: tile `i` is one in row `i`, so its product with `[slot, row]` weights
+/// puts those of slot `i` on every partition. FP8 codes.
+pub(super) fn slot_select(chip: &Chip) -> Vec<u8> {
     /// 1.0 in `float8_e4m3`.
     const ONE: u8 = 0x38;
-    let n = chip.fixed_experts();
-    let first = core % chip.cores_per_stack * n;
-    let row = |e: u32| (0..n).flat_map(move |i| [if e == first + i { ONE } else { 0 }; P]);
+    let slots = chip.shape.experts / chip.cores_per_stack;
+    let row = |s: u32| (0..slots).flat_map(move |i| [if s == i { ONE } else { 0 }; P]);
     (0..BLOCK).flat_map(row).collect()
+}
+
+/// The tiles of `expert_numbers`, and columns of `expert_places` per slot.
+pub(super) const NUMBER_TILES: u32 = 10;
+pub(super) const PLACE_COLUMNS: u32 = 6;
+
+/// Which slot of a pair the row `i` of its load of down goes to, and that row's place in the expert. The
+/// load is `[128, 3]` rows: the first 128 of both slots, then the rest of slot 0 from partition 0 on and of
+/// slot 1 from the middle on.
+fn down_row(rest: u32, i: u32) -> (u32, Option<u32>) {
+    let (p, column, middle) = (i / 3, i % 3, BLOCK / 2);
+    let second = p / middle;
+    match column {
+        2 => (
+            second,
+            Some(p % middle).filter(|r| *r < rest).map(|r| BLOCK + r),
+        ),
+        slot => (slot, Some(p)),
+    }
+}
+
+/// `expert_numbers [128 experts, NUMBER_TILES x 128]`, stationary against `[expert, 1]` flags or
+/// `[expert, pairs]` one-hots: how many chosen experts come before each, how many there are, then the
+/// number of each expert, where column `i` is a row of a load that goes to slot 0 or to slot 1: two tiles
+/// for the load of gate and up, and two for each 128 rows of the load of down.
+pub(super) fn expert_numbers(chip: &Chip) -> Vec<f32> {
+    let rest = chip.shape.expert_hidden - BLOCK;
+    let row = |e: u32| {
+        let number = move |slot: u32, of: u32| if slot == of { e as f32 } else { 0.0 };
+        let gate_up = (0..2).flat_map(move |j| (0..BLOCK).map(move |i| number(i % 2, j)));
+        let down = (0..6).flat_map(move |t| {
+            (0..BLOCK).map(move |i| number(down_row(rest, t / 2 * BLOCK + i).0, t % 2))
+        });
+        let before = (0..BLOCK).map(move |i| f32::from(e < i));
+        before.chain([1.0; P]).chain(gate_up).chain(down)
+    };
+    (0..BLOCK).flat_map(row).collect()
+}
+
+/// How many of a core's experts come before the one in each slot.
+fn slot_order(slots: ExpertSlots) -> Vec<u32> {
+    // The ranks from `order.len()` to `all`, spread evenly between those of `order`.
+    let spread = |order: Vec<u32>, all: u32| {
+        let (held, spare) = (order.len() as u32, all - order.len() as u32);
+        let mut out = vec![None; all as usize];
+        for (rank, i) in (held..).zip((0..spare).rev()) {
+            let at = f64::from(i * all) / f64::from(spare);
+            out[at.round_ties_even() as usize] = Some(rank);
+        }
+        let mut held = order.into_iter();
+        let of_slot = |o: Option<u32>| o.or_else(|| held.next()).expect("a rank per slot");
+        out.into_iter().map(of_slot).collect()
+    };
+    let usual = (0..slots.usual).collect();
+    spread(spread(usual, slots.limited), slots.all)
+}
+
+/// `expert_places [128, PLACE_COLUMNS x slots]`: the rank among the
+/// chosen experts of each slot's; then for each row of a pair's load of gate and up, and of down, `[128,
+/// pairs, 2]` and `[128, pairs, 3]`, the rank of its slot's; then the same rows' places in their expert.
+pub(super) fn expert_places(chip: &Chip, core: u32, slots: ExpertSlots) -> Vec<f32> {
+    /// Past the end of every tensor, so the row is not loaded. Exact in FP32.
+    const NOWHERE: f32 = 1e7;
+    let order = slot_order(slots);
+    let (cores, rest) = (chip.cores_per_stack, chip.shape.expert_hidden - BLOCK);
+    let rank = |slot: u32| (order[slot as usize] * cores + core % cores) as f32;
+    let (slots, pairs) = (slots.all, slots.all / 2);
+    let mut out = vec![];
+    for p in 0..BLOCK {
+        out.extend((0..slots).map(rank));
+        // Entry `(p, column)` of an index is row `p + 128 x column` of its load.
+        let gate_up = |column: u32| p + BLOCK * column;
+        let down = |column: u32| down_row(rest, p + BLOCK * column);
+        for pair in 0..pairs {
+            out.extend((0..2).map(|c| rank(2 * pair + gate_up(c) % 2)));
+        }
+        for pair in 0..pairs {
+            out.extend((0..3).map(|c| rank(2 * pair + down(c).0)));
+        }
+        for _ in 0..pairs {
+            out.extend((0..2).map(|c| (gate_up(c) / 2) as f32));
+        }
+        for _ in 0..pairs {
+            out.extend((0..3).map(|c| down(c).1.map_or(NOWHERE, |r| r as f32)));
+        }
+    }
+    out
 }
 
 /// `core [128, cores + chunks]`, the same on every partition: one-hot of the core, then the first id of
