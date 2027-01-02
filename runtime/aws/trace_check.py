@@ -8,7 +8,9 @@ settled when a NEFF is compiled, so neither the inputs nor the core matter: all 
 
 order   Does every access to core memory wait for the end of the access it depends on? A copy that may be skipped can
         break this (docs/bringup/isa/trn2.md, section 8). Fails if an access came too early in the run, or if the
-        program does not enforce the order and the two were less than LIMIT_US apart.
+        program does not enforce the order and the two were less than LIMIT_US apart. An indexed write to HBM whose
+        tile may be overwritten without waiting for it fails at any distance: how long such a write takes depends on
+        how busy the DMA is. In two runs of one NEFF it ended 122 us before its tile was overwritten and 124 us after.
 slots   Programs with listed experts only: a slot without an expert skips its loads and multiplies what its buffer holds
         by zero, so that must be finite: what an earlier load or the clear at the start left there. Fails if anything
         else writes there before the last expert product has read it.
@@ -373,6 +375,26 @@ def too_early(order):
     return sorted(out), len(checked), order.loads
 
 
+def not_kept(trace, found):
+    """Indexed writes to HBM among the pairs of `too_early` whose tile is given away without waiting for them."""
+    return [(gap, a, b) for gap, kind, a, b in found if kind == "write during a read"
+            and trace.list[a]["opcode"] == "DMA_INDIRECT" and trace.reads[a] and not trace.writes[a]]
+
+
+def kinds(trace, found):
+    """The pairs of `too_early` by kind and opcodes: how many there are and how near the nearest is, in us."""
+    def named(k):
+        op = trace.list[k]["opcode"]
+        if not op.startswith("DMA") or bool(trace.reads[k]) == bool(trace.writes[k]):
+            return op
+        return f"{op} {'to' if trace.reads[k] else 'from'} HBM"
+
+    out = {}
+    for gap, kind, a, b in found:  # nearest first
+        out.setdefault(f"{kind}: {named(a)}, {named(b)}", dict(pairs=0, nearest_us=round(gap / 1e3, 2)))["pairs"] += 1
+    return out
+
+
 def slots_written(order):
     """The number of loads that may be skipped, and per tile they would have filled the others that write there, from
     the clear before the first load to the last product's read; `None` without such a clear. Behind the last load the
@@ -430,8 +452,9 @@ def verdict(neff, listing, signals, slots):
     name = lambda k: f"{trace.list[k]['opcode']} at {trace.start[k] / 1e3:.2f} us"
     out = dict(pairs=pairs, order_not_enforced=len(found), nearest_us=round(found[0][0] / 1e3, 2) if found else None,
                nearest=[f"{kind}: {name(a)}, {name(b)}" for _, kind, a, b in found[:3]],
+               kinds=kinds(trace, found), writes_not_kept=len(not_kept(trace, found)),
                address_in_register=sum(map(len, trace.unplaced)), compiler_loads=unlisted)
-    out["passed"] = bool(pairs) and not any(gap < LIMIT_US * 1e3 for gap, *_ in found)
+    out["passed"] = bool(pairs) and not out["writes_not_kept"] and not any(gap < LIMIT_US * 1e3 for gap, *_ in found)
     if slots:
         loads, tiles = slots_written(order)
         others = sorted({k for wrote in tiles.values() for k in wrote or []})

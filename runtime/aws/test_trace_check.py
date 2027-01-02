@@ -116,6 +116,33 @@ class OrderOfAccesses(unittest.TestCase):
             self.assertEqual(len(run.open_cases()), count)
 
 
+class KeptUntilWritten(unittest.TestCase):
+    """What an indexed write to HBM reads, until it is done."""
+
+    def verdict(self, waits_for, opcode="DMA_INDIRECT"):
+        """Two writes out of two tiles; 122 us after the first one ended something overwrites its tile."""
+        run = Listing()
+        run.copy("Sync", 0, 1, out_of=TILE, opcode=opcode, ends=5000)
+        run.copy("Sync", 10, 2, out_of=TILE + 0x800, opcode=opcode, ends=6000)
+        run.vector(127000, tile("dst"), waits=f"S[{waits_for}] (q)>=16")
+        return check.verdict("x.neff", run.list, run.signals, 0)[1]
+
+    def test_a_tile_given_away_without_waiting_fails_at_any_distance(self):
+        found = self.verdict(waits_for=2)
+        self.assertFalse(found["passed"])
+        self.assertEqual((found["writes_not_kept"], found["nearest_us"]), (1, 122.0))
+
+    def test_a_tile_kept_until_it_is_written_passes(self):
+        found = self.verdict(waits_for=1)
+        self.assertEqual((found["passed"], found["writes_not_kept"], found["kinds"]), (True, 0, {}))
+
+    def test_another_copy_passes_at_that_distance_and_is_told(self):
+        found = self.verdict(waits_for=2, opcode="DMA_DIRECT2D")
+        self.assertEqual((found["passed"], found["writes_not_kept"]), (True, 0))
+        self.assertEqual(found["kinds"], {"write during a read: DMA_DIRECT2D to HBM, TENSOR_TENSOR":
+                                          dict(pairs=1, nearest_us=122.0)})
+
+
 class Slots(unittest.TestCase):
     """What writes into a tile of the experts' slots, which a skipped load leaves as it was."""
     LOAD = ("INDIRECTION mode=SRC src_elem_size=64 dst_elem_size=64 dst_table_offset_imm=0x8000 dst_table_index=7 "

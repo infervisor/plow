@@ -694,7 +694,15 @@ Write these down before code. They are what reviewers and the next agent check.
   inputs and one core will do. It leaves `trace-check.json` beside the packet, and `plowbench-doctor.sh` refuses to
   serve a packet with a NEFF that is not in it.
   - It proves for each two accesses to the same bytes, one of them a write, that the second waits for the first.
-    A pair it cannot prove fails the packet if the two were less than 5 us apart, and is counted otherwise.
+    A pair it cannot prove fails the packet if the two were less than 5 us apart. Otherwise `kinds` in the report
+    counts it, by what the two are and with the nearest distance.
+  - **An indexed write to HBM whose tile may be overwritten without waiting for it fails at any distance** [plow
+    measured]. neuronx-cc 2.29 gave the sources of a prefill's cache writes away like that. How long such a write
+    takes depends on how busy the DMA is: in two runs of one NEFF the nearest one ended 122 us before its tile was
+    overwritten and 124 us after. No wrong value was seen.
+  - A shorter layer uses a tile again sooner, so a width that passed says nothing about a narrower one.
+  - Cure: keep all sources of the cache writes in use until after the MLP. Read a word of each there and give the
+    reads a use. With two of ten kept, neuronx-cc gave others away.
   - Tried on the faulty build above and on a good one of the same kernel: it names the damaged buffer in the
     first and finds nothing nearer than 39 us in the second.
   - Not covered: accesses whose address is in a register (`address_in_register`), and where the compiler's own
