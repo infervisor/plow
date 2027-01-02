@@ -826,6 +826,16 @@ async fn chat_completions_with(
                 "max_reply_tokens",
             );
         }
+        // The defaults are checked at start, but by the build: it can hold this model's engine beside CUDA.
+        if steer && state.hides_logits(&req.model) {
+            return crate::serve::api_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "this model samples on the device and cannot apply the steering of its chat defaults",
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+                None,
+            );
+        }
         let markers = match bundle.think_markers() {
             Ok(m) => m,
             Err(e) => {

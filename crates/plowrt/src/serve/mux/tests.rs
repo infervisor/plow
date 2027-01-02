@@ -4901,7 +4901,7 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
 #[cfg(feature = "cpu")]
 mod queued_ahead {
     use super::*;
-    use crate::serve::cpu_serve::tests::queue;
+    use crate::serve::cpu_serve::tests::{limited, queue};
 
     const SLUG: &str = "queue";
 
@@ -4993,5 +4993,26 @@ mod queued_ahead {
             assert!(slots[0].is_none());
             assert_eq!(answer(&state, &mut slots, rows), alone, "{rows} rows");
         }
+    }
+
+    #[test]
+    fn a_model_takes_the_sampling_limit_of_the_engine_it_has_now() {
+        use crate::text::sample::{SamplingLimit, SamplingParams};
+        let state = state();
+        let install = |limit| {
+            let engine = crate::serve::engine::ServeEngine::Cpu(limited(limit));
+            state.install_gpu_engine(SLUG.into(), engine);
+        };
+        let warm = SamplingParams {
+            temperature: 0.7,
+            ..Default::default()
+        };
+        install(Some(SamplingLimit::Argmax));
+        assert!(state.refuse_sampling(SLUG, &warm).is_some());
+        // A request can come before the model is loaded again.
+        state.remove_gpu_engine(SLUG);
+        assert!(state.refuse_sampling(SLUG, &warm).is_some());
+        install(None);
+        assert!(state.refuse_sampling(SLUG, &warm).is_none());
     }
 }

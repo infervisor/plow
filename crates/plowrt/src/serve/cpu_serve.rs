@@ -1379,6 +1379,7 @@ pub(crate) mod tests {
         block: Option<u32>,
         /// Prompts that ended and were not asked for.
         ended: Vec<usize>,
+        limit: Option<SamplingLimit>,
         /// Slots and blocks that drop rows in a run that holds other blocks too, or in any.
         crowded: Vec<(usize, u32)>,
         broken: Vec<(usize, u32)>,
@@ -1550,6 +1551,9 @@ pub(crate) mod tests {
                 _ => 4096,
             }
         }
+        fn sampling_limit(&self) -> Option<SamplingLimit> {
+            self.limit
+        }
         fn places(&self) -> usize {
             self.places
         }
@@ -1571,6 +1575,14 @@ pub(crate) mod tests {
         fn describe(&self) -> String {
             "queue".into()
         }
+    }
+
+    pub(crate) fn limited(limit: Option<SamplingLimit>) -> CpuServe {
+        let engine = Queue {
+            limit,
+            ..Queue::default()
+        };
+        CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap()
     }
 
     pub(crate) fn queue() -> (CpuServe, Arc<std::sync::Mutex<String>>) {

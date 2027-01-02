@@ -944,11 +944,18 @@ impl AppState {
             .write()
             .insert(slug.clone(), engine.honours_sampling());
         let limit = engine.sampling_limit();
-        if let Some(limit) = limit {
-            self.sampling_limits
-                .write()
-                .insert(self.model_of(&slug).to_string(), limit);
+        let mut limits = self.sampling_limits.write();
+        match limit {
+            Some(limit) => {
+                limits.insert(self.model_of(&slug).to_string(), limit);
+            }
+            // The slug may have had another engine. A rank says nothing about the others.
+            None if self.dp_rank(&slug).is_none() => {
+                limits.remove(&slug);
+            }
+            None => {}
         }
+        drop(limits);
         // Constrained decoding and thinking markers each scan the vocabulary once; warm both off
         // the first request's latency path.
         #[cfg(feature = "hf-tokenizer")]
@@ -1050,7 +1057,12 @@ impl AppState {
 
     /// Whether constrained decoding can mask `slug`'s logits: its backend samples on the host.
     pub(crate) fn masks_logits(&self, slug: &str) -> bool {
-        self.sampling_honoured(slug) && !self.sampling_limits.read().contains_key(slug)
+        self.sampling_honoured(slug) && !self.hides_logits(slug)
+    }
+
+    /// Whether `slug`'s backend samples on the device and refuses what that cannot do.
+    pub(crate) fn hides_logits(&self, slug: &str) -> bool {
+        self.sampling_limits.read().contains_key(slug)
     }
 
     /// The 400 for a request that asks `slug`'s sampler for more than it can do, if its backend

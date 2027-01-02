@@ -530,6 +530,33 @@ async fn a_backend_that_refuses_sampling_answers_400_and_serves_greedy() {
     }
 }
 
+/// Steering adds to the logits on the host. It comes from the model's defaults, after the check of what the
+/// request asks for.
+#[tokio::test]
+async fn steering_is_refused_where_the_host_has_no_logits() {
+    let h = harness_for("gemma4-12b");
+    let defaults = crate::serve::config::ChatDefaults {
+        ban_reopen: true,
+        ..Default::default()
+    };
+    h.bundle.serving().chat.set(defaults).unwrap();
+    let ask = |thinking: bool| {
+        let on = json!({"enable_thinking": thinking});
+        json!({"messages": user("x"), "temperature": 0, "chat_template_kwargs": on})
+    };
+    h.reply(&["ok"]);
+    let (code, v) = h.json(ask(true)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let limit = crate::text::sample::SamplingLimit::TopK(8);
+    let limits = &h.state.sampling_limits;
+    limits.write().insert("toolm".into(), limit);
+    let (code, v) = h.json(ask(true)).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], "unsupported_parameter");
+    let (code, v) = h.json(ask(false)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+}
+
 #[tokio::test]
 async fn strict_arguments_are_validated() {
     let h = harness();
