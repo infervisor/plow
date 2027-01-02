@@ -11,6 +11,7 @@
 //! checks the returned status.
 
 use std::ffi::{c_char, c_void, CString};
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::{Arc, Weak};
 
@@ -129,6 +130,7 @@ macro_rules! nrt_api {
 }
 
 nrt_api! {
+    nrt_get_version: fn(*mut Version, usize) -> i32;
     nrt_init: fn(i32, *const c_char, *const c_char) -> i32;
     nrt_close: fn();
     nrt_get_visible_vnc_count: fn(*mut u32) -> i32;
@@ -220,6 +222,79 @@ fn check_in_place(inputs: &[(&str, usize)], outputs: &[(&str, usize)]) -> Result
     Ok(())
 }
 
+/// The version of the host's libnrt. An error if the host has none, or one without a call that plowrt needs.
+/// Takes no chip.
+pub fn host_version() -> Result<String> {
+    // libnrt crashes when it is unloaded without `nrt_init`.
+    std::mem::ManuallyDrop::new(Api::load()?).version()
+}
+
+impl Api {
+    fn load() -> Result<Self> {
+        let mut last = String::new();
+        for name in SONAMES {
+            // SAFETY: loading runs the library's initializers; libnrt is the vendor's own runtime.
+            match unsafe { libloading::Library::new(name) } {
+                Ok(lib) => return Api::resolve(lib),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(RuntimeError::Device(format!(
+            "no Neuron runtime (libnrt.so.1): {last}"
+        )))
+    }
+
+    fn version(&self) -> Result<String> {
+        let mut v = Version::default();
+        let rc = unsafe { (self.nrt_get_version)(&mut v, size_of::<Version>()) };
+        check("nrt_get_version", rc)?;
+        Ok(v.number.map(|n| n.to_string()).join("."))
+    }
+}
+
+/// `nrt_version_t`.
+#[repr(C)]
+#[derive(Default)]
+struct Version {
+    number: [u64; 4],
+    detail: [[u64; 8]; 2],
+    git_hash: [u64; 8],
+}
+
+/// The Trainium chips of this host, all of one kind, from the driver's sysfs: this takes no chip.
+pub fn chips(sysfs: &Path) -> Option<(hwspec::isa::HardwareFingerprint, u32)> {
+    let read = |chip: &Path, of: &str| {
+        let text = std::fs::read_to_string(chip.join(of)).ok()?;
+        Some(text.trim().to_string())
+    };
+    // Beside the chips are `platform`, `neuron_soc` and more.
+    let is_chip = |name: &std::ffi::OsStr| {
+        let n = name.to_str().and_then(|n| n.strip_prefix("neuron"));
+        n.is_some_and(|n| n.parse::<u32>().is_ok())
+    };
+    let entries = std::fs::read_dir(sysfs).ok()?.flatten();
+    let chips = entries.filter(|e| is_chip(&e.file_name()));
+    let chips = chips.map(|e| e.path()).map(|c| {
+        (
+            read(&c, "info/architecture/device_name"),
+            read(&c, "core_count"),
+        )
+    });
+    let chips: Vec<_> = chips.collect();
+    let (name, cores) = chips.first()?;
+    if chips.iter().any(|c| (&c.0, &c.1) != (name, cores)) {
+        tracing::warn!(?chips, "the Trainium chips of this host differ");
+        return None;
+    }
+    let spec = hwspec::registry::lookup(name.as_deref()?)?;
+    let found = spec.vendor == hwspec::Vendor::Aws
+        && cores
+            .as_deref()
+            .is_some_and(|c| c.parse() == Ok(spec.sm_count));
+    let fingerprint = hwspec::isa::HardwareFingerprint::from_spec(spec).filter(|_| found)?;
+    Some((fingerprint, chips.len() as u32))
+}
+
 /// libnrt's state is the process's: an `nrt_close` ends whatever runs, whoever opened it.
 struct Shared {
     nrt: Weak<Nrt>,
@@ -244,18 +319,12 @@ impl Nrt {
     pub fn open() -> Result<Arc<Self>> {
         Self::shared(|| {
             set_runtime_env()?;
-            let mut last = String::new();
-            for name in SONAMES {
-                // SAFETY: loading runs the library's initializers; libnrt is the vendor's own runtime.
-                match unsafe { libloading::Library::new(name) } {
-                    Ok(lib) => return Api::resolve(lib),
-                    Err(e) => last = e.to_string(),
-                }
-            }
-            Err(RuntimeError::Device(format!(
-                "no Neuron runtime (libnrt.so.1): {last}"
-            )))
+            Api::load()
         })
+    }
+
+    pub fn version(&self) -> Result<String> {
+        self.api.version()
     }
 
     fn shared(api: impl FnOnce() -> Result<Api>) -> Result<Arc<Self>> {
@@ -1050,6 +1119,41 @@ mod tests {
             e.to_string().contains("no __libc_start_main of NRT_3.0.0"),
             "{e}"
         );
+    }
+
+    /// As a libnrt of before the calls that plowrt queues runs with.
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn a_runtime_without_a_call_that_plowrt_needs_is_refused() {
+        let other = unsafe { libloading::Library::new("libc.so.6") }.unwrap();
+        let e = Api::resolve(other).err().unwrap().to_string();
+        assert!(e.contains("NRT_3.0.0"), "{e}");
+    }
+
+    #[test]
+    fn the_chips_of_a_host_are_in_the_drivers_sysfs() {
+        let root = std::env::temp_dir().join(format!("plow-chips-{}", std::process::id()));
+        let chip = |n: u32, name: &str, cores: &str| {
+            let chip = root.join(format!("neuron{n}"));
+            std::fs::create_dir_all(chip.join("info/architecture")).unwrap();
+            std::fs::write(chip.join("info/architecture/device_name"), name).unwrap();
+            std::fs::write(chip.join("core_count"), cores).unwrap();
+        };
+        for other in ["efa", "neuron_soc", "platform"] {
+            std::fs::create_dir_all(root.join(other)).unwrap();
+        }
+        std::fs::write(root.join("current_perf_profile"), "0").unwrap();
+        assert!(chips(&root).is_none());
+        chip(0, "Trainium2\n", "8");
+        chip(1, "Trainium2", "8\n");
+        let (found, n) = chips(&root).unwrap();
+        assert_eq!((found.isa.arch_flag(), found.units, n), ("trn2", 8, 2));
+        assert_eq!(found.mem_bytes, 96 << 30);
+        chip(1, "Trainium2", "2");
+        assert!(chips(&root).is_none());
+        chip(0, "Trainium2", "2");
+        assert!(chips(&root).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
