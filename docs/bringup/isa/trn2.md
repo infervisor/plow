@@ -675,9 +675,10 @@ Write these down before code. They are what reviewers and the next agent check.
   entry read row 0 and give it the weight zero.
 * **A skipped plain write can let the copy before it be overwritten** [plow measured]. A copy with a
   `scalar_offset` and `oob_mode=skip` that is skipped at run time raises its semaphore before its own waits
-  are over: 46 of 48 in a test program, up to 6 us early. neuronx-cc 2.29 counts on the order of copies to
-  one tensor and may let the next user of a source tile wait only for a later copy. If that one is skipped,
-  the tile is overwritten while the earlier copy still reads it. The documentation does not mention it.
+  are over: 46 of 48 in a test program, up to 6 us early. What is queued behind it still starts only after these
+  waits. neuronx-cc 2.29 counts on the order of copies to one tensor and may let the next user of a source tile
+  wait only for a later copy. If that one is skipped, the tile is overwritten while the earlier copy still reads
+  it. The documentation does not mention it.
   - Seen: after a change that only reordered the attention, 100 of 400 prefill runs had wrong key bytes in
     one cache block, mostly zeros. 0 of 400 before the change, because the tiles happened to lie elsewhere.
   - Rule: no plain write that may be skipped. Use `vector_offset`, one index per partition; an index past the
@@ -694,22 +695,29 @@ Write these down before code. They are what reviewers and the next agent check.
   inputs and one core will do. It leaves `trace-check.json` beside the packet, and `plowbench-doctor.sh` refuses to
   serve a packet with a NEFF that is not in it.
   - It proves for each two accesses to the same bytes, one of them a write, that the second waits for the first.
-    A pair it cannot prove fails the packet if the two were less than 5 us apart. Otherwise `kinds` in the report
-    counts it, by what the two are and with the nearest distance.
-  - **An indexed write to HBM whose tile may be overwritten without waiting for it fails at any distance** [plow
-    measured]. neuronx-cc 2.29 gave the sources of a prefill's cache writes away like that. How long such a write
-    takes depends on how busy the DMA is: in two runs of one NEFF the nearest one ended 122 us before its tile was
-    overwritten and 124 us after. No wrong value was seen.
-  - A shorter layer uses a tile again sooner, so a width that passed says nothing about a narrower one.
-  - Cure: keep all sources of the cache writes in use until after the MLP. Read a word of each there and give the
-    reads a use. With two of ten kept, neuronx-cc gave others away.
-  - Tried on the faulty build above and on a good one of the same kernel: it names the damaged buffer in the
-    first and finds nothing nearer than 39 us in the second.
+    A pair it cannot prove fails the packet, however far apart the two were: how long a copy takes depends on how
+    busy the DMA is. `kinds` in the report counts such pairs, by what the two are and with the nearest distance.
+  - A wait may lead through an exchange between the cores: its end (`$S[n]>=v`) comes after this core's start, a
+    write of 1 to the doorbell, and the start waits for the copies that it sends. The exchanges take turns with the
+    register semaphores that no listed instruction raises.
+  - **A trace can lose signals** [plow measured]: the last ones of 21 of 1,320 cache writes in one prefill. Such a
+    copy then seems to end with the next signal of its semaphore, up to 330 us later. If that hides whether the run
+    kept the order, the program is run again, four times in all: it passes once every pair was seen in order.
+  - Tried on the faulty build above and on a good one of the same kernel: it names the copy of the damaged block in
+    the first, and nothing else there or in the second.
+  - *Corrected:* an earlier version of this page said that neuronx-cc 2.29 gives the sources of a prefill's cache
+    writes away without waiting for them. It does not in any prefill of ours. The check had taken lost signals for
+    late ends, and had not understood the exchanges. Without any cure all of these pairs are in order, and 220 runs
+    of 4 blocks and 240 of 2 gave the same cache bytes while the host moved 6 to 8 GB/s through the same HBM.
+  - An engine is done with an instruction once a later one of its queue has given its signal: 128,000 instructions and
+    7,000 copies in six traces, no exception [plow measured]. That a queue has only come to a later one says less.
+    Pairs that rest on that alone are listed (`by_queue_alone`, `by_queue_nearest_us`) and fail less than 5 us apart.
   - Not covered: accesses whose address is in a register (`address_in_register`), and where the compiler's own
     loads write (`compiler_loads`; what waits for them is covered).
-  - On the packet of 1, 8, 16 and 32 rows, 12 decode, seal and truncate programs: 5.4 million pairs, none too early,
-    22 without proof, the nearest of those 11.7 us apart. No skippable copy is among them. 250 of the 325 accesses
-    with an address in a register are in the 1-row program.
+  - Only a copy with a bound of its own (`src_bound_reg`, `dst_bound_reg`) is skipped as a whole. Indexed ones and
+    the gather of a `dma_transpose` (`idx_bound_reg`) are not: 2,250 traced gathers signalled after their wait.
+  - On the packet of 1, 4, 8, 16 and 32 rows and prefills of 256 and 512, 32 programs: 9.4 million pairs, each of them
+    enforced. 250 of the 346 accesses with an address in a register are in the 1-row program.
 * Offsets past 4 GiB are disputed. The scalar page supports them (int32 offsets count elements times
   stride; int64 works on HBM). AWS's GLM-5.3 kernel keeps every KV tensor under 4 GiB, citing the DMA's
   byte offset. Split KV pools at 4 GiB until plow tests it.

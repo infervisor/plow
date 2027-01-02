@@ -34,7 +34,7 @@ class Listing:
         pattern = f"{side}_pattern=[{check.PARTITION},1][{partitions},1]"
         self.add(queue, start, opcode, f"{waits} semaphore={own} sem_increment=16 src_elem_size=1024 "
                  f"dst_elem_size=1024 {pattern} {side}_addr_imm={TABLE + first * check.PARTITION + at:#x} "
-                 + ("src_bound_reg=$R[9] " if bound else ""))
+                 + (f"src_{'' if opcode == 'DMA_DIRECT2D' else 'idx_'}bound_reg=$R[9] " if bound else ""))
         self.signal(own, ends if ends is not None else start + 50, by)
 
     def signal(self, s, at, by="AXI", each=16):
@@ -66,8 +66,8 @@ class OrderOfAccesses(unittest.TestCase):
         self.assertEqual(self.overtaken(waits_for=1)[1:], [])
 
     def test_an_indexed_copy_signals_in_order(self):
-        cases = self.overtaken(opcode="DMA_INDIRECT")
-        self.assertNotIn((-1100, "write during a read"), cases)
+        for opcode in ("DMA_INDIRECT", "DMA_GATHER_TRANSPOSE"):
+            self.assertNotIn((-1100, "write during a read"), self.overtaken(opcode=opcode))
 
     def test_a_copy_skipped_in_this_run_comes_late_and_is_no_reader(self):
         for waits, cases in (("S[1] (q)>=16", []), ("", [(4900, "read during a write")])):
@@ -101,6 +101,50 @@ class OrderOfAccesses(unittest.TestCase):
             run.add("Tensor", 5000, "CAST", "$S[8]>=1 " + tile("src") + " " + tile("dst", at=0x100))
             self.assertEqual(len(run.open_cases()), count)
 
+    def sent(self, *ends, start=200, waits="", wait_from=5000):
+        """A tile is sent to another core. What waits for each of `ends` in turn, the last of them overwrites it."""
+        run = Listing()
+        for n in range(len(ends) - 1):
+            run.add("GpSimd", 10 * n, "WRITE", f"data=0x1 size=4 dst={FIRE}")
+            run.add("Scalar", 10 * n + 5, "COPY", f"$S[{ends[n][0]}]>={ends[n][1]} " + tile("dst", at=0x100), length=2)
+        run.copy("Sync", 100, 1, out_of=TILE)
+        run.add("Sync", 105, "TENSOR_LOAD", "$S[24]++@complete addr=int32@0x100[1][1]")
+        run.add("Sync", 106, "EVENT_SEMAPHORE", "$S[24]>=1")  # one of the program's own
+        for n in range(len(ends) + 2):  # the compiler rings the doorbell of its own loads more often
+            run.add("Sync", 110 + n, "WRITE", "data=0x9 size=4 dst=0x1002084038")
+        run.add("GpSimd", start, "WRITE", f"{waits} S[1] (q)>=16 data=0x1 size=4 dst={FIRE}")
+        for n, queue in enumerate(("Scalar", "Vector")):  # both wait for the same end
+            s, v = ends[-1]
+            run.add(queue, wait_from + n, "COPY", f"$S[{s}]>={v} " + tile("dst", at=TILE if n else 0x100),
+                    length=5100 - wait_from)
+        return len(run.open_cases())
+
+    def test_what_waits_for_the_end_of_an_exchange_waits_for_what_it_sent(self):
+        self.assertEqual(self.sent((8, 1)), 0)
+        self.assertEqual(self.sent((8, 1), (9, 1), (8, 2), waits="$S[8]>=1"), 0)
+        self.assertEqual(self.sent((8, 1), wait_from=190), 0)  # a wait may begin before the exchange
+
+    def test_a_skipped_copy_signals_before_an_exchange_ends(self):
+        for may_be_skipped, count in ((False, 0), (True, 1)):
+            run = Listing()
+            run.copy("Sync", 100, 1, out_of=TILE)
+            run.add("GpSimd", 200, "WRITE", f"S[1] (q)>=16 data=0x1 size=4 dst={FIRE}")
+            run.copy("Scalar", 5000, 2, waits="$S[8]>=1", into=0x20000, bound=may_be_skipped)
+            run.add("Vector", 9000, "COPY", "S[2] (q)>=16 " + tile("dst"))
+            self.assertEqual(len(run.open_cases()), count)
+
+    def test_a_part_of_a_copys_signals_is_not_its_end(self):
+        for least, count in ((16, 0), (8, 1), (0, 1)):
+            run = Listing()
+            run.copy("Sync", 100, 1, out_of=TILE)
+            run.add("Vector", 9000, "COPY", f"S[1] (q)>={least} " + tile("dst"))
+            self.assertEqual(len(run.open_cases()), count)
+
+    def test_an_exchange_that_does_not_fit_proves_nothing(self):
+        self.assertEqual(self.sent((8, 1), start=5500), 1)  # started after its end
+        self.assertEqual(self.sent((8, 1), (9, 1), (8, 2), waits="$S[9]>=1"), 1)  # waits for the round of another
+        self.assertEqual(self.sent((8, 1), (9, 1), (8, 3)), 1)  # a round is left out
+
     def test_the_compilers_own_loads_end_after_their_start(self):
         for writes, count in ((2, 0), (3, 1)):
             run = Listing()
@@ -116,31 +160,63 @@ class OrderOfAccesses(unittest.TestCase):
             self.assertEqual(len(run.open_cases()), count)
 
 
-class KeptUntilWritten(unittest.TestCase):
-    """What an indexed write to HBM reads, until it is done."""
+class Verdict(unittest.TestCase):
+    """A tile is copied out, then overwritten by something that waits for that copy, or for the other one only."""
 
-    def verdict(self, waits_for, opcode="DMA_INDIRECT"):
-        """Two writes out of two tiles; 122 us after the first one ended something overwrites its tile."""
+    def verdict(self, waits_for=1, opcode="DMA_DIRECT2D", overwritten=127000, lose=None, copies=2):
         run = Listing()
         run.copy("Sync", 0, 1, out_of=TILE, opcode=opcode, ends=5000)
         run.copy("Sync", 10, 2, out_of=TILE + 0x800, opcode=opcode, ends=6000)
-        run.vector(127000, tile("dst"), waits=f"S[{waits_for}] (q)>=16")
-        return check.verdict("x.neff", run.list, run.signals, 0)[1]
+        run.vector(overwritten, tile("dst"), waits=f"S[{waits_for}] (q)>=16")
+        if copies == 3:  # a later one on the semaphore of the first
+            run.copy("Sync", 130000, 1, out_of=TILE + 0xc00, opcode=opcode, ends=140000)
+        signals = [u for u in run.signals if lose is None or (u["semaphore"], u["value"]) != ("S[1] (q)", lose)]
+        found = check.verdict("x.neff", run.list, signals, 0)[1]
+        return [found[k] for k in ("passed", "order_not_enforced", "misread", "unseen", "signals_lost")]
 
-    def test_a_tile_given_away_without_waiting_fails_at_any_distance(self):
-        found = self.verdict(waits_for=2)
-        self.assertFalse(found["passed"])
-        self.assertEqual((found["writes_not_kept"], found["nearest_us"]), (1, 122.0))
+    def test_what_nothing_enforces_fails_at_any_distance(self):
+        for opcode in ("DMA_DIRECT2D", "DMA_INDIRECT"):
+            self.assertEqual(self.verdict(opcode=opcode), [True, 0, 0, 0, 0])
+            self.assertEqual(self.verdict(waits_for=2, opcode=opcode), [False, 1, 0, 0, 0])
 
-    def test_a_tile_kept_until_it_is_written_passes(self):
-        found = self.verdict(waits_for=1)
-        self.assertEqual((found["passed"], found["writes_not_kept"], found["kinds"]), (True, 0, {}))
+    def test_two_engines_need_a_wait_too(self):
+        for waits, count in (("S[3] (Scalar)>=1", 0), ("", 1)):
+            run = Listing()
+            run.add("Scalar", 0, "CAST", "S[3] (Scalar)++@complete " + tile("src") + " " + tile("dst", at=0x100))
+            run.vector(12000, tile("dst"), waits=waits)
+            self.assertEqual(check.verdict("x.neff", run.list, run.signals, 0)[1]["order_not_enforced"], count)
 
-    def test_another_copy_passes_at_that_distance_and_is_told(self):
-        found = self.verdict(waits_for=2, opcode="DMA_DIRECT2D")
-        self.assertEqual((found["passed"], found["writes_not_kept"]), (True, 0))
-        self.assertEqual(found["kinds"], {"write during a read: DMA_DIRECT2D to HBM, TENSOR_TENSOR":
-                                          dict(pairs=1, nearest_us=122.0)})
+    def test_the_order_of_a_queue_alone_is_listed_and_needs_a_distance(self):
+        for bound, start, found in ((True, 9000, (True, 1, 0)), (True, 3000, (False, 1, 1)),
+                                    (False, 3000, (True, 0, 0))):
+            run = Listing()
+            run.add("GpSimd", 0, "CAST", tile("src", at=0x100) + " " + tile("dst"))
+            run.add("GpSimd", 200, "CAST", tile("src", at=0x100) + " " + tile("dst", at=0x20000))
+            # If it may be skipped, its signal only says that the queue has come to it.
+            run.copy("GpSimd", 400, 2, into=0x30000, bound=bound)
+            run.add("Tensor", start, "CAST", "S[2] (q)>=16 " + tile("src") + " " + tile("dst", at=0x800))
+            out = check.verdict("x.neff", run.list, run.signals, 0)[1]
+            self.assertEqual((out["passed"], out["by_queue_alone"], out["too_near"]), found)
+
+    def test_a_run_against_the_order_it_should_have_fails(self):
+        self.assertEqual(self.verdict(overwritten=4000), [False, 0, 1, 0, 0])
+
+    def test_a_lost_signal_proves_nothing(self):
+        # Without its last signal the first copy may have ended as late as the next one signals.
+        self.assertEqual(self.verdict(lose=16, copies=3), [False, 0, 0, 1, 1])
+        self.assertEqual(self.verdict(lose=16, copies=3, overwritten=4000), [False, 0, 0, 1, 1])
+        self.assertEqual(self.verdict(lose=16, copies=3, waits_for=2), [False, 1, 0, 0, 1])
+        self.assertEqual(self.verdict(lose=16), [False, 0, 0, 1, 1])  # no signal at all behind it
+        # An earlier one is no loss: the last one was seen.
+        self.assertEqual(self.verdict(lose=12, copies=3), [True, 0, 0, 0, 0])
+
+    def test_a_pair_is_settled_by_one_run(self):
+        run = lambda *pairs, misread=0: dict(pairs=9, open=list(pairs), misread=misread, too_near=0)
+        for first, second, passed in ((run("a"), run("b"), True), (run("a", "b"), run("b"), False),
+                                      (run("a"), run(misread=1), False), (run("a", misread=1), run(), False)):
+            found = check.with_run_before(second, first)
+            self.assertEqual((found["passed"], found["runs"]), (passed, 2))
+        self.assertFalse(check.with_run_before(run() | dict(others=["COPY"]), run("a"))["passed"])
 
 
 class Slots(unittest.TestCase):

@@ -7,10 +7,11 @@ Runs each NEFF once on the leased chip, all its tensors zero, and reads two thin
 settled when a NEFF is compiled, so neither the inputs nor the core matter: all cores run the same NEFF.
 
 order   Does every access to core memory wait for the end of the access it depends on? A copy that may be skipped can
-        break this (docs/bringup/isa/trn2.md, section 8). Fails if an access came too early in the run, or if the
-        program does not enforce the order and the two were less than LIMIT_US apart. An indexed write to HBM whose
-        tile may be overwritten without waiting for it fails at any distance: how long such a write takes depends on
-        how busy the DMA is. In two runs of one NEFF it ended 122 us before its tile was overwritten and 124 us after.
+        break this (docs/bringup/isa/trn2.md, section 8). Fails if the program does not enforce the order, however far
+        apart the two were in this run. Fails too if they came in the wrong order although the program seemed to
+        enforce it: then this checker misreads the program. Where the trace lost a signal that it takes to see that,
+        the program is run again: every two accesses must have been seen in order once. Pairs whose order rests on
+        that of a queue alone are listed (`by_queue_alone`), and fail less than LIMIT_US apart.
 slots   Programs with listed experts only: a slot without an expert skips its loads and multiplies what its buffer holds
         by zero, so that must be finite: what an earlier load or the clear at the start left there. Fails if anything
         else writes there before the last expert product has read it.
@@ -37,11 +38,13 @@ from pathlib import Path
 
 import numpy as np
 
-LIMIT_US = 5.0
 PARTITIONS, PARTITION, PSUM = 128, 1 << 18, 0x2000000
 SBUF, PSUM_BYTES = PARTITIONS * PARTITION, 1 << 16
 BYTES = {"fp8e4": 1, "fp8_exp4": 1, "fp8": 1, "int8": 1, "uint8": 1, "bfloat16": 2, "bf16": 2, "fp16": 2,
          "int16": 2, "uint16": 2, "fp32": 4, "int32": 4, "uint32": 4}
+LIMIT_US = 5.0
+BY_QUEUE = "by the order of a queue alone"
+RUNS = 4  # at most, of a program in whose trace the order of two accesses stays open
 # They write registers, semaphores or an engine's own tables.
 NO_TARGET = {"", "ACT_TABLE_LOAD", "ALU_OP", "COMPARE_BRANCH", "DRAIN", "EVENT_SEMAPHORE",
              "EVENT_SEMAPHORE_RANGE_CLEAR", "LDWEIGHTS", "MATCH_VALUE_LOAD", "MOVE", "MOVE_SHAPE", "NOP", "NOTIFY",
@@ -195,17 +198,17 @@ class Order:
 
     - A queue starts and ends its instructions in the order of the program. `S[n]>=v` waits for the end of what raises
       semaphore n to v. A queue stands still at the wait that a DMA carries.
-    - A DMA with its bound in a register may be skipped. A plain one then raises its semaphore at once, before its own
-      wait: nothing that waits for it has waited for what came before. An indexed one drops entries and signals in order.
+    - A DMA with its bound in a register may be skipped. It then raises its semaphore at once, before its own wait, so
+      what waits for it has not waited for that. Its queue does. An indexed DMA (`idx_bound_reg`) only drops entries.
     - An exchange between the cores ends (`$S[n]>=v`) after this core started it, by a write to its doorbell.
     - The compiler's own loads are not listed, only their starts, writes to another doorbell, and their signals.
     """
     def __init__(self, trace, signals):
         self.trace, listing = trace, trace.list
         self.queue = [i.get("subgroup") for i in listing]
-        self.skip = [i["opcode"].startswith("DMA") and i["opcode"] != "DMA_INDIRECT" and
-                     bool(re.search(r"_bound_reg=\$R", i["operands"])) for i in listing]
+        self.skip = [bool(re.search(r"\b(src|dst)_bound_reg=\$R", i["operands"])) for i in listing]
         self.waits = [[(s, int(v)) for s, v in WAITS.findall(i["operands"])] for i in listing]
+        self.paired, self.misread, self.unseen, self.by_queue = 0, [], [], []
         self.end, self.raised = {}, collections.defaultdict(lambda: ([], []))
         self.before, last = [None] * len(listing), {}
         # Starts do not show the order of a queue: a wait begins while earlier products run.
@@ -235,27 +238,49 @@ class Order:
         return values[-1]
 
     def exchanges(self):
-        """By the instruction that waits for the end of an exchange: the one that started it."""
-        listing, bells = self.trace.list, collections.Counter()
-        for i in listing:
-            bell = re.search(r"dst=(0x\w+)", i["operands"]) if i["opcode"] == "WRITE" else None
-            bells[bell and bell[1]] += bell is not None
-        bell = bells.most_common(1)[0][0] if bells else None
-        out, started, reached, setup = {}, None, collections.Counter(), set()
+        """By each instruction that waits for the end of an exchange: the one that started it.
+
+        A write of 1 to its doorbell starts an exchange, and its end raises a register semaphore by one. The exchanges
+        take these semaphores in turns, those that no instruction raises. So the n-th end is that of the n-th start
+        behind the setup. Nothing is relied on if that does not fit, see `paired_up`."""
+        listing, writes, waits, own = self.trace.list, collections.defaultdict(list), {}, set()
         for k, i in enumerate(listing):
-            if i["opcode"] == "WRITE" and bell and f"dst={bell}" in i["operands"]:
-                started = k
-            for s, v in re.findall(r"\$S\[(\d+)\]>=(\d+)", i["operands"]):
-                if s in setup or int(v) <= reached[s]:
-                    continue
-                if int(v) != reached[s] + 1:  # an exchange's semaphore counts by one; this one is the program's setup
-                    setup.add(s)
-                    continue
-                reached[s] += 1
-                if started is None:
-                    return {}  # an end without a start: not understood, so not relied on
-                out[k], started = started, None
-        return out
+            to = re.search(r"data=(0x\w+) .*dst=(0x\w+)", i["operands"]) if i["opcode"] == "WRITE" else None
+            if to:
+                writes[to[2]].append((k, to[1]))
+            own.update(map(int, re.findall(r"\$S\[(\d+)\]\+\+", i["operands"])))
+            found = [(int(s), int(v)) for s, v in re.findall(r"\$S\[(\d+)\]>=(\d+)", i["operands"])]
+            if found:
+                waits[k] = found
+        starts = max(([k for k, _ in of] for of in writes.values() if {data for _, data in of} == {"0x1"}),
+                     key=len, default=[])
+        first = {}
+        for k in sorted(waits, key=lambda k: self.trace.stop[k]):
+            for end in waits[k]:
+                first.setdefault(end, k)
+        started = self.paired_up(starts, first, waits, sorted({s for s, _ in first} - own))
+        self.paired = len(started)
+        return {k: max(started[end] for end in of if end in started) for k, of in waits.items()
+                if any(end in started for end in of)}
+
+    def paired_up(self, starts, first, waits, turn):
+        """The start of each exchange by its end `(semaphore, value)`, if these take the semaphores `turn` in turns and
+        everything fits: no value is left out, every exchange starts before the first wait for its end is over, and a
+        start that waits for the round before of a semaphore waits for that of its own. `first`: who waits first."""
+        number = {(s, v): (v - 1) * len(turn) + turn.index(s) for s, v in first if s in turn}
+        ends = sorted(number, key=number.get)
+        if not ends:
+            return {}
+        in_time = lambda start, end: self.trace.start[start] < self.trace.stop[first[end]]
+        setup = sum(in_time(k, ends[0]) for k in starts) - 1
+        starts = starts[max(setup, 0):][:len(ends)]
+        if setup < 0 or len(starts) < len(ends) or [number[e] for e in ends] != list(range(len(ends))):
+            return {}
+        for start, (s, v) in zip(starts, ends):
+            before = [end for end in waits.get(start, ()) if end in number]
+            if not in_time(start, (s, v)) or before and (s, v - 1) not in before:
+                return {}
+        return dict(zip(ends, starts))
 
     def compiler_loads(self):
         """The semaphores of the compiler's own loads, with the write that started each load for what raises them.
@@ -285,6 +310,17 @@ class Order:
             self.raised[s][1].append(k)
         return set(waited)
 
+    def last_signal(self, k):
+        """The signals of the semaphore of copy `k` in this run, and the place of its last one among them."""
+        s, v = self.end.get(k, (None, 0))
+        rises = self.rise.get(s, [])
+        return rises, bisect.bisect_left(rises, (v,))
+
+    def lost(self, k):
+        """Does the trace lack the last signal of copy `k`?"""
+        rises, at = self.last_signal(k)
+        return k in self.end and (at == len(rises) or rises[at][0] != self.end[k][1])
+
     def waits_for(self, k, late):
         """Has the queue of `k`, when it gets there, waited for what `late` signals at its end?"""
         s, v = self.end[late]
@@ -295,45 +331,61 @@ class Order:
         return False
 
     def after(self, first, second):
-        """Can `second` only start after the end of `first`?"""
-        seen, todo, start = {}, [(second, True)], self.trace.start[first]
+        """Can `second` only start after the end of `first`? `BY_QUEUE` if all that is known is that the queue of
+        `first` has come to a later instruction: that can be before the engine is done. Once a later one has given its
+        signal, `first` has ended."""
+        seen, todo, start, by_queue = set(), [(second, True)], self.trace.start[first], False
         while todo:
-            k, passed = todo.pop()  # `passed`: reached through its queue, so it is past its own waits
-            if k is None or k == first or seen.get(k, -1) >= passed or self.trace.stop[k] <= start:
+            # `passed`: reached through its queue, so it is past its own waits. Else through its signal.
+            k, passed = todo.pop()
+            if k is None or k == first or (k, passed) in seen or self.trace.stop[k] <= start:
                 continue
-            seen[k] = passed
+            seen.add((k, passed))
             if first not in self.end and k != second and self.queue[k] == self.queue[first] and \
                     self.place[k] > self.place[first]:
-                return True
+                if not passed and not self.skip[k]:
+                    return True
+                by_queue = True
+            if not passed and (k, True) in seen:
+                continue
             todo.append((self.before[k], True))
-            if k in self.started:
-                todo.append((self.started[k], True))
             if self.skip[k] and not passed:
                 continue
+            if k in self.started:
+                todo.append((self.started[k], True))
             for s, v in self.waits[k]:
                 if first in self.end and self.end[first][0] == s and v >= self.end[first][1]:
                     return True
                 values, whom = self.raised[s]
                 j = bisect.bisect_left(values, v)
-                if j < len(values):
-                    if whom[j] == first:
+                if v > 0 and j < len(values):
+                    # A copy has ended with its last signal, which is looked for above.
+                    if whom[j] == first and first not in self.end:
                         return True
                     todo.append((whom[j], s in self.unlisted))
-        return False
+        return BY_QUEUE if by_queue else False
 
 
 def too_early(order):
     """Pairs of accesses to the same bytes, one of them a write, whose order the program does not enforce, nearest
     first: `(ns from the end of the first to the start of the second, kind, first, second)`; the number of pairs; and
-    that of the compiler's own loads, whose target the trace does not tell."""
+    that of the compiler's own loads, whose target the trace does not tell.
+
+    The run has to confirm what the program enforces: `order.misread` gets the pairs that came in the wrong order all
+    the same. A trace can lose signals. A copy without its last one ended some time before the next one that was seen:
+    if the second access came before that, the pair goes to `order.unseen`, and only another run can tell.
+    `order.by_queue` gets those that rest on the order of a queue alone, with their distance."""
     trace = order.trace
+    over = max(trace.stop, default=0)
     by_engine = {(s, v) for s, rises in order.rise.items() for v, _, source in rises if source != "AXI"}
 
     def ended(k):
-        s, v = order.end.get(k, (None, 0))
-        rises = order.rise.get(s, [])
-        at = bisect.bisect_left(rises, (v,))
-        return rises[at][1] if at < len(rises) else trace.stop[k]
+        rises, at = order.last_signal(k)
+        return rises[at][1] if at < len(rises) else over if k in order.end else trace.stop[k]
+
+    def overlap(theirs, a):
+        return any(b.partitions[0] < a.partitions[1] and a.partitions[0] < b.partitions[1] and
+                   np.intersect1d(a.at, b.at, assume_unique=True).size for b in theirs)
 
     # Bands of partitions that every access covers whole or not at all.
     edges = sorted({0} | {e for side in (trace.reads, trace.writes) for i in side for a in i for e in a.partitions})
@@ -350,9 +402,12 @@ def too_early(order):
                 # A copy that is skipped in this run comes late and touches nothing. Where `e` waits for its signal,
                 # a run in which it is real has them in the other order.
                 absent = order.skip[k] and order.end.get(k) in by_engine
-                checked[e, k, kind] = order.after(e, k) or absent and order.waits_for(e, k) or not any(
-                    b.partitions[0] < a.partitions[1] and a.partitions[0] < b.partitions[1] and
-                    np.intersect1d(a.at, b.at, assume_unique=True).size for b in theirs)
+                enforced = order.after(e, k)
+                if enforced and trace.start[k] < ended(e) and overlap(theirs, a):
+                    (order.unseen if order.lost(e) else order.misread).append((kind, e, k))
+                if enforced == BY_QUEUE and overlap(theirs, a):
+                    order.by_queue.append((trace.start[k] - ended(e), kind, e, k))
+                checked[e, k, kind] = enforced or absent and order.waits_for(e, k) or not overlap(theirs, a)
                 if not checked[e, k, kind]:
                     out.append((trace.start[k] - ended(e), kind, e, k))
 
@@ -373,12 +428,6 @@ def too_early(order):
             for earlier in read.values():
                 earlier[where[id(a)]] = -1
     return sorted(out), len(checked), order.loads
-
-
-def not_kept(trace, found):
-    """Indexed writes to HBM among the pairs of `too_early` whose tile is given away without waiting for them."""
-    return [(gap, a, b) for gap, kind, a, b in found if kind == "write during a read"
-            and trace.list[a]["opcode"] == "DMA_INDIRECT" and trace.reads[a] and not trace.writes[a]]
 
 
 def kinds(trace, found):
@@ -450,21 +499,39 @@ def verdict(neff, listing, signals, slots):
     order = Order(trace, signals)
     found, pairs, unlisted = too_early(order)
     name = lambda k: f"{trace.list[k]['opcode']} at {trace.start[k] / 1e3:.2f} us"
+    opened = [pair[1:] for pair in found] + order.unseen
     out = dict(pairs=pairs, order_not_enforced=len(found), nearest_us=round(found[0][0] / 1e3, 2) if found else None,
                nearest=[f"{kind}: {name(a)}, {name(b)}" for _, kind, a, b in found[:3]],
-               kinds=kinds(trace, found), writes_not_kept=len(not_kept(trace, found)),
+               kinds=kinds(trace, found), misread=len(order.misread), unseen=len(order.unseen),
+               open=sorted({f"{kind}: pc {order.place[a]}, {order.place[b]}" for kind, a, b in opened}),
+               signals_lost=sum(map(order.lost, order.end)), exchanges=order.paired,
+               by_queue_alone=len(order.by_queue), too_near=sum(pair[0] < LIMIT_US * 1e3 for pair in order.by_queue),
+               by_queue_nearest_us=round(min(order.by_queue)[0] / 1e3, 2) if order.by_queue else None,
                address_in_register=sum(map(len, trace.unplaced)), compiler_loads=unlisted)
-    out["passed"] = bool(pairs) and not out["writes_not_kept"] and not any(gap < LIMIT_US * 1e3 for gap, *_ in found)
     if slots:
         loads, tiles = slots_written(order)
         others = sorted({k for wrote in tiles.values() for k in wrote or []})
         uncleared = sum(wrote is None for wrote in tiles.values())
         # A pair of slots takes two loads, one of its gates and ups and one of its downs.
         layers, rest = divmod(loads, slots)
-        out.update(slots=slots, layers=layers, loads=loads, tiles=len(tiles), never_cleared=uncleared,
+        out.update(slots=slots, layers=layers, loads=loads, loads_over=rest, tiles=len(tiles), never_cleared=uncleared,
                    others=[name(k) for k in others[:5]])
-        out["passed"] &= not rest and not uncleared and not others
+    out["passed"] = passed(out)
     return neff, out
+
+
+def passed(found):
+    return bool(found["pairs"]) and not any(
+        found.get(k) for k in ("open", "misread", "too_near", "loads_over", "never_cleared", "others"))
+
+
+def with_run_before(found, before):
+    """What a program enforces is the same in every run: a pair that one run settles is settled."""
+    found["open"] = sorted(set(found["open"]) & set(before["open"]))
+    for k in ("misread", "too_near"):
+        found[k] += before[k]
+    found.update(runs=before.get("runs", 1) + 1, passed=passed(found))
+    return found
 
 
 def run_traced(folder, packet, stage, neff, trace_file):
@@ -598,15 +665,17 @@ def check(folder, most=None):
     todo = [neff for neff in stages if neff not in programs][:most]
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as scratch, \
             concurrent.futures.ProcessPoolExecutor(min(16, os.cpu_count())) as pool:
-        reading = []
-        for n, neff in enumerate(todo):
-            traced, stage = Path(scratch) / f"{n}.ntff", stages[neff]
-            run_traced(folder, packet, stage, neff, traced)
-            reading.append(pool.submit(read_trace, explorer, folder, neff, traced, listed_slots(packet, stage)))
-        for neff, found in (r.result() for r in concurrent.futures.as_completed(reading)):
-            found.update(sha256=digest(folder / neff), checker=digest(Path(__file__)), libnrt=libnrt_version())
-            programs[neff] = found
-            print(json.dumps({neff: found}), flush=True)
+        for run in range(RUNS):
+            reading = []
+            for n, neff in enumerate(todo):
+                traced, stage = Path(scratch) / f"{run}-{n}.ntff", stages[neff]
+                run_traced(folder, packet, stage, neff, traced)
+                reading.append(pool.submit(read_trace, explorer, folder, neff, traced, listed_slots(packet, stage)))
+            for neff, found in (r.result() for r in concurrent.futures.as_completed(reading)):
+                found.update(sha256=digest(folder / neff), checker=digest(Path(__file__)), libnrt=libnrt_version())
+                programs[neff] = with_run_before(found, programs[neff]) if run else found
+                print(json.dumps({neff: found}), flush=True)
+            todo = [neff for neff in todo if programs[neff]["open"] and not programs[neff]["misread"]]
     missing = layers_missing(packet, programs)
     result = dict(
         check="order of accesses, and expert slots", limit_us=LIMIT_US, core=0,
