@@ -139,8 +139,14 @@ class TrainiumTests(unittest.TestCase):
                      dict(kind=dict(tile_pairs=dict(seen=0.0, hidden=-1.0)))],
         )))
         for name in ("step.neff", "short.neff", "w.bin", "pos.bin"):
-            (packet.parent / name).touch()
+            (packet.parent / name).write_text(name)
+        self.checked(packet, step=True, short=True)
         return packet
+
+    def checked(self, packet, **programs):
+        entries = {f"{name}.neff": dict(sha256=hashlib.sha256(f"{name}.neff".encode()).hexdigest(), passed=passed)
+                   for name, passed in programs.items()}
+        (packet.parent / "trace-check.json").write_text(json.dumps(dict(programs=entries)))
 
     def test_the_packet_names_the_architecture(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -152,13 +158,13 @@ class TrainiumTests(unittest.TestCase):
             packet = self.bundle(Path(directory))
             whole = self.sh('pb_check_neuron_files "$1"', packet)
             self.assertEqual(whole.returncode, 0, whole.stdout)
-            self.assertIn("2 NEFF(s), 0 of them slot-checked, and 2 data file(s)", whole.stdout)
+            self.assertIn("2 NEFF(s), 2 of them trace-checked, and 2 data file(s)", whole.stdout)
             for name in ("step.neff", "short.neff", "w.bin", "pos.bin"):
                 (packet.parent / name).unlink()
                 result = self.sh('pb_check_neuron_files "$1"', packet)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stdout)
-                (packet.parent / name).touch()
+                (packet.parent / name).write_text(name)
 
     def test_only_a_block_benchmark_takes_a_packet_without_a_prefill(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -171,20 +177,24 @@ class TrainiumTests(unittest.TestCase):
             self.assertIn("no prefill program", served.stdout)
             self.assertEqual(self.sh('pb_check_neuron_files "$1" block', packet).returncode, 0)
 
-    def test_listed_experts_need_a_slot_check_of_this_very_neff(self):
+    def test_every_program_served_needs_a_trace_check_of_this_very_neff(self):
         with tempfile.TemporaryDirectory() as directory:
             packet = self.bundle(Path(directory))
-            whole = json.loads(packet.read_text())
-            whole["tensors"][0]["name"] = "expert_places.r8.n32.c0"
-            packet.write_text(json.dumps(whole))
-            right = hashlib.sha256(b"").hexdigest()
-            for sha, passed, code in ((None, True, 1), (right, True, 0), (right, False, 1), ("0" * 64, True, 1)):
-                if sha:
-                    entry = dict(sha256=sha, passed=passed)
-                    (packet.parent / "slot-check.json").write_text(json.dumps(dict(programs={"step.neff": entry})))
-                result = self.sh('pb_check_neuron_files "$1"', packet)
-                self.assertEqual(result.returncode, code, result.stdout)
-                self.assertIn("1 of them slot-checked" if code == 0 else "neuron_check.sh --packet", result.stdout)
+            (packet.parent / "trace-check.json").unlink()
+            self.refused(packet, "2 of 2")
+            for programs in (dict(step=True), dict(step=True, short=False)):
+                self.checked(packet, **programs)
+                self.refused(packet, "1 of 2 NEFF(s) without a passed trace check, short.neff first")
+            self.checked(packet, step=True, short=True)
+            self.assertEqual(self.sh('pb_check_neuron_files "$1"', packet).returncode, 0)
+            (packet.parent / "step.neff").write_text("another emission")
+            self.refused(packet, "step.neff first")
+
+    def refused(self, packet, why):
+        result = self.sh('pb_check_neuron_files "$1"', packet)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(why, result.stdout)
+        self.assertEqual(self.sh('pb_check_neuron_files "$1" block', packet).returncode, 0)
 
     def test_plowrt_must_be_built_for_trainium(self):
         with tempfile.TemporaryDirectory() as directory:

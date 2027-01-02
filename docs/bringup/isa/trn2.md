@@ -484,9 +484,8 @@ two cores of a stack load and run only those, each half of them, from fixed SBUF
   compiler may put other bytes there, see "A skipped load can leave foreign bytes" in §8. That cannot give a
   wrong token: zero times them is zero, or a NaN, which the head flags and plowrt reports. Addresses are fixed
   when a program is compiled, and all cores run the same NEFF, so one trace of it on any inputs shows whether
-  it can happen. `scripts/bench/neuron_check.sh --packet DIR` does that for every listed program and leaves
-  `slot-check.json` beside the packet; `plowbench-doctor.sh` refuses a packet whose NEFFs are not in it. Run it
-  once per emission. None so far has a foreign write. Ways without that risk [plow measured]: load any
+  it can happen: see "Check every NEFF" in §8. None so far has a foreign write. Ways without that risk [plow
+  measured]: load any
   expert into an empty slot, +8% of a step at 8 rows and +4.5% at 32; clear it with an `and`, +16% and +33%;
   fixed addresses, for which 72 KB are missing beside the attention at 32 rows.
 - 16 and 32 rows get a second, faster program with fewer slots, `decode_listed_...`. It returns the most
@@ -602,11 +601,33 @@ Write these down before code. They are what reviewers and the next agent check.
     traces of four layers.
   - Or do not skip: let an absent entry read a row of zeros. That is right for loads with a vector of indices
     too, which were not tested at a fixed address, and takes the time of a load.
-  - Or keep the skip, where foreign bytes can do no silent harm, and check every NEFF: `neuron_check.sh
-    --packet`, see "Listed experts" in §6.
+  - Or keep the skip, where foreign bytes can do no silent harm, and check every NEFF, see below.
   - No cure: spare bytes that no load fills, read at the end of the program (holds in short programs, fails in
     longer ones), and `disable_address_rotation()`. One tile for all buffers gives right results but runs 3.5
     times slower, because every load then blocks all of them.
+* **A skipped plain copy reports its end before its turn** [plow measured]. A copy whose bound is in a register
+  (`scalar_offset=..., oob_mode=skip`) and that is out of bounds raises its semaphore at once, before the wait
+  it carries itself: in one trace 2.3 us before. The compiler lets later work wait for the last copy of a buffer
+  only. If that one is skipped, the buffer can be overwritten while the real copy before it still reads it. In
+  one build a write into the buffer began 1.1 us before the copy into the cache had ended: wrong cache bytes, no
+  error, and not in every run.
+  - Write with `vector_offset`, an index per row, and skip by that. An indexed copy drops its entries one by one
+    and signals in its turn: none of 8,300 traced ones did so earlier than 2.2 us after its start, and hundreds
+    of them moved nothing.
+  - Loads may be skipped if every reader waits for its own load. The check below tells.
+* **Check every NEFF** for both, once per emission: `scripts/bench/neuron_check.sh --packet DIR` runs each program
+  once on a chip and reads the trace of core 0. What waits for what is fixed when a program is compiled, so zero
+  inputs and one core will do. It leaves `trace-check.json` beside the packet, and `plowbench-doctor.sh` refuses to
+  serve a packet with a NEFF that is not in it.
+  - It proves for each two accesses to the same bytes, one of them a write, that the second waits for the first.
+    A pair it cannot prove fails the packet if the two were less than 5 us apart, and is counted otherwise.
+  - Tried on the faulty build above and on a good one of the same kernel: it names the damaged buffer in the
+    first and finds nothing nearer than 39 us in the second.
+  - Not covered: accesses whose address is in a register (`address_in_register`), and where the compiler's own
+    loads write (`compiler_loads`; what waits for them is covered).
+  - On the packet of 1, 8, 16 and 32 rows, 12 decode, seal and truncate programs: 5.4 million pairs, none too early,
+    22 without proof, the nearest of those 11.7 us apart. No skippable copy is among them. 250 of the 325 accesses
+    with an address in a register are in the 1-row program.
 * Offsets past 4 GiB are disputed. The scalar page supports them (int32 offsets count elements times
   stride; int64 works on HBM). AWS's GLM-5.3 kernel keeps every KV tensor under 4 GiB, citing the DMA's
   byte offset. Split KV pools at 4 GiB until plow tests it.

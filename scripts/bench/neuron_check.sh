@@ -3,12 +3,13 @@
 #
 #   scripts/bench/gpuq.py --vendor aws submit check 1 scripts/bench/neuron_check.sh --venv VENV --out DIR
 #   scripts/bench/neuron_check.sh --venv VENV --out DIR --no-chip
-#   scripts/bench/gpuq.py --vendor aws submit slots 1 scripts/bench/neuron_check.sh --venv VENV --packet DIR
+#   scripts/bench/gpuq.py --vendor aws submit trace 1 scripts/bench/neuron_check.sh --venv VENV --packet DIR [--most N]
 #
-# --packet checks a new packet instead, once before it serves: it traces every program with listed experts on
-# the leased chip and fails if anything else writes into their slots (docs/bringup/isa/trn2.md, section 8).
-# The result is DIR/slot-check.json, with the hash of every NEFF; plowbench-doctor.sh refuses a packet
-# without it. About a minute and 1 GB of $TMPDIR per program.
+# --packet checks a new packet instead, once before it serves: it traces every program on the leased chip and fails
+# if an access to core memory does not wait for the one before it, or if anything but their own loads writes into the
+# slots of listed experts (docs/bringup/isa/trn2.md, section 8). The result is DIR/trace-check.json, with the hash
+# of every NEFF; plowbench-doctor.sh refuses a packet without it. 16 programs take 6 minutes, 16 CPUs and 16 GB of
+# $TMPDIR. --most N runs only N of them; run it again for the rest, which keeps what passed.
 #
 # 1. checks the tools, 2. builds plowc and neuron_op_check, 3. lowers, simulates and compiles the
 # projections below, 4. runs them on the leased chip's first core against a CPU reference,
@@ -18,13 +19,14 @@
 # Steps 2 and 3 load the host CPU: do not run them beside a timed benchmark.
 set -euo pipefail
 
-venv='' out='' chip=1 packet=''
+venv='' out='' chip=1 packet='' most=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --venv) venv=${2:?}; shift 2 ;;
         --out) out=${2:?}; shift 2 ;;
         --no-chip) chip=0; shift ;;
         --packet) packet=${2:?}; shift 2 ;;
+        --most) most=(--most "${2:?}"); shift 2 ;;
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -61,7 +63,7 @@ if [ "$chip" = 1 ]; then
 fi
 if [ -n "$packet" ]; then
     [ "$chip" = 1 ] && [ -f "$packet/packet.json" ] || stop "--packet needs a chip and $packet/packet.json"
-    NEURON_RT_VISIBLE_CORES="$first-$((first + 7))" exec "$python" "$root/runtime/aws/step_program.py" --check-slots "$packet"
+    NEURON_RT_VISIBLE_CORES="$first-$((first + 7))" exec "$python" "$root/runtime/aws/trace_check.py" "$packet" "${most[@]}"
 fi
 mkdir -p "$out/ops"
 out=$(cd "$out" && pwd)

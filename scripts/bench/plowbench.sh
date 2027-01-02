@@ -248,8 +248,8 @@ pb_check_assets() {
     pb_ok "packet $packet sha=$got"
 }
 
-# A Trainium packet names its programs, weights and tables; all of them lie beside it. Programs with listed
-# experts need the slot check of neuron_check.sh --packet, which goes by the NEFF: no compiler is made to keep it.
+# A Trainium packet names its programs, weights and tables; all of them lie beside it. To serve, each program needs
+# the trace check of neuron_check.sh --packet, which goes by the NEFF: no compiler is made to keep what it checks.
 pb_check_neuron_files() {
     local packet="${1:?packet}" use="${2:-serve}" out
     if out=$(python3 - "$packet" "$use" 2>&1 <<'PYEOF'
@@ -268,16 +268,14 @@ if not programs:
     sys.exit("the packet has no programs")
 if sys.argv[2] == "serve" and not any("prefill" in p["role"] for p in packet["programs"]):
     sys.exit("the packet has no prefill program: a server on it would refuse every prompt")
-listed = {s["neff"] for s in stages for b in s["cores"][0]
-          if packet["tensors"][b["tensor"]]["name"].startswith("expert_places.")}
-report = path.with_name("slot-check.json")
+report = path.with_name("trace-check.json")
 checked = json.loads(report.read_text())["programs"] if report.is_file() else {}
 good = {e["sha256"] for e in checked.values() if e["passed"]}
-bad = sorted(f for f in listed if hashlib.sha256((path.parent / f).read_bytes()).hexdigest() not in good)
-if bad:
-    sys.exit(f"{len(bad)} of {len(listed)} NEFF(s) without a passed slot check, {bad[0]} first: "
+bad = sorted(f for f in programs if hashlib.sha256((path.parent / f).read_bytes()).hexdigest() not in good)
+if bad and sys.argv[2] == "serve":
+    sys.exit(f"{len(bad)} of {len(programs)} NEFF(s) without a passed trace check, {bad[0]} first: "
              "run scripts/bench/neuron_check.sh --packet on them")
-print(f"{len(programs)} NEFF(s), {len(listed)} of them slot-checked, and {len(data)} data file(s)")
+print(f"{len(programs)} NEFF(s), {len(programs) - len(bad)} of them trace-checked, and {len(data)} data file(s)")
 PYEOF
     ); then
         pb_ok "$out beside $packet"
