@@ -63,6 +63,18 @@ class TileOps(unittest.TestCase):
         self.assertEqual(got.shape, want.shape)
         self.assertLess(np.abs(got - want).max(), tolerance * np.abs(want).max())
 
+    def test_weights_of_every_block(self):
+        weights, over = np.exp(random(5, P, 2 * P)), np.exp(random(P, 5, seed=1))
+
+        def body(o, weights, over):
+            total, over = None, ops.load(over)
+            for b in range(5):
+                total = tile_ops.add_weights(total, ops.load(weights[b]), over[:, b:b + 1])
+            return total,
+
+        (got,), = self.run_cores(body, [(bf16(weights), over)])
+        self.close(got, np.einsum("bpn,pb->pn", bf16(weights).astype(np.float32), over), 1e-6)
+
     def test_norms_of_any_width(self):
         x, gains = random(P, HIDDEN, ROWS), np.abs(random(P, HIDDEN, seed=1)) + 0.1
         wide = random(P, 2, 1024, seed=2)

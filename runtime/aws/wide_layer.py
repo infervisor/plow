@@ -346,15 +346,20 @@ def stage(mem, plan, exact_norms=False):
             """`TileOps.attention_sealed` for queries `[128, cores of a half, 8 tiles, 512]`."""
             attention, wide = self.attention, GLOBAL_QUERIES * P
             tile_ops.clear_codes(cache, cached.seen[:, first:first + count], 1, wide)
+            over_v_scale = copied(cached.over_v_scale[:, first:first + count])
             for core in range(0, HALF, 2):
                 summed, total = psum(P, 4, 4 * P), psum(1, 4 * P)
                 of_block = [view(asked, (GLOBAL_QUERIES * GROUP, 2), (GROUP, 2), (1, P),
                                  at=(core * GLOBAL_QUERIES + 2 * t) * GROUP + i * P) for t in range(4)]
+                by_position = None
                 for b in range(first, first + count):
                     codes = [view(cache, (1, P), at=(b - first) * wide + t * P) for t in range(8)]
                     weight = sbuf(P, 4 * P, dtype=BF16)
                     attention.weigh(codes[:4], of_block, cached.k_scale[:, b:b + 1], cached.bias[:, b:b + 1], weight)
-                    attention.add_block(codes[4:], cached.over_v_scale[:, b:b + 1], weight, summed, total, b == first)
+                    by_position = tile_ops.add_weights(by_position, weight, over_v_scale[:, b - first:b - first + 1])
+                    for t, tile in enumerate(codes[4:]):
+                        nisa.nc_matmul(dst=summed[:, t], stationary=tile, moving=weight, accumulate=b > first)
+                nisa.nc_matmul(dst=total, stationary=self.dense.ones[:, 0:1], moving=by_position)
                 for t in range(4):
                     part, into = summed[:, t].reshape((P, 2, 2 * P)), values[:, core:core + 2, t]
                     if first == 0:

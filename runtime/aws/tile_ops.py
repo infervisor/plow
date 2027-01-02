@@ -74,6 +74,18 @@ def seen(x, least):
     return copied(scaled(x, nl.greater, least, nl.multiply, -1.0), INT32)
 
 
+def add_weights(so_far, weight, over_scale):
+    """The weights of a block, divided by the value scale they hold, on top of those before it: a sum for every
+    position of a block, which spares a product per block."""
+    total = sbuf(*weight.shape)
+    if so_far is None:
+        nisa.tensor_scalar(dst=total, data=weight, op0=nl.multiply, operand0=over_scale)
+    else:
+        nisa.scalar_tensor_tensor(dst=total, data=weight, op0=nl.multiply, operand0=over_scale, op1=nl.add,
+                                  operand1=so_far)
+    return total
+
+
 def clear_codes(buffer, mask, parts, wide):
     """The FP8 codes in `buffer [128, n]` of the blocks that `mask [128, blocks]` hides. `parts` times all blocks,
     `wide` bytes each."""
