@@ -487,7 +487,8 @@ def stage(mem, plan, exact_norms=False):
             return product
 
         def expert_sums(self):
-            """What all cores' experts add to the own rows, as one value a block `[1, 128, hidden x 128]` in HBM."""
+            """Issues all that leads to what the experts add to the own rows. The function that it gives loads that,
+            `[128, hidden, own rows]` BF16: whatever is issued behind it waits for the last exchange."""
             sums, n = [], self.hidden_tiles * P
             for j in range(blocks):
                 parts, summed = in_hbm(CORES, P, n), in_hbm(1, P, n)
@@ -496,7 +497,14 @@ def stage(mem, plan, exact_norms=False):
                         nisa.dma_copy(dst=parts[c], src=self.pieces.add(CORES * j + c, P).reshape((P, n)))
                 reduce_scatter([parts], [summed], all_cores, 0, nl.add)
                 sums.append(summed)
-            return sums
+
+            def received():
+                branch = sbuf(P, self.hidden_tiles, own, dtype=BF16)
+                for j, summed in enumerate(sums):
+                    nisa.dma_copy(dst=view(branch, (own, self.hidden_tiles), (1, P), at=j * P),
+                                  src=summed[0].ap([[n, P], [P, self.hidden_tiles], [1, P]]))
+                return branch
+            return received
 
         def run(self):
             """Gives what the program returns beside the arguments that it updates."""
@@ -589,7 +597,7 @@ def stage(mem, plan, exact_norms=False):
                 for whole in (mem[f"experts_{way}_{experts['tensor']}"] for way in ("in", "out")))
             self.pieces.run(self.table, experts_in, experts_out, experts["at"])
             of_next, norm, down = self.constants_of(following), op["norm_pair_add"], op["branches.mlp"]
-            summed_up = self.expert_sums()
+            expert_sums = self.expert_sums()
 
             # Down has its turn while the last of the sums are on their way.
             self.open_weights(down, down)
@@ -601,10 +609,7 @@ def stage(mem, plan, exact_norms=False):
                 self.open_layer(following["layer"])
 
             # Both branches, the residual, and the input of the next layer.
-            branch = sbuf(P, hidden, own, dtype=BF16)
-            for j, summed in enumerate(summed_up):
-                nisa.dma_copy(dst=view(branch, (own, hidden), (1, P), at=j * P),
-                              src=summed[0].ap([[hidden * P, P], [P, hidden], [1, P]]))
+            branch = expert_sums()
             self.hidden = load(residual)
             branch, sums = self.norms.taken(branch, of(norm["b_gain"]))
             norm = op["norm_residual_scale_norm"]

@@ -68,11 +68,10 @@ class ExpertSums:
             self._fetch()
         return out
 
-    def of_own_rows(self, weights):
-        """`[128 features, hidden, blocks x 128]` BF16. `weights [128, HALVES x blocks x CHOICES]`: routing weights, in
+    def send(self, weights):
+        """Issues everything up to the last exchange. `weights [128, HALVES x blocks x CHOICES]`: routing weights, in
         the order of the store, and zero for a choice that the other half ran."""
-        columns, out = self.hidden * P, sbuf(P, self.hidden, self.blocks * P, dtype=BF16)
-        crossed = []
+        columns, self.crossed = self.hidden * P, []
         with nl.no_reorder():
             for block in range(self.blocks):
                 mine, theirs = (nl.ndarray((HALVES, P, columns), dtype=BF16, buffer=nl.private_hbm) for _ in range(2))
@@ -80,8 +79,12 @@ class ExpertSums:
                     summed = self._add((block * HALVES + half) * CHOICES, weights)
                     nisa.dma_copy(dst=mine[half], src=summed.reshape((P, columns)))
                 all_to_all([mine], [theirs], self.pairs, 0)
-                crossed.append(theirs)
-        for block, parts in enumerate(crossed):
+                self.crossed.append(theirs)
+
+    def received(self):
+        """`[128 features, hidden, blocks x 128]` BF16. Whatever is issued behind it waits for the last exchange."""
+        out = sbuf(P, self.hidden, self.blocks * P, dtype=BF16)
+        for block, parts in enumerate(self.crossed):
             a, b = (load(parts[half]).reshape((P, self.hidden, P)) for half in range(HALVES))
             binary(a, b, nl.add, dst=view(out, (self.blocks * P, self.hidden), (1, P), at=block * P))
         return out

@@ -52,7 +52,8 @@ class ExpertSums(unittest.TestCase):
         def kernel(store, weights, unit, first):
             sums = expert_sums.ExpertSums(HIDDEN, CORES, ops.load(unit), store, ops.register(ops.load(first), 0))
             sums.open(BLOCKS)
-            tile = sums.of_own_rows(ops.load(weights))
+            sums.send(ops.load(weights))
+            tile = sums.received()
             out = nl.ndarray(tile.shape, dtype=tile.dtype, buffer=nl.shared_hbm)
             ops.nisa.dma_copy(dst=out, src=tile)
             return out
