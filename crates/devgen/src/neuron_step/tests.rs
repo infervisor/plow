@@ -851,7 +851,7 @@ fn a_cut_sequence_keeps_the_blocks_before_it() {
 fn with_prefill(reach: &[u32], sites: &RewriteSites) -> Result<NeuronStep, String> {
     let spec = StepSpec {
         prefill: Some(PrefillSpec {
-            tiles: 4,
+            tiles: vec![4],
             reach: reach.into(),
         }),
         ..spec(&[1, 32], 16384)
@@ -951,7 +951,7 @@ fn no_address_wraps() {
     let spec = StepSpec {
         entries: 96,
         prefill: Some(PrefillSpec {
-            tiles: 4,
+            tiles: vec![4],
             reach: vec![],
         }),
         ..spec(&[1, 32], 16384)
@@ -1011,23 +1011,25 @@ fn no_address_wraps() {
 #[test]
 fn a_prefill_that_is_not_covered_is_refused() {
     for (tiles, reach) in [
-        (2, vec![]),
-        (8, vec![]),
-        (4, vec![4096, 4096]),
-        (4, vec![8192, 4096]),
-        (4, vec![1000]),
-        (4, vec![0]),
-        (4, vec![16384]),
+        (vec![2], vec![]),
+        (vec![8], vec![]),
+        (vec![], vec![]),
+        (vec![4, 4], vec![]),
+        (vec![4], vec![4096, 4096]),
+        (vec![4], vec![8192, 4096]),
+        (vec![4], vec![1000]),
+        (vec![4], vec![0]),
+        (vec![4], vec![16384]),
     ] {
         let spec = StepSpec {
             prefill: Some(PrefillSpec {
-                tiles,
+                tiles: tiles.clone(),
                 reach: reach.clone(),
             }),
             ..spec(&[32], 16384)
         };
         let refused = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec);
-        assert!(refused.is_err(), "{tiles} blocks, {reach:?}");
+        assert!(refused.is_err(), "{tiles:?} blocks, {reach:?}");
     }
 }
 

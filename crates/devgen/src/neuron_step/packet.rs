@@ -43,7 +43,7 @@ pub struct NeuronStep {
     rungs: Vec<Chip>,
     context: u32,
     entries: u32,
-    run: Option<Run>,
+    runs: Vec<Run>,
     pack: Packing,
 }
 
@@ -884,7 +884,7 @@ impl NeuronStep {
         rungs: Vec<Chip>,
         spec: &StepSpec,
         steps: Vec<Vec<Step>>,
-        prefill: Option<Prefill>,
+        prefills: Vec<Prefill>,
         pack: Packing,
     ) -> Result<NeuronStep, String> {
         let (context, entries) = (spec.context, spec.entries);
@@ -945,8 +945,8 @@ impl NeuronStep {
                 }
             }
         }
-        let run = prefill.as_ref().map(|p| p.run);
-        if let Some(Prefill { run, stages, short }) = prefill {
+        let runs: Vec<Run> = prefills.iter().map(|p| p.run).collect();
+        for Prefill { run, stages, short } in prefills {
             b.program(Spec {
                 role: Role::Prefill { block: BLOCK },
                 name: format!("prefill_r{}", run.tiles),
@@ -972,7 +972,7 @@ impl NeuronStep {
             tensors,
         };
         packet.check(isa)?;
-        let reaches = reaches(&packet.tensors, &skipped(&rungs[0], run.as_ref()))?;
+        let reaches = reaches(&packet.tensors, &skipped(&rungs[0], runs.first()))?;
         let step = NeuronStep {
             plans,
             packet,
@@ -981,7 +981,7 @@ impl NeuronStep {
             rungs,
             context,
             entries,
-            run,
+            runs,
             pack,
         };
         step.check_placement()?;
@@ -1102,7 +1102,7 @@ impl NeuronStep {
             let all = (0..=context / BLOCK).flat_map(keep).collect();
             out.insert(format!("keep.g{g}.bin"), all);
         }
-        if let Some(run) = &self.run {
+        for run in &self.runs {
             self.tile_tables(run, &mut out);
         }
         let numbers = tables::expert_numbers(chip);

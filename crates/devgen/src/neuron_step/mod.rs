@@ -63,12 +63,12 @@ pub struct StepSpec {
     pub prefill: Option<PrefillSpec>,
 }
 
-/// A program that fills the caches with blocks of prompts.
+/// The programs that fill the caches with blocks of prompts.
 #[derive(Clone, Debug)]
 pub struct PrefillSpec {
-    /// Blocks of 128 positions a run.
-    pub tiles: u32,
-    /// Positions that faster forms of it read, ascending, each below the context. plowrt takes the first that
+    /// Blocks of 128 positions a run, ascending: a program for each. plowrt takes the first that holds a run.
+    pub tiles: Vec<u32>,
+    /// Positions that faster forms of them read, ascending, each below the context. plowrt takes the first that
     /// covers a run.
     pub reach: Vec<u32>,
 }
@@ -825,9 +825,9 @@ pub fn lower(
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
-    let prefill = |p: &PrefillSpec| {
+    let prefill = |p: &PrefillSpec, tiles: u32| {
         let widest = rungs.last().ok_or("no rung")?;
-        let run = Run::new(*widest, p.tiles)?;
+        let run = Run::new(*widest, tiles)?;
         let whole = |reach: &u32| reach % (BLOCK * widest.cores_per_half) == 0;
         let ends = p
             .reach
@@ -849,8 +849,16 @@ pub fn lower(
             short: short.collect::<Result<_, String>>()?,
         })
     };
-    let prefill = spec.prefill.as_ref().map(prefill).transpose()?;
-    NeuronStep::new(level, cfg, rungs, spec, steps, prefill, pack)
+    let mut prefills = vec![];
+    if let Some(p) = &spec.prefill {
+        if p.tiles.is_empty() || p.tiles.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(format!("not ascending blocks a run: {:?}", p.tiles));
+        }
+        for tiles in &p.tiles {
+            prefills.push(prefill(p, *tiles)?);
+        }
+    }
+    NeuronStep::new(level, cfg, rungs, spec, steps, prefills, pack)
 }
 
 fn step_plan(

@@ -178,12 +178,11 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     neuron_prefix_entries: u32,
 
-    /// Trainium devblob only, without +cubin until its ops have kernels: also lower a prefill that takes this
-    /// many blocks of 128 positions a run. 0: none.
-    #[arg(long, default_value_t = 0)]
-    neuron_prefill_tiles: u32,
+    /// Trainium only: also lower a prefill for each of these numbers of blocks of 128 positions a run, ascending.
+    #[arg(long, value_delimiter = ',')]
+    neuron_prefill_tiles: Vec<u32>,
 
-    /// Faster forms of that prefill for runs that end below these positions, ascending, e.g. 4096,8192.
+    /// Faster forms of those prefills for runs that end below these positions, ascending, e.g. 4096,8192.
     #[arg(long, value_delimiter = ',')]
     neuron_prefill_reach: Vec<u32>,
 
@@ -1270,8 +1269,8 @@ fn run_neuron_step(
             context: cli.max_ctx,
             keep_hidden: cli.neuron_keep_hidden,
             entries: cli.neuron_prefix_entries,
-            prefill: (cli.neuron_prefill_tiles > 0).then_some((
-                cli.neuron_prefill_tiles,
+            prefill: (!cli.neuron_prefill_tiles.is_empty()).then_some((
+                cli.neuron_prefill_tiles.as_slice(),
                 cli.neuron_prefill_reach.as_slice(),
             )),
             rewrite: cli.emit_cfg.emit_rewrite,

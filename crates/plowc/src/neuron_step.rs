@@ -15,8 +15,8 @@ pub struct Request<'a> {
     pub context: u32,
     pub keep_hidden: bool,
     pub entries: u32,
-    /// Blocks of 128 positions per run of a prefill, and the positions that its faster forms read.
-    pub prefill: Option<(u32, &'a [u32])>,
+    /// Blocks of 128 positions per run of each prefill, and the positions that their faster forms read.
+    pub prefill: Option<(&'a [u32], &'a [u32])>,
     /// `PLOW_EMIT_REWRITE`.
     pub rewrite: bool,
     /// The Neuron SDK's Python for `devblob+cubin`.
@@ -56,7 +56,7 @@ pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
         keep_hidden: r.keep_hidden,
         entries: r.entries,
         prefill: r.prefill.map(|(tiles, reach)| PrefillSpec {
-            tiles,
+            tiles: tiles.into(),
             reach: reach.into(),
         }),
     };
