@@ -543,6 +543,20 @@ chips 4 to 7; two starts for 8 ranks on chips 4 to 11, which are all on one sock
 The table above has 20.8 s for 8 mapped ranks with four chips on each socket. So the time grows with the ranks of the process, not with
 the chips of a socket.
 
+**Two hours without a stop.** Two chips, made-up conversations of `agentic_turns.py` at 0.5 new ones a second in 12 stretches of ten
+minutes: 19,240 requests, no error, no device fault, no restart.
+
+| | over the 12 stretches |
+|---|---:|
+| answered requests a second | 2.8 to 3.3 |
+| first token, p50 | 41 to 45 ms |
+| first token, p99 | 160 to 286 ms |
+| between tokens, p50 and p99 | 3.4 to 3.9 and 9.1 to 12.1 ms |
+| prompt tokens taken from the store | 91 to 92% |
+
+The later stretches are as fast as the first. The process grew from 30.2 to 30.7 GB in the 100 minutes that were logged, in the second
+hour still by about 3.5 MB a minute, which is 5 GB a day. The growth is in some 16 malloc arenas; its cause is not proven.
+
 ## Whole model on one chip
 
 All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script
