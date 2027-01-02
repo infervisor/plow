@@ -247,8 +247,9 @@ The order of work follows FlashAttention, with block sizes set by these costs [p
   such row turns every row of a prefill run into NaN, and FP8 conversion then clips it to a finite number that looks right.
   Write only finite numbers to a cache, also for free slots and padding.
 - A block whose key scale must be 0 is hidden by that scale alone. Any other value there brings its old keys back.
-- Read back what must stay or become zero, not only what must be written, for every tile index. A tile that lived across a
-  whole program was overwritten in one layer, for one tile index: first tokens and most caches still looked right.
+- Read back what must stay or become zero, not only what must be written, for every tile index. A zero tile that lived
+  across a whole program was copied out four times per layer, and one of those copies, in one layer, wrote garbage. First
+  tokens and most caches still looked right. The cause is not known; a fresh tile per copy avoids sharing it.
 
 ## 4. Memory movement
 
