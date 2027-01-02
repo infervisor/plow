@@ -297,6 +297,23 @@ fn a_limited_program_is_followed_by_the_exact_one() {
     }
 }
 
+/// The router keeps exactly eight experts a row, also when more are level with the eighth
+/// (`test_router_keeps_the_best_eight_of_every_row`), so a batch has at most eight per row. A program without
+/// a limit returns no count, and nobody would see one that it has no slot for.
+#[test]
+fn a_program_without_a_limit_has_a_slot_for_every_expert_of_any_batch() {
+    for rows in [4, 8, 12, 16, 20, 24, 28, 32] {
+        let (_, chip) = chip(rows, 2048);
+        let most = (8 * rows).min(chip.shape.experts);
+        for slots in ExpertSlots::of(&chip) {
+            let held = chip.cores_per_stack * slots.all;
+            assert_eq!(slots.limit(&chip).is_none(), held >= most, "{rows} rows");
+        }
+        let last = *ExpertSlots::of(&chip).last().unwrap();
+        assert!(last.limit(&chip).is_none(), "{rows} rows");
+    }
+}
+
 /// Every batch's distinct experts each get one slot on one core of the stack, and every row of a pair's
 /// loads comes from the expert of its slot.
 #[test]

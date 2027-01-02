@@ -455,7 +455,18 @@ ids: at worst 0.07% of the probability at temperature 1.0, 2.5% at 1.5 and 29% a
 two cores of a stack load and run only those, each half of them, from fixed SBUF slots.
 
 - A program has a fixed number of slots, and an expert without one is left out: the result is wrong. With a
-  slot per expert, 64 a core, or 32 at 8 rows, that cannot happen.
+  slot per expert, 64 a core, or 32 at 8 rows, that cannot happen. That needs exactly eight experts per row.
+  A cut at the eighth logit keeps a ninth when two are level, about twice in a million choices, and
+  `nc_find_index8` on the logits gives the first of two level ones twice. So the router puts the expert's
+  number into the last 7 bits of each logit: then no two of a row are equal. That is one op. Counting along
+  the level ones took six, and 3% of a one-row step, whose expert loads wait for the router.
+- The loads of a slot without an expert are skipped, and its weight is zero. Its buffer is cleared once, but the
+  compiler may put other bytes there, see "A skipped load can leave foreign bytes" in §8. That cannot give a
+  wrong token: zero times them is zero, or a NaN, which the head flags and plowrt reports. Addresses are fixed
+  when a program is compiled, so one trace of a NEFF shows whether it can happen: trace every listed program of
+  a packet before it serves. None so far has a foreign write. Ways without that risk [plow measured]: load any
+  expert into an empty slot, +8% of a step at 8 rows and +4.5% at 32; clear it with an `and`, +16% and +33%;
+  fixed addresses, for which 72 KB are missing beside the attention at 32 rows.
 - 16 and 32 rows get a second, faster program with fewer slots, `decode_listed_...`. It returns the most
   that any layer needed, and its `limit` names the exact program. Both run the experts they share in one
   order, so a batch that fits gives the same bits on either. plowrt checks the count of every step, and

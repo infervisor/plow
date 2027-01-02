@@ -383,7 +383,8 @@ class Step:
             shapes = (2, 2 * hidden * self.shape["expert_hidden"]), (3, hidden * P)
             self.expert_pairs = [[ops.sbuf(P, n, wide, dtype=FP8, name=f"expert_{way}{i}")
                                   for way, (n, wide) in zip(("in", "out"), shapes)] for i in range(ahead)]
-            # A slot without an expert has weight zero, but whatever its tiles hold is multiplied too.
+            # A slot without an expert has weight zero, but whatever its tiles hold is multiplied too. The
+            # compiler may still put other bytes there: if they read as a NaN, `nan_rows` sees it.
             for tile in (tile for pair in self.expert_pairs for tile in pair):
                 ops.nisa.memset(tile, 0.0)
         self.listed, self.slot_weights, indices, needed = self.ops.list_experts(

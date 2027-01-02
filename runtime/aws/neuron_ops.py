@@ -130,7 +130,7 @@ class Ops:
         # The cores that exchange, and how many.
         self.chip = ReplicaGroup([list(range(cores))]), cores
         self.halves = ReplicaGroup([list(range(half)), list(range(half, cores))]), half
-        self.exchanged = {}
+        self.exchanged, self.last_bits = {}, None
         self.ones, self.ones_bf16 = sbuf(P, P), sbuf(P, 1, dtype=BF16)
         for tile in (self.ones, self.ones_bf16):
             nisa.memset(tile, 1.0)
@@ -565,14 +565,14 @@ class Ops:
 
     def router(self, x, weight, expert_scale):
         """Softmax over each row's best eight experts, times each one's scale. Returns the routing weights
-        and the logits `[rows, experts]`, and the best eight logits."""
+        and the logits `[rows, experts]`, and the best eight logits. No two of a row are equal."""
         rows, experts = self.rows, self.shape["experts"]
         by_expert, by_row = psum(experts, rows), psum(rows, experts)
         for t in range(self.shape["hidden"]):
             nisa.nc_matmul(dst=by_expert, stationary=weight[:, t], moving=x[:, t], accumulate=t > 0)
         nisa.nc_transpose(dst=by_row, data=copied(by_expert))
-        logits, best = copied(by_row), sbuf(rows, 8)
-        nisa.max8(dst=best, src=by_row)
+        logits, best = self.numbered(copied(by_row)), sbuf(rows, 8)
+        nisa.max8(dst=best, src=logits)
 
         def exp_below_best(scores):
             lowered, out = sbuf(*scores.shape), sbuf(*scores.shape)
@@ -588,6 +588,19 @@ class Ops:
                            op1=nl.multiply, operand1=inverse)
         weights = binary(exp_below_best(logits), kept)
         return binary(weights, expert_scale[:rows]), logits, best
+
+    def numbered(self, logits):
+        """`logits [rows, experts]` with the expert's number for the last bits of each: 127 for the first. Two
+        level with a row's eighth would else give it nine experts, one more than there may be a slot for, and
+        a look-up by logit finds the first of two level ones twice. It moves a logit by 2^-16 of it."""
+        rows, experts = logits.shape
+        if self.last_bits is None:
+            number = running(self.ones[:rows, :experts])
+            self.last_bits = copied(scaled(number, nl.multiply, -1.0, nl.add, float(experts)), UINT32)
+        out = sbuf(rows, experts)
+        nisa.scalar_tensor_tensor(dst=out.view(UINT32), data=logits.view(UINT32), op0=nl.bitwise_and,
+                                  operand0=2**32 - experts, op1=nl.bitwise_or, operand1=self.last_bits)
+        return out
 
     def expert_parts(self):
         """Partitions of the two hidden tiles of a share."""

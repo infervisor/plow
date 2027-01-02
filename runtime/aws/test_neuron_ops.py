@@ -403,12 +403,24 @@ class Ops(unittest.TestCase):
         for rows in (1, 4):
             x, weight = random(P, 3, rows) / 8, random(P, 3, P, seed=1)
             scale = np.tile(np.abs(random(1, P, seed=2)), (P, 1))
+            # Level experts: the best two of row 0, and three that compete for the last two of its places.
+            first = np.argsort(-np.einsum("ft,fte->e", x[:, :, 0], weight), kind="stable")
+            weight[:, :, first[1]], weight[:, :, first[[7, 8]]] = weight[:, :, first[0]], weight[:, :, first[6:7]]
             logits = np.einsum("ftn,fte->ne", x, weight)
-            best = np.sort(logits)[:, :-9:-1]
-            kept = np.where(logits >= best[:, 7:], np.exp(logits - best[:, :1]), 0)
-            want = kept / np.exp(best - best[:, :1]).sum(1, keepdims=True) * scale[0]
+            chosen = np.zeros_like(logits)
+            np.put_along_axis(chosen, np.argsort(-np.float32(logits), kind="stable")[:, :8], 1, 1)
+            kept = chosen * np.exp(logits - logits.max(1, keepdims=True))
+            want = kept / kept.sum(1, keepdims=True) * scale[0]
+
+            def body(o, *tiles):
+                weights, logits, best = o.router(*tiles)
+                found = ops.sbuf(rows, 8, dtype=ops.UINT32)
+                ops.nisa.nc_find_index8(dst=found, data=logits, vals=best)
+                return [weights, ops.copied(found)]
+
             with self.subTest(rows=rows):
-                self.check(lambda o, *t: o.router(*t), [want, logits, best], x, weight, scale, rows=rows)
+                self.check(body, [want, np.argsort(-np.float32(logits), kind="stable")[:, :8]], x, weight, scale,
+                           rows=rows)
 
     def test_a_core_runs_its_routed_experts(self):
         weights, logits = random(1, P), random(1, P, seed=1)
