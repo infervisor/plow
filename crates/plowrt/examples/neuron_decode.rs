@@ -25,7 +25,7 @@ use std::time::Instant;
 use plowrt::device::neuron::Nrt;
 use plowrt::exec::cpu::engine::Chunk;
 use plowrt::exec::neuron::NeuronEngine;
-use plowrt::serve::cpu_serve::{CpuServe, SlotEngine, SlotStep};
+use plowrt::serve::cpu_serve::{CpuServe, First, SlotEngine, SlotStep};
 use plowrt::serve::engine::{Ahead, SeqEngine};
 use plowrt::text::sample::{Draw, SamplingParams};
 
@@ -301,7 +301,10 @@ fn arriving(
         }
         while queued.len() > usize::from(step + 1 < steps) {
             engine.complete_step(&mut out)?;
-            for (slot, token) in engine.first_tokens()? {
+            for (slot, first) in engine.first_tokens()? {
+                let First::Token(token) = first else {
+                    return Err(format!("the prompt in slot {slot} dropped rows").into());
+                };
                 ids[at[slot].0].insert(0, token);
             }
             let (feeds, at) = queued.pop_front().expect("one is queued");
