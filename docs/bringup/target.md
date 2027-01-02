@@ -37,7 +37,7 @@ The parameter block below must be populated once at the beginning of Stage 4 and
 | `gfx1201` | AMD RDNA4 (Strix / Navi) | `PLOW_HIP_ARCH=gfx1201 scripts/build_gfx942.sh` | `.hsaco` objects in asset bundle |
 | `metal3` | Apple Silicon (M-series) | Built-in shader pipeline | Shaders compile at runtime from packet |
 | `cpu` | Intel Xeon / AMD EPYC | Built with `cargo build -p plowrt --features cpu` | C++ interpreter (`runtime/cpu/`) |
-| `trn2` | AWS Trainium2 | `plowc --emit devblob+cubin --arch trn2 --neuron-python PYTHON` (Gemma 4 26B FP8 decode only) | `.neff` programs beside `packet.json` |
+| `trn2` | AWS Trainium2 | `plowc --hf-dir CKPT --gpu trn2 --arch trn2 --emit devblob+cubin --neuron-python PYTHON` (Gemma 4 26B FP8 decode only) | `.neff` programs beside `packet.json` |
 | `trn3` | AWS Trainium3 | None: `plowc` refuses to emit. Spec and ISA reference only | None |
 
 A recipe build (`python3 scripts/campaign/campaign.py build <recipe> --out <dir>`) automatically executes the recipe's declared object step.

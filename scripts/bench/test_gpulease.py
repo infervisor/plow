@@ -49,6 +49,14 @@ def test_visibility_comes_from_the_lease_not_cpu_masks(env, tmp_path, vendor, to
         assert masks["HIP_VISIBLE_DEVICES"] == (visible if mixed else None)
 
 
+def test_a_card_has_one_spelling(env):
+    run_env = dict(env, GPU_LEASE_VENDOR="aws", GPU_LEASE_NGPU="4")
+    result = subprocess.run([str(LEASE), "--devices", "aws:01", "x", "true"], env=run_env, capture_output=True,
+                            text=True, timeout=30)
+    assert result.returncode == 2
+    assert "no plain index" in result.stderr
+
+
 def wait_for(predicate, timeout=20):
     end = time.monotonic() + timeout
     while time.monotonic() < end:

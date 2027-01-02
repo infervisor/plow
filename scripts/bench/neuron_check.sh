@@ -85,10 +85,11 @@ bin=${CARGO_TARGET_DIR:-target}/release
 # --- 3. lower, simulate, compile: in, out features, rows, weight, activation ---
 # Gemma 4 26B's dense MLP both ways, one expert, and decode batches of 1 and 32.
 rm -f "$out"/ops/*.json "$out"/ops/*.neff
-while read -r in_features out_features rows weight act; do
+# A subshell of its own: `||` below switches errexit off inside.
+(while read -r in_features out_features rows weight act; do
     "$bin/plowc" neuron-op --in-features "$in_features" --out-features "$out_features" --rows "$rows" \
-        --weight "$weight" --act "$act" --out "$out/ops" --neuron-python "$python"
-done > "$out/build.log" 2>&1 <<'OPS' || { tail -n 20 "$out/build.log" >&2; stop "lowering or compiling failed"; }
+        --weight "$weight" --act "$act" --out "$out/ops" --neuron-python "$python" || exit 1
+done) > "$out/build.log" 2>&1 <<'OPS' || { tail -n 20 "$out/build.log" >&2; stop "lowering or compiling failed"; }
 2816 2112 512 bf16 bf16
 2816 2112 512 fp8 bf16
 2816 2112 512 fp8 fp8

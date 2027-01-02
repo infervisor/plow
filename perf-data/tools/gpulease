@@ -358,7 +358,7 @@ if [ -n "$DEVICES" ]; then
     v=${spec%%:*}; i=${spec#*:}
     case "$v" in nvidia|amd) ;; aws) [ "$VENDOR" = aws ] || v=none ;; *) v=none ;; esac
     [ "$v" != none ] || { echo "gpulease: --devices entry '$spec' is not nvidia:<i>, amd:<i> or aws:<i> on this box" >&2; exit 2; }
-    [[ "$i" =~ ^[0-9]+$ ]] || { echo "gpulease: --devices entry '$spec' has no index" >&2; exit 2; }
+    [[ "$i" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "gpulease: --devices entry '$spec' has no plain index" >&2; exit 2; }
     [ "$MIXED" = 1 ] || [ "$v" = "$VENDOR" ] || { echo "gpulease: no $v cards on this box" >&2; exit 2; }
     [ "$i" -lt "$(VENDOR=$v ngpu)" ] || { echo "gpulease: $v has no card $i (see gpulease status)" >&2; exit 2; }
     case "$v" in nvidia) NV="${NV:+$NV,}$i" ;; amd) AMD="${AMD:+$AMD,}$i" ;; esac

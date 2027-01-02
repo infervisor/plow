@@ -53,6 +53,8 @@ Limits of these tables:
   | 32 | **11.12** | 15.75 | 0.71x | **15.34** | 18.89 | 0.81x |
 
   `plowrt` repeats a step that needs more on a program that holds all 64; no such repeat is in these times. Measured once.
+- The two sides decode different prompts, and the H100's are random ids. An expert step is as fast as the experts its rows choose, so
+  read the ratios as a first estimate. The final comparison replays the same conversations on both.
 - The 64- and 128-row batches repeat 32 prompts, which makes their expert loads lighter than real traffic's.
 - Neither side uses speculative decoding, which the H100 recipe serves with. The H100 packet passed the recipe's FP32 gates.
 
@@ -98,7 +100,8 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   | decode, token by token | 97.91% | 0.0673 | 0.451 | pass | 100% | |
 
   Generated tokens come from a build of the 32-row decode that also returns its last hidden state; the head is computed on the
-  host. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
+  host. So the gate covers the layers and not the head on the chip, which `plowrt serve` uses, and it has no long prompts: the
+  recipe's 32K gate is not run. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
   of 38 other texts (0.34% of all row and expert pairs).
 - **The prefill packets above, which do not refuse rows, are not safe to serve: some prompts stop the chip, or could give wrong
   results silently.** Each expert rank has a fixed number of places for rows. Nothing keeps a row beyond them out of the next rank's places, and then two rows share one: the load

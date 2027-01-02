@@ -263,6 +263,7 @@ def chip():
     assert all(p.returncode == 0 for p in ps)
     start, end = max(r["start"] for r in rows), min(r["end"] for r in rows)
     span = max(r["end"] for r in rows) - min(r["start"] for r in rows)
+    assert end > start, "the 8 cores never read at the same time"
     return json.dumps(
         {
             "sum_gbps": round(sum(r["gbps"] for r in rows), 1),
@@ -482,6 +483,7 @@ def collectives():
                 res[f"{kind}, {rows} rows"] = f"{(t[1] - t[0]) / 100 * 1e6:.1f} us"
             except Exception as e:
                 res[f"{kind}, {rows} rows"] = f"{type(e).__name__}: {str(e)[:200]}"
+                fails.append(f"{kind}, {rows} rows")
     return json.dumps(res)
 
 

@@ -166,6 +166,27 @@ class QueueTests(unittest.TestCase):
                 audit.assert_not_called()
                 self.assertEqual(launch.call_args.args[0][1:4], ["--devices", "nvidia:0,amd:1", "x"])
 
+    def test_a_job_that_cannot_start_fails_and_the_next_one_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for n in (1, 2):
+                gpuq.save(root / f"{n}.json", dict(state="queued", ngpu=1, label=str(n), command=["true"],
+                                                   cwd=directory, vendor="aws", devices=f"aws:{n}"))
+            clock = iter(range(0, 100000, 600))
+            launch = lambda command, **_: Mock(pid=123, wait=lambda: 0) if command[3] == "2" else self.gone()
+            with patch.object(gpuq, "gpu_count", return_value=2), \
+                 patch.object(gpuq.platform, "system", return_value="Linux"), \
+                 patch.object(gpuq.os, "access", return_value=True), \
+                 patch.object(gpuq.time, "monotonic", side_effect=lambda: next(clock)), \
+                 patch.object(gpuq.time, "sleep", side_effect=lambda s: threading.Event().wait(0.01)), \
+                 patch.object(gpuq.subprocess, "Popen", side_effect=launch):
+                gpuq.work(root)
+            self.assertEqual([json.loads((root / f"{n}.json").read_text())["state"] for n in (1, 2)], ["failed", "done"])
+            self.assertIn("did not start", (root / "1.log").read_text())
+
+    def gone(self):
+        raise FileNotFoundError("the job's directory")
+
     def test_aws_jobs_run_side_by_side_on_their_own_chips(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

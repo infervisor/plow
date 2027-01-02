@@ -251,8 +251,8 @@ pb_check_assets() {
 # A Trainium packet names its programs, weights and tables; all of them lie beside it. Programs with listed
 # experts need the slot check of neuron_check.sh --packet, which goes by the NEFF: no compiler is made to keep it.
 pb_check_neuron_files() {
-    local packet="${1:?packet}" out
-    if out=$(python3 - "$packet" 2>&1 <<'PYEOF'
+    local packet="${1:?packet}" use="${2:-serve}" out
+    if out=$(python3 - "$packet" "$use" 2>&1 <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -266,6 +266,8 @@ if missing:
     sys.exit(f"{len(missing)} file(s) of the packet are missing: {', '.join(missing[:3])}")
 if not programs:
     sys.exit("the packet has no programs")
+if sys.argv[2] == "serve" and not any("prefill" in p["role"] for p in packet["programs"]):
+    sys.exit("the packet has no prefill program: a server on it would refuse every prompt")
 listed = {s["neff"] for s in stages for b in s["cores"][0]
           if packet["tensors"][b["tensor"]]["name"].startswith("expert_places.")}
 report = path.with_name("slot-check.json")

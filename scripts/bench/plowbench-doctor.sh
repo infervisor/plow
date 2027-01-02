@@ -113,7 +113,7 @@ print(assets / rc.emitted_packet(rc.load_toml(recipe) if recipe.is_file() else {
 PYEOF
     ) || exit 1
     fi
-    pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}" "$PACKET" && pb_is_neuron "$ARCH" && pb_check_neuron_files "$PACKET"
+    pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}" "$PACKET" && pb_is_neuron "$ARCH" && pb_check_neuron_files "$PACKET" "${5:-serve}"
     # Lean qualification (`campaign.py build` writes it; `campaign.py qualify --assets` refreshes).
     LQ="$ASSETS/../lean-qualification.json"
     if [ -f "$LQ" ]; then

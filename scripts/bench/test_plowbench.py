@@ -131,7 +131,8 @@ class TrainiumTests(unittest.TestCase):
         packet = root / "neuron/packet.json"
         packet.write_text(json.dumps(dict(
             target="trn2",
-            programs=[dict(stages=[dict(neff="step.neff", short=[dict(reach=128, neff="short.neff")],
+            programs=[dict(role=dict(prefill=dict(block=128)),
+                           stages=[dict(neff="step.neff", short=[dict(reach=128, neff="short.neff")],
                                         cores=[[dict(tensor=0)]])])],
             tensors=[dict(kind="state", name="token.r8.c0"), dict(kind=dict(weight=dict(file="w.bin"))),
                      dict(kind=dict(by_position=dict(file="pos.bin"))),
@@ -158,6 +159,17 @@ class TrainiumTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stdout)
                 (packet.parent / name).touch()
+
+    def test_only_a_block_benchmark_takes_a_packet_without_a_prefill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packet = self.bundle(Path(directory))
+            whole = json.loads(packet.read_text())
+            whole["programs"][0]["role"] = "decode"
+            packet.write_text(json.dumps(whole))
+            served = self.sh('pb_check_neuron_files "$1" serve', packet)
+            self.assertEqual(served.returncode, 1)
+            self.assertIn("no prefill program", served.stdout)
+            self.assertEqual(self.sh('pb_check_neuron_files "$1" block', packet).returncode, 0)
 
     def test_listed_experts_need_a_slot_check_of_this_very_neff(self):
         with tempfile.TemporaryDirectory() as directory:

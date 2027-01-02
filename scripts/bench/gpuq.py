@@ -116,8 +116,13 @@ def run_job(root, path, job):
             fcntl.flock(metal_lock, fcntl.LOCK_EX)
         lease = ["--devices", devices] if devices else [*vendor, "-n", str(job["ngpu"])]
         command = job["command"] if metal else [str(LEASE), *lease, job["label"], *job["command"]]
-        child = subprocess.Popen(command,
-                                 cwd=job["cwd"], env=child_env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            child = subprocess.Popen(command,
+                                     cwd=job["cwd"], env=child_env, stdout=log, stderr=subprocess.STDOUT)
+        except OSError as error:
+            log.write(f"gpuq: did not start: {error}\n".encode())
+            job.update(state="failed", rc=127, finished=time.time())
+            return save(path, job)
         job["pid"] = child.pid
         save(path, job)
         rc = wait_process(child, cancellation) if job.get("wait") else child.wait()
