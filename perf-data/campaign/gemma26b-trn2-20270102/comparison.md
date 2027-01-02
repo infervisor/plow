@@ -126,6 +126,29 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
   overflows to NaN. This packet had no such write in the same 56 passes.
 
+### A wide prefill run, first layer
+
+The H100 takes 10.7 ms a run and 15.9 us a token (a line through its four widths above), plowc's 512-row run 12.0 ms and
+44.9 us (35.0 ms at 512 rows, 23.5 at 256, full 16,384 reach). A run of 2,048 rows, `runtime/aws/wide_layer.py`, gives each core
+its own rows in the dense products and passes over the experts once. One sliding layer, 4,096 reach, 8 cores, real weights:
+
+| us | a layer | 2,048 rows |
+|---|---|---|
+| plowc's run of 512 rows | 933 | 3,733 |
+| wide, 1,024 rows | 1,513 | 3,026 |
+| wide, 2,048 rows | 2,406 | **2,406** |
+
+- Time of a layer: programs of three layers less programs of one, over two. The rows are one layer's real hidden states, so the
+  routes of the other two are not a real run's. Today's one-layer programs vary by 5%.
+- Attention's results and the sliding caches have the bytes of runs of 512 on all 4,096 rows of a real prompt, at both widths.
+- Distance of the layer's output to FP32 on those rows, 512 against 2,048: median 1.01% both, 99% of the rows below 4.28 and
+  4.33%, all together 1.289 and 1.293%. Rows that take the ninth expert for the eighth: 191 and 199.
+- Experts alone, per 512 rows, all cores, with their plan: 506 to 529 us at 512 rows, 379 to 394 at 1,024, 297 to 306 at 2,048.
+- Not done: layers with global attention, the other 29 layers, padding and runs of several prompts, the FP32 gate. plowc does not
+  emit this run and `plowrt` does not run it. A whole run of 2,048 rows is about 80 ms by simulation, against 127 for four of 512.
+- With all 8 cores at work and real rows a product takes about 20% longer than on one core or with rows of ones: 135 against
+  111 ns for 128 x 128 x 256, BF16. Kernel times from one core alone are too good by that much.
+
 ### Through plowrt serve
 
 `plowrt serve` on one chip, HTTP, streamed chat requests, greedy, the checkpoint's own template. 32 slots, 16,384-position
