@@ -527,7 +527,7 @@ impl Tensor {
     /// where [`Self::read`] can stall while one runs, and it is not ordered after them.
     pub fn read_queued(self: &Arc<Self>) -> Result<Reading> {
         let mut out = vec![0u8; self.bytes].into_boxed_slice();
-        // SAFETY: `Reading` keeps the buffer, and `Queued` the tensor, until completion.
+        // SAFETY: `Queued` keeps the buffer and the tensor until completion.
         let schedule = |status, sequence| unsafe {
             (self.nrt.api.nrta_tensor_read)(
                 out.as_mut_ptr().cast(),
@@ -540,22 +540,19 @@ impl Tensor {
                 sequence,
             )
         };
-        let run = Queued::post(&self.nrt, "nrta_tensor_read", self.clone(), schedule)?;
-        Ok(Reading { run, out })
+        let mut run = Queued::post(&self.nrt, "nrta_tensor_read", self.clone(), schedule)?;
+        run.out = out;
+        Ok(Reading(run))
     }
 }
 
 /// A queued read. Dropping it waits for the read to end.
-pub struct Reading {
-    // Dropped first, which waits, so the runtime never writes a freed buffer.
-    run: Queued,
-    out: Box<[u8]>,
-}
+pub struct Reading(Queued);
 
 impl Reading {
-    pub fn wait(self) -> Result<Box<[u8]>> {
-        self.run.wait()?;
-        Ok(self.out)
+    pub fn wait(mut self) -> Result<Box<[u8]>> {
+        self.0.finish()?;
+        Ok(std::mem::take(&mut self.0.out))
     }
 }
 
@@ -622,8 +619,10 @@ pub struct Queued {
     sequence: u64,
     /// Written by the runtime before it reports completion.
     status: Box<i32>,
+    /// Where a read goes.
+    out: Box<[u8]>,
     /// What the run uses, dropped after `Drop` has waited for it.
-    _keep: Box<dyn std::any::Any + Send + Sync>,
+    keep: Box<dyn std::any::Any + Send + Sync>,
 }
 
 impl Queued {
@@ -647,7 +646,8 @@ impl Queued {
             nrt: nrt.clone(),
             sequence,
             status,
-            _keep: Box::new(keep),
+            out: Box::default(),
+            keep: Box::new(keep),
         })
     }
 
@@ -660,6 +660,10 @@ impl Queued {
     }
 
     pub fn wait(self) -> Result<()> {
+        self.finish()
+    }
+
+    fn finish(&self) -> Result<()> {
         while !self.is_done()? {
             std::hint::spin_loop();
         }
@@ -672,9 +676,17 @@ impl Queued {
 
 impl Drop for Queued {
     fn drop(&mut self) {
-        while matches!(self.is_done(), Ok(false)) {
-            std::hint::spin_loop();
+        loop {
+            match self.is_done() {
+                Ok(true) => return,
+                Ok(false) => std::hint::spin_loop(),
+                Err(_) => break,
+            }
         }
+        // The runtime may still write what it was given.
+        std::mem::forget(std::mem::take(&mut self.status));
+        std::mem::forget(std::mem::take(&mut self.out));
+        std::mem::forget(std::mem::replace(&mut self.keep, Box::new(())));
     }
 }
 
@@ -765,6 +777,29 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(keys(&all[..1]), all[1..]);
         assert_eq!(keys(&all[1..]), all[..1]);
+    }
+
+    #[test]
+    fn what_a_run_uses_stays_if_nobody_knows_whether_it_ended() {
+        unsafe extern "C" fn lost(_: u64, _: *mut bool) -> i32 {
+            1
+        }
+        unsafe extern "C" fn done(_: u64, done: *mut bool) -> i32 {
+            *done = true;
+            0
+        }
+        let _alone = FAKE.lock();
+        for (nrta_is_completed, kept) in [(lost as _, 2), (done as _, 1)] {
+            let api = Api {
+                nrta_is_completed,
+                ..Api::fake()
+            };
+            let nrt = Nrt::shared(|| Ok(api)).unwrap();
+            let used = Arc::new(());
+            let run = Queued::post(&nrt, "run", used.clone(), |_, _| 0).unwrap();
+            assert_eq!(run.wait().is_ok(), kept == 1);
+            assert_eq!(Arc::strong_count(&used), kept);
+        }
     }
 
     #[test]
