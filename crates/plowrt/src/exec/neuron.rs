@@ -508,7 +508,6 @@ impl Loaded {
     }
 }
 
-/// A cache skips a write past its end without an error.
 /// Rows to run a program with before there is a sequence. A prefill can have more tiles than slots.
 fn warm_rows(rows: u32, slots: u32) -> Vec<Place> {
     (0..rows).map(|row| Place::row(row % slots, 0)).collect()
@@ -520,6 +519,7 @@ fn take_first(firsts: &mut Vec<(usize, First)>, slot: usize) -> Option<First> {
     Some(firsts.remove(at).1)
 }
 
+/// A cache skips a write past its end without an error.
 fn misplaced(rows: &[Place], slots: u32, last: u32) -> Option<&Place> {
     let fits = |r: &&Place| r.slot < slots && r.first <= r.last && r.last <= last;
     rows.iter().find(|r| !fits(r))
