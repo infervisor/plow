@@ -40,9 +40,11 @@ def layer_ops(plan, layer):
 def stage(mem, plan, exact_norms=False):
     """The `WideStage` of a plan on its arguments. `exact_norms`: only to check it against runs of 512 rows."""
     import neuron_ops as ops
+    import expert_sums
     import nki.language as nl
     import row_norms
     import tile_ops
+    import whole_experts
     import wide_pieces
     from neuron_ops import (ACTIVATIONS, BF16, FP32, FP8, UINT32, binary, copied, load, nisa, psum, sbuf, scaled, span,
                             view, words)
@@ -106,6 +108,14 @@ def stage(mem, plan, exact_norms=False):
                     full=self.full[:, here]))
             ops_of = {op["op"]: op for op in plan["ops"]}
             turns, act = ops_of["plan_turns"], ops_of["expert_turns"]["act"]
+            # Does a core run whole experts, or a quarter of each?
+            self.whole = "passes" in turns
+            if self.whole:
+                self.pieces = whole_experts.WholeExperts(
+                    shape["hidden"], plan["rows"], load(mem["whole_numbers"]), load(mem["whole_masks"]),
+                    turns["passes"], act=act)
+                self.stores = [mem["store_own"], mem["store_other"]]
+                return
             # No run of this width is repeated for a row that found no place.
             assert wide_pieces.holds(rows, turns["singles"], turns["pairs"])
             self.pieces = wide_pieces.WidePieces(
@@ -489,6 +499,9 @@ def stage(mem, plan, exact_norms=False):
         def expert_sums(self):
             """Issues all that leads to what the experts add to the own rows. The function that it gives loads that,
             `[128, hidden, own rows]` BF16: whatever is issued behind it waits for the last exchange."""
+            if self.whole:
+                self.sums.send(self.sum_weights)
+                return self.sums.received
             sums, n = [], self.hidden_tiles * P
             for j in range(blocks):
                 parts, summed = in_hbm(CORES, P, n), in_hbm(1, P, n)
@@ -526,10 +539,12 @@ def stage(mem, plan, exact_norms=False):
                 nisa.dma_copy(dst=mem[name], src=getattr(self, name))
             if "count_refused" not in once:
                 return []
-            # How many of each block's rows lack an expert. The turns leave none out.
+            # How many of each block's rows lack an expert. Of whole experts one core alone counts a row, and too many
+            # pieces for a core can occur. The turns of quarters leave none out.
             whole = tile_ops.TileOps(plan["shape"], CORES, plan["rows"])
             counted = nl.ndarray((plan["rows"], 1), dtype=UINT32, buffer=nl.shared_hbm)
-            nisa.dma_copy(dst=counted.reshape((1, plan["rows"])), src=whole.count_refused(self.refused))
+            nisa.dma_copy(dst=counted.reshape((1, plan["rows"])),
+                          src=whole.count_refused(self.refused, 1 if self.whole else None))
             return [counted]
 
         def layer(self, layer, of, following):
@@ -580,6 +595,11 @@ def stage(mem, plan, exact_norms=False):
             experts = op["expert_turns"]["experts"]
 
             def plan_steps():
+                if self.whole:
+                    sides, edges = (load(tables[:, layer * columns:(layer + 1) * columns]) for tables, columns in (
+                        (mem["whole_sides"], whole_experts.SIDES), (mem["whole_edges"], 4 * P)))
+                    yield from self.pieces.plan(routing, scales, self.refused, sides, edges)
+                    return
                 for step, _ in enumerate(self.pieces.plan(routing, scales, self.refused), 1):
                     if step == 3:
                         first = experts["of_model"]
@@ -592,12 +612,20 @@ def stage(mem, plan, exact_norms=False):
                 pass
             del routing, scales
 
-            experts_in, experts_out = (
-                whole.reshape((whole.shape[0] * whole.shape[1], whole.shape[2]))
-                for whole in (mem[f"experts_{way}_{experts['tensor']}"] for way in ("in", "out")))
-            self.pieces.run(self.table, experts_in, experts_out, experts["at"])
+            if self.whole:
+                self.pieces.run(mem["whole_table"], experts["of_model"],
+                                *(mem[f"whole_{way}_{experts['tensor']}"] for way in ("in", "out")), self.stores)
+                first, self.sum_weights = self.pieces.written(blocks)
+                # Its loads go first, in front of those for the next layer.
+                self.sums = expert_sums.ExpertSums(hidden, CORES, self.pieces.unit, self.stores[0], first)
+                self.sums.open(blocks)
+            else:
+                experts_in, experts_out = (
+                    whole.reshape((whole.shape[0] * whole.shape[1], whole.shape[2]))
+                    for whole in (mem[f"experts_{way}_{experts['tensor']}"] for way in ("in", "out")))
+                self.pieces.run(self.table, experts_in, experts_out, experts["at"])
             of_next, norm, down = self.constants_of(following), op["norm_pair_add"], op["branches.mlp"]
-            expert_sums = self.expert_sums()
+            received = self.expert_sums()
 
             # Down has its turn while the last of the sums are on their way.
             self.open_weights(down, down)
@@ -609,7 +637,7 @@ def stage(mem, plan, exact_norms=False):
                 self.open_layer(following["layer"])
 
             # Both branches, the residual, and the input of the next layer.
-            branch = expert_sums()
+            branch = received()
             self.hidden = load(residual)
             branch, sums = self.norms.taken(branch, of(norm["b_gain"]))
             norm = op["norm_residual_scale_norm"]

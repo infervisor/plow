@@ -270,12 +270,12 @@ class TileOps(ops.Ops):
             nisa.activation(dst=out[:, t], op=nl.copy, data=result, scale=scale)
         return out
 
-    def count_refused(self, refused):
-        """`[1, tiles]` UINT32: the rows `refused [128, tiles]` counts per block, over all experts. Four cores hold
-        each half of the experts and count the same."""
+    def count_refused(self, refused, counted_by=None):
+        """`[1, tiles]` UINT32: the rows `refused [128, tiles]` counts per block, over all experts. `counted_by` cores
+        count the same: the four that hold a half of the experts, if nothing else is given."""
         of_cores, total = self.exchange(refused, self.chip, "refused", FP32), psum(1, self.tiles)
         nisa.nc_matmul(dst=total, stationary=self.ones[:, 0:1], moving=of_cores)
-        return copied(scaled(copied(total), nl.multiply, 1 / self.half), UINT32)
+        return copied(scaled(copied(total), nl.multiply, 1 / (counted_by or self.half)), UINT32)
 
     # The caches. Keys of a sliding block lie in the ring with features on the partitions, so a block is written
     # whole.
