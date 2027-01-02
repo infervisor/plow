@@ -63,12 +63,14 @@ pub struct GemmaConfig {
 
     // --- Gemma 4 MoE (gemma-4-26B-A4B) additions ---
     /// Every layer runs routed experts beside its dense MLP.
+    #[serde(deserialize_with = "null_as_default")]
     pub enable_moe_block: bool,
-    #[serde(alias = "num_experts")]
+    #[serde(alias = "num_experts", deserialize_with = "null_as_default")]
     pub num_local_experts: u32,
     /// Number of experts activated per token (top-k routing).
-    #[serde(alias = "top_k_experts")]
+    #[serde(alias = "top_k_experts", deserialize_with = "null_as_default")]
     pub num_experts_per_tok: u32,
+    #[serde(deserialize_with = "null_as_default")]
     pub moe_intermediate_size: i64,
 
     // --- Gemma 4 E-models (E2B/E4B) per-layer embeddings ---

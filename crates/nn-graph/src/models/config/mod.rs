@@ -566,6 +566,12 @@ mod tests {
             ),
             (64, 4, 4096)
         );
+        // What a dense checkpoint's config may say.
+        let dense = r#""enable_moe_block":false,"num_experts":null,"top_k_experts":null,"moe_intermediate_size":null"#;
+        let Ok(ModelConfig::Gemma(cfg)) = parse(dense) else {
+            panic!("a dense model names no experts")
+        };
+        assert_eq!(cfg.num_local_experts, 0);
         for incomplete in [
             r#""num_experts":64,"top_k_experts":4,"moe_intermediate_size":4096"#,
             r#""enable_moe_block":true,"num_experts":64,"top_k_experts":4"#,
