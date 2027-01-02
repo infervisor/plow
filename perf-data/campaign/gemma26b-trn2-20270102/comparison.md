@@ -383,19 +383,24 @@ each chip with its own:
   conversations here; `plowrt serve --dp N` has a router that does; on Trainium it refused the flag at this commit.
 - These conversations bring 1.2 to 1.6 requests per second to a chip, more than the 0.9 of the tables above.
 
-**DP 4 as one server with one address** (`plowrt serve --dp 4`, one process), decode for 1, 8, 16 and 32 rows, q6a prefill with the
-4K form, no prefix reuse, 1 new conversation per second over the four chips, seeds 100 to 103. 563 requests, no error, no restart:
+**DP 4 and DP 8 as one server with one address** (`plowrt serve --dp N`, one process), decode for 1, 8, 16 and 32 rows, q6a prefill
+with the 4K form, no prefix reuse, 0.25 new conversations per second and chip, seeds 100 to 103 and 100 to 107. One run each, no error,
+no fault, no restart:
 
-| | |
-|---|---|
-| ready after | 31 s, on a busy host |
-| first token p50 / p90 ms | 844 / 2,031 |
-| per token p50 / p90 ms | 29.9 / 42.9 |
-| good | 34.6% |
-| 32 streams at once over the four chips, between tokens p50 ms | 9.2 |
-| choosing a rank, p50 | 4 us |
+| | DP 4, chips 0 to 3 | DP 8, chips 8 to 15 |
+|---|---|---|
+| ready after s (weights and programs of all ranks) | 31.4 | 34.0 (20.8) |
+| requests, per second | 495, 6.2 | 967, 12.1 |
+| first token p50 / p90 / p99 ms | 752 / 1,774 / 2,750 | 648 / 1,652 / 3,105 |
+| per token p50 / p90 ms | 27.9 / 42.8 | 20.9 / 42.5 |
+| good | 38.4% | 46.5% |
+| tokens per second, prompts included | 34,900 | 65,800 |
+| 32 streams at once over all chips, between tokens p50 ms | 9.2 | 8.9 |
+| choosing a rank, p50 | 4 us | 4 us |
+| chosen by conversation / prefix / least load, warm-up included | 524 / 11 / 180 | 995 / 24 / 318 |
 
-- Warm-up included, 524 requests went to the rank that knew the conversation, 11 by prefix, 180 to the rank with the least load.
+- Twice the chips carry twice the load, and no chip slows another.
+- Chips 4 to 11 are on one CPU socket, 0 to 3 and 12 to 15 on the other. So both runs have four chips to a socket; DP 16 has eight.
 - Not comparable with the table above line by line: the packages differ.
 
 ## Whole model on one chip
