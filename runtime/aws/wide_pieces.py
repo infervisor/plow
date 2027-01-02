@@ -140,8 +140,8 @@ class WidePieces(ExpertPieces):
             yield
 
     def own_rows(self, x, cores):
-        """`x [128, hidden, own rows]` FP8, where block b of the run belongs to core b mod `cores`. The cores gather
-        the table of all rows in HBM."""
+        """`x [128, hidden, own rows]` FP8, where block b of the run belongs to core b mod `cores`. The first step
+        writes the own rows, the second has the cores gather the table of all rows in HBM."""
         columns, blocks = self.input_pairs * P, x.shape[2] // P
         self.layer += 1
         self.by_row = nl.ndarray((self.count, columns), dtype=INT16, buffer=nl.private_hbm)
@@ -149,9 +149,11 @@ class WidePieces(ExpertPieces):
         paired = self._paired(x)
         for t in range(blocks):
             nisa.dma_copy(dst=mine[t][0], src=self._turned_block(paired, x.shape[2], t))
+        yield
         for t in range(blocks):
             every = self.by_row[cores * t * P:cores * (t + 1) * P].reshape((cores, P, columns))
             all_gather([mine[t]], [every], ReplicaGroup([list(range(cores))]), 0)
+        yield
 
     def plan(self, routing, row_scale, refused):
         """As `ExpertPieces.plan`, for `singles` and `pairs`."""

@@ -163,7 +163,8 @@ class WholeExperts(unittest.TestCase):
 
         def kernel(x, numbers, masks, weights, own, other):
             pieces = whole_experts.WholeExperts(HIDDEN, TILES, ops.load(numbers), ops.load(masks), 28)
-            pieces.own_rows(ops.load(x), CORES)
+            for _ in pieces.own_rows(ops.load(x), CORES):
+                pass
             pieces.weights, pieces.stores, result = ops.load(weights), [own, other], []
             first, mine = pieces.written(2)
             at_first = ops.sbuf(P, STORED, dtype=ops.FP8)

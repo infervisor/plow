@@ -30,6 +30,8 @@ CORES, HALF, P = 8, 4, 128
 SLIDING_WORDS, GLOBAL_WORDS = 256 + 256 + 8, 512 + 512 + 512 + 8
 # Rows of a group, its blocks, and the feature tiles of a core's two global query heads.
 GROUP, GROUP_BLOCKS, GLOBAL_QUERIES = 512, 4, 8
+# Products of the MLP from one step of the experts' plan to the next.
+PLAN_EVERY = 14
 
 
 def layer_ops(plan, layer):
@@ -476,15 +478,14 @@ def stage(mem, plan, exact_norms=False):
             yield routing, scales
 
         def gated(self, x, op, between):
-            """The MLP before down. `between` is called before every second product."""
+            """The MLP before down. `between` is called before every product."""
             tiles, at = op["weight"]["outputs"] // 2, self.scale_at(op)
             hidden, product = self.hidden_tiles, sbuf(P, tiles, own, dtype=BF16)
             for m in range(tiles):
                 for part in range(2):
                     result = psum(P, own)
                     for i in range(hidden):
-                        if i % 2:
-                            between()
+                        between()
                         nisa.nc_matmul(dst=result, stationary=next(self.weights), moving=x[:, i], accumulate=i > 0)
                     scale = self.scale[:, at:at + 1]
                     if part == 0:
@@ -579,17 +580,21 @@ def stage(mem, plan, exact_norms=False):
             residual = spilled(self.hidden)
             self.hidden = None
 
-            # Routes, and the table of the experts' rows.
+            # Routes, and the table of the experts' rows. Its exchange waits for that of the routes, and much behind it
+            # waits for its end: so the own rows are written before the one, and the routes read before the other.
             router = load(mem["router"][op["layer_inputs"]["router"]])
             row_scale = self.dense.row_scale(experts_in)
             route = self.route(router_in, router, of(op["route_tiles"]["expert_scale"]), row_scale)
-            next(route)
             by_row = self.dense.over_row_scale(copied(experts_in, BF16).reshape((P, 1, hidden, own)), row_scale)
             del experts_in
-            self.pieces.own_rows(by_row, CORES)
+            own_rows = self.pieces.own_rows(by_row, CORES)
+            next(own_rows)
             del by_row
+            next(route)
             routing, scales = next(route)
             del route
+            next(own_rows)
+            del own_rows
 
             # The experts' plan, between the products of the MLP. Down comes later.
             experts = op["expert_turns"]["experts"]
@@ -605,8 +610,9 @@ def stage(mem, plan, exact_norms=False):
                         first = experts["of_model"]
                         self.table = load(mem["expert_table"][first:first + P])
                     yield
-            steps = plan_steps()
-            product = spilled(self.gated(mlp_in, op["gated_linear"], lambda: next(steps, None)))
+            steps, products = plan_steps(), itertools.count(1)
+            product = spilled(self.gated(
+                mlp_in, op["gated_linear"], lambda: next(products) % PLAN_EVERY or next(steps, None)))
             del mlp_in
             for _ in steps:
                 pass
