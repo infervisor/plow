@@ -62,7 +62,7 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
 - Prompts that share a run change each other's rounding, and so their later tokens: 28 of 32 differ at some point within 97.
   An expert runs in FP8 or BF16 depending on how many rows of the whole run chose it. It does not cost accuracy: over 3,962
   rows the final hidden state is 0.105 from FP32 alone and 0.107 packed (median relative error), and no row lost an expert.
-- **Its accuracy is open: it agrees with FP32 about 10 points less than decode does on prompt text.** Next token equal to FP32's
+- On prompt text it agrees with FP32 about 10 points less than decode does. Next token equal to FP32's
   over all 26,131 rows of the 32 prompts:
 
   | | all rows | rows where FP32 leads by more than 2 logits |
@@ -72,10 +72,21 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   | this prefill, one prompt alone | 77.1% | 91.5% |
   | this prefill, packed | 76.9% | 91.5% |
 
-  This is not the gate of the H100 recipe. `scripts/llm/fp32_ref_gate.py` scores the tokens generated after a prompt, only where
-  FP32 leads by more than 1.0, and against vLLM on the same checkpoint. There the H100 packet has 96.7% and vLLM 96.6%. This
-  prefill has not been through it yet. Apart from that, its fixed expert scales were fitted to these prompts and clip on
-  other text, which has to change in any case.
+- **It passes the H100 recipe's own accuracy gate, but not firmly. With BF16 activations it passes firmly, for 14% more time.**
+  `scripts/llm/fp32_ref_gate.py`, 46 cases, 1,175 generated tokens, the recipe's limits, vLLM on the same checkpoint as the peer.
+  Top-1 counts where FP32 leads by more than 1.0. "Firm" is how many of 200 resamples of the cases pass:
+
+  | Prompt computed by | top-1 | KL trimmed mean | KL p95 | verdict | firm | ms per 512 tokens |
+  |---|---|---|---|---|---|---|
+  | vLLM on an H100 (peer) | 96.62% | 0.1242 | 0.892 | | | |
+  | plow on an H100 | 96.72% | | | pass | | 19.18 |
+  | this prefill, FP8 activations | 96.92% | 0.1323 | 0.908 | pass | 113 | 44.7 |
+  | the same with BF16 activations | 97.91% | 0.0785 | 0.441 | pass | 200 | 51.0 |
+  | decode, token by token | 97.91% | 0.0673 | 0.451 | pass | 165 | |
+
+  Generated tokens come from a build of the 32-row decode that also returns its last hidden state; the head is computed on the
+  host. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
+  of 38 other texts (0.34% of all row and expert pairs).
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
@@ -97,7 +108,7 @@ single-request row:
 | 8 at once | 5,950 | 2,733 / 4,347 | 6.7 / 47.8 |
 
 - A fact placed in the middle of the text was answered right in 20 of 20 long prompts. That shows the path works, not how
-  good the answers are: the accuracy of this prefill is open, see above.
+  good the answers are: see the gate above.
 - First-token time is the number of 512-token runs times 44.8 ms. The H100 takes 76.2 ms for 4,096 tokens in one run, 18.6 us
   per token against 87.5 here, so the gap at long prompts is 4.7x and not the 2.3x of a 512-token run.
 - A prompt that leaves part of its last run unused gives one answer, whatever else is decoding: 20 of 20 equal behind 12 other
