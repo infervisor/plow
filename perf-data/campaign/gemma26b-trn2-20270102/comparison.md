@@ -207,11 +207,16 @@ run follows the one before, a few seconds in all:
 
   The FP32 gate passes both in three orders and does not see the loss. It is plain rounding: in three layers the MLP adds 1.05% in
   quadrature on the chip and 1.03% in ideal arithmetic.
-- **Not safe to serve yet.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
+- **Order of accesses, repaired.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
   programs with layers; in the traced runs every pair came in the right order. They came from tiles made anew in the loop over the
   experts' outputs. With one set of tiles none are left: plowc's packet with runs of 256, 512 and 2,048 rows in three reaches passes,
-  48 of 48 programs. But in 7 runs of a real prompt that packet differs from the one before the repair in two single rows, by 0.5 and 0.7%,
-  each time the same, and attention spreads that. Which one is right, and why, is open. The check does not look at HBM.
+  48 of 48 programs. The check does not look at HBM.
+- **Four single rows, explained.** In 7 runs of a real prompt this packet differs from the one before in four rows, each time the same. It also
+  adds the weights of sealed blocks in another order. Each core rounds its sum of the weights to BF16 before it sends it, and in all four
+  cases one sum of the row's 64 lies within 1e-7 of the middle of two BF16 values, so it goes up in one packet and down in the other. NumPy
+  is nearer to the old one twice and to the new one twice. With the old sum put back, all bytes are those of the packet before.
+- **The experts' store is never read too early.** With whole experts every load of the sum waits for all scatters, by the trace of a core of each
+  half. With a poisoned store 0 of 2,200 runs of three layers differ, and 999 of 1,000 if the wait is taken out.
 - Tensor has two speeds: 0.422 and 0.514 ns a BF16 column, 0.212 and 0.257 at the double rate. A program is fast for its first 10 to
   360 us and slow for about 91% of its product time, in traces of several layers. So a short benchmark flatters a kernel.
 - Ten minutes without a pause, real rows: the chip runs above its power limit for about four minutes and then holds it. The 512-row
@@ -294,7 +299,7 @@ prompts show no extra fault of these programs. They are too few to rule out a sm
 ### With runs of 2,048 rows
 
 plowc's packet with runs of 256, 512 and 2,048 rows, one chip, `plowrt serve`; medians of three repeats on three chips, two for today's packet. Its
-wide run is the form of 74 to 76 ms, before whole experts. Times only: this packet has two rows that are off, see "A wide prefill run".
+wide run is the form of 74 to 76 ms, before whole experts.
 
 First token of a prompt alone on the chip, ms:
 
