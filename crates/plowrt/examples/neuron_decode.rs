@@ -12,10 +12,12 @@
 //! And they may depend on the rung of each step: with one step queued ahead a prompt changes rungs a step
 //! later than without.
 //!
+//! A packet with a prefill gets one more run: prompts that arrive between queued steps.
+//!
 //! `--save` writes the tokens of every run. Two packets that differ only in their limited programs must
 //! give the same file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -250,6 +252,69 @@ fn run(
     })
 }
 
+/// Every third step a slot takes a new prompt while a step is queued, in turn one that this step feeds and
+/// one it does not. The next step feeds the prompt's first token before the host has read it. The schedule
+/// does not depend on time, so that two packets can be compared. By prompt, then the tokens.
+fn arriving(
+    engine: &mut NeuronEngine,
+    prompts: &[Vec<u32>],
+    steps: usize,
+    params: &SamplingParams,
+) -> plowrt::Result<Vec<Vec<u32>>> {
+    let slots = engine.batch();
+    let (prog, _) = engine.prefill_buckets()[0];
+    let mut ids = Vec::<Vec<u32>>::new();
+    // By slot: its prompt, how many of its tokens were fed, and the position of the next.
+    let mut at = vec![(0, 0, 0); slots];
+    let mut queued = VecDeque::new();
+    let mut out = vec![0; slots];
+    let arrives = |step: usize| (step % 3 == 2).then_some(step / 3 % slots);
+    for step in 0..steps {
+        let start = (0..slots).filter(|_| step == 0);
+        for slot in start.chain(arrives(step)) {
+            let text = &prompts[ids.len() % prompts.len()];
+            let prompt = &text[..text.len() - ids.len() * 13 % 64];
+            engine.first_draw(slot, draw(params, ids.len(), 0));
+            let (c0, clen) = (0, prompt.len() as u32);
+            engine.prefill_slot_chunk(slot, prompt, Chunk { prog, c0, clen })?;
+            at[slot] = (ids.len(), 0, clen);
+            ids.push(Vec::new());
+        }
+        let parked = arrives(step + 1).filter(|slot| slot % 2 == 1);
+        let feeds: Vec<_> = (at.iter_mut().enumerate())
+            .map(|(slot, (prompt, fed, pos))| {
+                if parked == Some(slot) {
+                    return SlotStep::Park { pos: *pos };
+                }
+                (*fed, *pos) = (*fed + 1, *pos + 1);
+                SlotStep::Feed {
+                    pos: *pos - 1,
+                    id: None,
+                    draw: draw(params, *prompt, *fed),
+                }
+            })
+            .collect();
+        engine.submit_step(&feeds)?;
+        queued.push_back((feeds, at.clone()));
+        if step + 1 < steps && queued.len() <= engine.lookahead() {
+            continue;
+        }
+        while queued.len() > usize::from(step + 1 < steps) {
+            engine.complete_step(&mut out)?;
+            for (slot, token) in engine.first_tokens()? {
+                ids[at[slot].0].insert(0, token);
+            }
+            let (feeds, at) = queued.pop_front().expect("one is queued");
+            for (slot, feed) in feeds.iter().enumerate() {
+                if matches!(feed, SlotStep::Feed { .. }) {
+                    ids[at[slot].0].push(out[slot]);
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
 fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
@@ -404,6 +469,24 @@ fn main() -> Result<()> {
         saved.push(
             serde_json::json!({ "run": name, "waiting": waiting.ids, "one_ahead": ahead.ids }),
         );
+    }
+    let mut at = recorder.lock().expect("one thread");
+    if !at.engine.prefill_buckets().is_empty() && !together.is_empty() {
+        let before = at.engine.reruns();
+        let clock = Instant::now();
+        let ids = arriving(&mut at.engine, &together, steps, &params)?;
+        let seconds = clock.elapsed().as_secs_f64();
+        println!(
+            "{}",
+            serde_json::json!({
+                "run": "arriving",
+                "prompts": ids.len(),
+                "steps": steps,
+                "ms_per_step_with_prefills": seconds * 1e3 / steps as f64,
+                "reruns": at.engine.reruns() - before,
+            })
+        );
+        saved.push(serde_json::json!({ "run": "arriving", "waiting": [], "one_ahead": ids }));
     }
     if let Some(file) = save {
         std::fs::write(file, serde_json::to_vec(&saved)?)?;
