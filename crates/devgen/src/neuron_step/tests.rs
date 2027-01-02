@@ -765,6 +765,9 @@ fn rungs_share_the_caches_of_the_widest() {
 /// Every whole block of a sequence goes to one place of its entry and back, and nothing else is touched.
 #[test]
 fn a_copy_covers_a_sequence_and_nothing_else() {
+    let none = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec(&[32], 2048)).unwrap();
+    let empty = |(name, bytes): (&String, &Vec<u8>)| bytes.is_empty().then(|| name.clone());
+    assert_eq!(none.tables().iter().find_map(empty), None);
     let spec = StepSpec {
         entries: 5,
         ..spec(&[32], 2048)

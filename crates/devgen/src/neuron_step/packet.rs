@@ -822,11 +822,13 @@ impl NeuronStep {
                 let rows = (0..2 * n).map(|i| tables::slot_row(chip, g, i % n));
                 out.insert(format!("slot_row.r{n}.g{g}.bin"), ints(rows));
             }
-            let rows = |e| (0..n).map(move |slot| tables::store_row(chip, slot, e));
-            out.insert(
-                format!("store_row.r{n}.n{}.bin", self.entries),
-                ints((0..self.entries).flat_map(rows)),
-            );
+            if self.entries > 0 {
+                let rows = |e| (0..n).map(move |slot| tables::store_row(chip, slot, e));
+                out.insert(
+                    format!("store_row.r{n}.n{}.bin", self.entries),
+                    ints((0..self.entries).flat_map(rows)),
+                );
+            }
             // Key scale, ln(value scale) and 1 / value scale of each block, per layer, partition and row.
             let blocks = (n * chip.shape.global_blocks) as usize;
             let rows = (chip.shape.global_layers * PARTITIONS) as usize;
