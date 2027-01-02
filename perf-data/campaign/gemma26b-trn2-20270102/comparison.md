@@ -74,15 +74,17 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
 
 - **It passes the H100 recipe's own accuracy gate, but not firmly. With BF16 activations it passes firmly, for 14% more time.**
   `scripts/llm/fp32_ref_gate.py`, 46 cases, 1,175 generated tokens, the recipe's limits, vLLM on the same checkpoint as the peer.
-  Top-1 counts where FP32 leads by more than 1.0. "Firm" is how many of 200 resamples of the cases pass:
+  Top-1 counts where FP32 leads by more than 1.0. "Firm" is the share of 300 resamples of the cases that stay within the KL and
+  top-1 limits. The limits on how long free-running text follows FP32 are left out of it: on 46 cases they are so noisy that
+  the decode alone misses one in 17% of the resamples.
 
   | Prompt computed by | top-1 | KL trimmed mean | KL p95 | verdict | firm | ms per 512 tokens |
   |---|---|---|---|---|---|---|
   | vLLM on an H100 (peer) | 96.62% | 0.1242 | 0.892 | | | |
   | plow on an H100 | 96.72% | | | pass | | 19.18 |
-  | this prefill, FP8 activations | 96.92% | 0.1323 | 0.908 | pass | 113 | 44.7 |
-  | the same with BF16 activations | 97.91% | 0.0785 | 0.441 | pass | 200 | 51.0 |
-  | decode, token by token | 97.91% | 0.0673 | 0.451 | pass | 165 | |
+  | this prefill, FP8 activations | 96.92% | 0.1323 | 0.908 | pass | 67% | 44.7 |
+  | the same with BF16 activations | 97.91% | 0.0785 | 0.441 | pass | 100% | 51.0 |
+  | decode, token by token | 97.91% | 0.0673 | 0.451 | pass | 100% | |
 
   Generated tokens come from a build of the 32-row decode that also returns its last hidden state; the head is computed on the
   host. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
@@ -114,6 +116,9 @@ single-request row:
 - A prompt that leaves part of its last run unused gives one answer, whatever else is decoding: 20 of 20 equal behind 12 other
   requests, for prompts of 1,238 and 1,848 tokens. Before the engine pointed unused tiles at the run's own slot there were 11 and
   9 different answers. Prompts that share a run still change each other's rounding.
+- The same greedy request can get another answer alone than among 32: "4, 7" alone and "4,7" in 63 of 64 tries together. The
+  one-row decode is another program, and prompts that share a prefill run round differently. To be measured again with the
+  BF16 prefill.
 - A run holds up decoding for its whole length, which is the 47.8 ms between tokens.
 - Requests with a temperature above zero, or with none where the checkpoint's default is above zero, get a 400: the packet has
   no sampling yet. Nothing is reused between requests.
