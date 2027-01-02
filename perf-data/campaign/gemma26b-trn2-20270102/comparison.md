@@ -52,7 +52,7 @@ Limits of these tables:
   | 16 | **8.58** | 11.30 | 0.76x | **10.25** | 12.55 | 0.82x |
   | 32 | **11.12** | 15.75 | 0.71x | **15.34** | 18.89 | 0.81x |
 
-  Measured once, in the branch of the compiler work; not merged yet. No rerun is included.
+  `plowrt` repeats a step that needs more on a program that holds all 64; no such repeat is in these times. Measured once.
 - The 64- and 128-row batches repeat 32 prompts, which makes their expert loads lighter than real traffic's.
 - Neither side uses speculative decoding, which the H100 recipe serves with. The H100 packet passed the recipe's FP32 gates.
 
@@ -111,7 +111,11 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
     failed on the first try through `plowrt`.
   - A build that refuses such rows and reports their number per tile runs all of these. Its 1,267 arrays in the three gate
     batches equal the BF16 build's byte for byte, so the gate result above holds for it: 51.4 ms per run against 51.2. `plowrt`
-    does not read the number yet. The next build leaves padding out of the routing.
+    does not read the number yet.
+  - The next build leaves padding out of the routing and gives every row exactly eight experts when two tie. It passes the gate
+    too: top-1 97.11%, trimmed KL 0.0867, against 97.91% and 0.0785 for the build before and 96.62% and 0.1242 for vLLM. 51.3 ms
+    per run. Rows are still refused now and then, in 9 of 29,135 runs of mixed text without the mask, and 3 of 12,013 runs of
+    four tiles of one prompt with it, so the host has to repeat such prompts.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
@@ -160,6 +164,32 @@ The same with the BF16 prefill packet (51.2 ms per run), the more accurate one a
 | 8 at once | 5,950 | 3,143 / 5,004 | 53.0 / 60.5 |
 
 Two prompts of 1,238 and 1,848 tokens gave one answer in 20 tries behind other requests, but not the answer they give alone.
+
+With `plowc`'s decode of 1 and 32 rows in place of `f2`, and the same BF16 prefill:
+
+| Case | Between tokens ms, p50 / p90 | with `f2` |
+|---|---|---|
+| 1 request, 200 tokens | 3.4 / 3.6 | 3.9 / 4.1 |
+| 32 at once, 200 tokens each | 18.8 / 21.6 | 20.9 / 24.1 |
+| 12 streams while 6 prompts of 5,950 tokens arrive | 68.9 / 70.4, p95 72.9 | 71.2 / 72.6, p95 73.2 |
+
+- Facts were found in 12 of 12 long prompts.
+- **An answer now depends on what else is being decoded.** Two long prompts behind 12 other requests gave 14 and 11 different
+  answers in 20 tries, and one each with `f2`. A step adds its experts up in an order that depends on the whole batch, and near
+  ties then fall either way. The same short prompt 64 times together gave one answer for two prompts, and 52 to 12 for the third.
+
+**Text that only repeats itself.** 8 patterns (one word, a list, a table row, a line of code and so on) at 96 to 992 tokens, 12
+tokens on, greedy, against FP32. Clearly wrong: another token where FP32 leads by more than 3 nats.
+
+| | same | FP32 itself unsure | clearly wrong |
+|---|---|---|---|
+| Hugging Face model code, BF16 activations | 39 | 6 | 3 |
+| BF16 prefill that refuses rows, `f2` decode | 38 | 6 | 4 |
+| FP8 prefill, `f2` decode | 37 | 8 | 3 |
+| BF16 prefill, `plowc` decode, 42 of the prompts | 33 | 4 | 5 |
+
+The errors are alike in all of them, and FP32 itself leaves one pattern. So below FP32 this model is unstable on such text, and 48
+prompts show no extra fault of these programs. They are too few to rule out a small one.
 
 ### Conversations, before prefix reuse
 
