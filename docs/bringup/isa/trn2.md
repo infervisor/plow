@@ -413,8 +413,8 @@ plowc --hf-dir CKPT --gpu trn2 --arch trn2 --batch 1,8,16,32 --max-ctx 2048 --em
       --neuron-python VENV/bin/python --out DIR
 ```
 
-It covers one thing, the decode step of Gemma 4 26B-A4B in FP8 at 1 row and at multiples of 4 rows up to 32,
-ascending and as many as wanted in one packet, and refuses the rest. `--max-ctx` is what a global layer holds per row, a multiple
+It covers one thing, the decode step of Gemma 4 26B-A4B in FP8 at 1, 4, 8, 12, 16 or 32 rows, ascending and as many
+as wanted in one packet, and refuses the rest. `--max-ctx` is what a global layer holds per row, a multiple
 of 512 up to 16384. Without `+cubin` it stops before the NEFFs and needs no Neuron SDK.
 
 The head samples on the chip: per row 1 / temperature (0 = the most likely token), a uniform draw, `top_p` and `top_k`. It
@@ -433,6 +433,9 @@ at 2.0. `plowrt` refuses `min_p`, penalties, `logit_bias`, `logprobs` and gramma
   there, not a default.
 - An op whose fusion egglog did not approve fails the emit with the node and the weight. Add a fusion as a
   rule in `crates/rewrite` first, then a kernel.
+- `NormLinear` means that a norm shares the pass of the op before it, a residual's: no instruction joins it to the
+  matmul. The first layer has no residual before it, so its norm is an op of its own, though its site counts as
+  lowered. Joined to the embedding's scale it would save one chained instruction, about 0.2 us of a step of 3.4 ms.
 - `near_bytes` must be 0 for every core: expert and embedding weights have one copy or share per HBM stack.
 - Rungs share the weights, the position table and one set of caches, with a slot per row of the widest. So a
   sequence changes rungs between two steps without a copy. A narrower run finds each row's caches by
