@@ -247,6 +247,22 @@ with top-1 96.8%, trimmed KL 0.104 (vLLM 96.6% and 0.124), but with less room: 1
 | Errors | 0 of 857 | 0 of 359 |
 | Repeating text: clearly wrong of 48 | 4 | 6 |
 
+**The next version of the expert block** (q6a), same decode, same load. One run takes 36.7 ms instead of 37.4. Gate: PASS with top-1
+97.4%, trimmed KL 0.087, 197 of 200 resamples. The hidden states are as far from FP32 as before, so read this as equal accuracy, not
+as better.
+
+| | new expert block | q6a |
+|---|---|---|
+| First token ms, 950 / 5,950 / 11,950 tokens, one at a time | 78 / 445 / 886 | 76 / 442 / 880 |
+| 12 streams while 6 prompts of 5,950 arrive, p50 / p90 / p95 ms | 55.1 / 57.1 / 57.9 | 54.5 / 56.3 / 58.6 |
+| Conversations at 0.25 per second, 4 runs each: first token p50 ms | 559 to 643 | 546 to 547 |
+| the same: good | 45 to 56% | 54 to 57% |
+| Errors | 0 of 359 | 0 of 360 |
+| Repeating text: clearly wrong of 48 | 6 | 5 |
+
+The counter of refused pairs stayed at zero in about 50,800 prefill runs with the new expert block, so at most about 1 run in 17,000
+needs a restart (95%). That count was not repeated with q6a, which decides by the same rule.
+
 ### How full plowrt keeps the chip
 
 12 streams decode while 6 prompts of 5,950 tokens arrive, same server, `PLOW_TICK_LOG=1`:
