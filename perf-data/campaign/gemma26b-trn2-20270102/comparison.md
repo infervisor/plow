@@ -440,8 +440,27 @@ per second and chip. Three runs of each in turn, each cell with the three values
 - The four servers have the better tail because each client brings four system prompts of its own and keeps them on one chip. Behind
   one address the 16 prompts spread. Real traffic is not sorted by server.
 - A rank keeps a beginning after the second prompt with it, and until then the router does not know it. So a system prompt comes in
-  cold until one chip has had it twice: 2.9 to 3.5 times here, 3.2 in theory for 4 chips, 5.7 for 16 (not measured). After that, one
+  cold until one chip has had it twice: 2.9 to 3.5 times here, 3.2 in theory for 4 chips, 5.7 for 16. After that, one
   of about 80 first turns was cold. A cold first turn takes 331 ms to the first token, one that reuses 58 to 78 ms (p50).
+
+**DP 16, the whole node, one address.** The same package and the same kind of conversations, seeds 100 to 115 at 0.25 new conversations per
+second and chip, one run of two minutes:
+
+| | `--dp 16` |
+|---|---|
+| requests, errors | 2,009, 0 |
+| requests per second | 25.1 |
+| tokens per second, prompt and answer | 142,700 |
+| good | 100% |
+| first token p50 / p90 / p99 ms | 78 / 294 / 408 |
+| per token p50 / p90 / p99 ms | 3.4 / 9.7 / 14.5 |
+| engines loaded / port open | 24.9 / 42.1 s |
+| host memory of the server | 146 GB |
+| router, per decision p50 / p99 | 4 / 66 us |
+
+- No fault, no restart, no retry of the router. 32 streams on one chip at once: 8.7 ms per token.
+- The chips were not full: 0.5 requests at a time on each. This is no limit of the node.
+- 332 of 536 first turns reused nothing, 5.2 per system prompt. 14 of the 64 prompts had not come to a reuse when the run ended.
 
 Start, seconds until all engines are loaded / the port is open, from files in the page cache. Means of three starts for 1, 2 and 4 ranks on
 chips 4 to 7; two starts for 8 ranks on chips 4 to 11, which are all on one socket. Only the package for 8 has the copies:
