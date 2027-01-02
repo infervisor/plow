@@ -1199,6 +1199,7 @@ mod tests {
 
     #[test]
     fn a_machine_without_the_runtime_reports_it() {
+        let _alone = fake::ALONE.lock();
         if SONAMES
             .iter()
             // libnrt crashes when it is unloaded without `nrt_init`.
