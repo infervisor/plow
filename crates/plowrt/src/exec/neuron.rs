@@ -14,7 +14,8 @@ use std::sync::{Arc, OnceLock};
 use hwspec::aws::isa::PARTITIONS;
 use memmap2::Mmap;
 use plow_asset::neuron_packet::{
-    Binding, Kind, Limit, NeuronPacket, Place, PlacedTensor, Role, Table, TileState, NAN_ID,
+    Binding, Kind, Limit, NeuronPacket, Place, PlacedTensor, Role, Table, TileState, IN_FLIGHT,
+    NAN_ID,
 };
 use plow_asset::tile_program::Io;
 
@@ -23,10 +24,6 @@ use crate::exec::cpu::engine::{Chunk, PackMember};
 use crate::serve::cpu_serve::{First, SlotStep};
 use crate::text::sample::{Draw, SamplingLimit};
 use crate::{DeviceErrorInfo, Result, RuntimeError};
-
-/// Decode steps the device may hold at once. Host reads and writes are not ordered with queued runs,
-/// so each has its own copy of the tensors the host touches every run.
-const IN_FLIGHT: usize = 2;
 
 fn device<T>(what: impl Into<String>) -> Result<T> {
     Err(RuntimeError::Device(what.into()))
@@ -170,7 +167,7 @@ impl NeuronPrograms {
         let mut copies = vec![1; packet.tensors.len()];
         for p in &packet.programs {
             for t in p.uses(&packet.tensors, Kind::is_per_run) {
-                copies[t as usize] = copies_of(p.role, p.slots);
+                copies[t as usize] = p.role.copies(p.slots);
             }
         }
         let mut memory = Vec::with_capacity(packet.tensors.len());
@@ -238,7 +235,7 @@ impl NeuronPrograms {
                 }
                 nrt.bind_io(inputs, outputs).map(Arc::new)
             };
-            let copies = copies_of(p.role, p.slots);
+            let copies = p.role.copies(p.slots);
             let mut bound = Vec::with_capacity(copies);
             for copy in 0..copies {
                 let cores = |s: &plow_asset::neuron_packet::Stage| {
@@ -559,14 +556,6 @@ fn words(bytes: &[u8]) -> Vec<u32> {
 /// Waits for every run, and reports the first that failed.
 fn wait(runs: &mut Vec<Queued>) -> Result<()> {
     runs.drain(..).map(Queued::wait).fold(Ok(()), Result::and)
-}
-
-/// Every slot can need a seal in one step; a decode has one run per step in flight, and so has a prefill.
-fn copies_of(role: Role, slots: u32) -> usize {
-    match role {
-        Role::Decode | Role::Prefill { .. } => IN_FLIGHT,
-        _ => IN_FLIGHT.max(slots as usize),
-    }
 }
 
 fn bytes(t: &PlacedTensor) -> usize {
