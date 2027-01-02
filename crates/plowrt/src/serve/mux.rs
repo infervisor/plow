@@ -1413,8 +1413,12 @@ fn spawn_scoped(
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
     let gpu_shape = state.gpu_engine(&slug).map(|e| {
         let e = e.lock();
-        (e.batch(), e.decode_rungs())
+        (e.batch(), e.decode_rungs(), e.picks_rung())
     });
+    #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+    let picks_rung = gpu_shape.as_ref().is_some_and(|x| x.2);
+    #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
+    let picks_rung = false;
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
     let capacity = gpu_shape.as_ref().map(|x| x.0).unwrap_or(capacity);
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
@@ -1447,6 +1451,16 @@ fn spawn_scoped(
     #[cfg(not(feature = "cuda"))]
     let auto_nominal_rung: Option<u32> = None;
     let nominal_rung = rt_cfg.decode_nominal_rung.or(auto_nominal_rung);
+    let min_rung = match min_rung.or(nominal_rung) {
+        None if picks_rung => {
+            tracing::info!(
+                slots = capacity,
+                "the decode rung does not limit admission: the engine picks it by the live rows"
+            );
+            Some(capacity as u32)
+        }
+        _ => min_rung,
+    };
     let elastic_rung = rt_cfg.decode_max_rung;
     let elastic_wait_ms = cfg.slo_ms.clamp(100.0, 500.0);
     let mut policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());

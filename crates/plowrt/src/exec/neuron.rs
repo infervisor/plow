@@ -1601,6 +1601,9 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
     fn decode_rungs(&self) -> Vec<u32> {
         self.rungs.iter().map(|r| r.rows).collect()
     }
+    fn picks_rung(&self) -> bool {
+        true
+    }
     fn decode_prog_for(&self, rows: usize) -> (usize, u32) {
         let rung = &self.rungs[self.rung(rows.min(self.slots.len()))];
         (rung.program, rung.rows)

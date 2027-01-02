@@ -556,6 +556,19 @@ impl ServeEngine {
         }
     }
 
+    /// The engine picks the rung of a step by its live rows alone, so the rung is no reason to let a
+    /// request wait for a slot.
+    pub fn picks_rung(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            ServeEngine::Cuda(_) | ServeEngine::CudaGroup(_) => false,
+            #[cfg(feature = "hsa")]
+            ServeEngine::Amd(_) => false,
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => e.picks_rung(),
+        }
+    }
+
     /// Count the engine's launches into the model's bucket-demand counters; `true` when the
     /// engine counts its own decode launches (the dispatcher then adds only their time).
     pub fn observe_buckets(&mut self, buckets: &Arc<crate::obs::bucket::BucketDemand>) -> bool {

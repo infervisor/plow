@@ -91,6 +91,11 @@ pub trait SlotEngine: Send {
     fn batch(&self) -> usize;
     /// Decode rung widths, ascending.
     fn decode_rungs(&self) -> Vec<u32>;
+    /// Each step runs on the narrowest rung for its live rows, in whatever slots they are. Then the rung
+    /// says nothing about how many slots to fill.
+    fn picks_rung(&self) -> bool {
+        false
+    }
     /// `(program, rung width)` of the narrowest decode program covering `rows` slots.
     fn decode_prog_for(&self, rows: usize) -> (usize, u32);
     /// Smallest sliding ring's `stride - window` (see [`CpuServe::ring_slack`]).
@@ -417,6 +422,10 @@ impl CpuServe {
 
     pub fn decode_rungs(&self) -> &[u32] {
         &self.decode_rungs
+    }
+
+    pub fn picks_rung(&self) -> bool {
+        self.eng.picks_rung()
     }
 
     /// Sequence slots the mux may admit concurrently (the blob's decode batch).
@@ -1542,6 +1551,8 @@ pub(crate) mod tests {
         /// The slot and position of steps that compute NaN, and the places whose copies hold some.
         breaks: Vec<(usize, u32)>,
         bad_copies: Vec<usize>,
+        /// It has a rung for one row too, and these are the milliseconds of a step there and on the wide one.
+        rung_ms: Option<[u64; 2]>,
     }
 
     /// A prompt with this token computes NaN, and so does every other one in its runs.
@@ -1706,6 +1717,10 @@ pub(crate) mod tests {
         fn complete_step(&mut self, out: &mut [u32]) -> Result<()> {
             out.copy_from_slice(&self.steps.pop_front().expect("a queued step"));
             self.stepped = out.iter().filter(|id| **id != LOST).count();
+            if let Some(ms) = self.rung_ms {
+                let ms = ms[usize::from(self.stepped > 1)];
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             self.log.lock().unwrap().push('-');
             Ok(())
         }
@@ -1713,7 +1728,13 @@ pub(crate) mod tests {
             4
         }
         fn decode_rungs(&self) -> Vec<u32> {
-            vec![4]
+            match self.rung_ms {
+                Some(_) => vec![1, 4],
+                None => vec![4],
+            }
+        }
+        fn picks_rung(&self) -> bool {
+            true
         }
         fn decode_prog_for(&self, _: usize) -> (usize, u32) {
             (0, 4)
@@ -1773,6 +1794,15 @@ pub(crate) mod tests {
         let log = engine.log.clone();
         let serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
         (serve, log)
+    }
+
+    /// A step of one row takes `ms[0]` milliseconds, one of more rows `ms[1]`.
+    pub(crate) fn stepping(ms: [u64; 2]) -> CpuServe {
+        let engine = Queue {
+            rung_ms: Some(ms),
+            ..keeping(4)
+        };
+        CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap()
     }
 
     /// It packs and keeps prompts. A step of `slot` at `position` computes NaN.

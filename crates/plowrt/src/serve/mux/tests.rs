@@ -4901,7 +4901,7 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
 #[cfg(feature = "cpu")]
 mod queued_ahead {
     use super::*;
-    use crate::serve::cpu_serve::tests::{breaking, limited, queue, POISON};
+    use crate::serve::cpu_serve::tests::{breaking, limited, queue, stepping, POISON};
 
     const SLUG: &str = "queue";
 
@@ -4995,6 +4995,37 @@ mod queued_ahead {
             tick(&state, &mut slots);
             assert!(slots[0].is_none());
             assert_eq!(answer(&state, &mut slots, rows), alone, "{rows} rows");
+        }
+    }
+
+    /// Two rows cost more than two steps of one here, so the rung controller would rather let a request wait
+    /// for the end of the other one.
+    #[tokio::test]
+    async fn a_request_gets_a_slot_while_another_one_decodes() {
+        let state = state();
+        let engine = crate::serve::engine::ServeEngine::Cpu(stepping([1, 5]));
+        state.install_gpu_engine(SLUG.into(), engine);
+        let bundle = Arc::new(prefill_test_bundle("picks-rung"));
+        let mux = spawn(SLUG.into(), bundle, Arc::new(state), MuxConfig::default());
+        let ask = |tokens| {
+            let (respond, rx) = crate::serve::stream::channel();
+            let mut job = test_job();
+            (job.prompt_ids, job.respond, job.opts.raw_tokens) = (vec![1; 20], respond, true);
+            (job.gen.max_tokens, job.gen.params.temperature) = (tokens, 0.0);
+            (job, rx)
+        };
+        let (job, mut long) = ask(3000);
+        mux.submit_wait(job).await.ok().unwrap();
+        long.recv().await.unwrap();
+        // The first one is long enough for the controller to measure both rungs.
+        for tokens in [60, 4, 4, 4] {
+            let (job, mut short) = ask(tokens);
+            mux.submit_wait(job).await.ok().unwrap();
+            while !matches!(short.recv().await.unwrap(), StreamChunk::Done { .. }) {}
+            while let Ok(chunk) = long.try_recv() {
+                let ended = !matches!(chunk, StreamChunk::Token { .. });
+                assert!(!ended, "it waited for the long request");
+            }
         }
     }
 
