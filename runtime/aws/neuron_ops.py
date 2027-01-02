@@ -117,6 +117,13 @@ def view(tile, *dims, at=0, register=None):
     return flat.ap([[flat.strides[0], flat.shape[0]], *map(list, dims)], offset=at, **moving)
 
 
+def words(tile):
+    """A tile's bytes as BF16. `ap` takes the offset of a slice as if it were counted in the new type."""
+    size = {FP8: 1, BF16: 2, FP32: 4}[tile.dtype]
+    return tile.ap([[tile.strides[0] * size // 2, P], [1, math.prod(tile.shape[1:]) * size // 2]],
+                   offset=tile.offset * size // 2 - tile.offset, dtype=BF16)
+
+
 def register(tile, column):
     """Element `[0, column]` of an INT32 tile as an address register."""
     return nisa.scalar_load(tile[0:1, column:column + 1])

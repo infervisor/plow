@@ -296,6 +296,26 @@ class Ops(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.run_expert(rows)
 
+    def test_words_of_a_slice(self):
+        x = random(P, 3, 4)
+
+        def kernel(x):
+            tile, out = ops.load(x), []
+            codes = ops.copied(tile, ops.FP8)
+            for source in (tile, tile[:, 1], tile[:, 2], codes, codes[:, 1], codes[:, 2]):
+                part = ops.words(source)
+                out.append(nl.ndarray(part.shape, dtype=part.dtype, buffer=nl.shared_hbm))
+                ops.nisa.dma_copy(dst=out[-1], src=part)
+            return tuple(out)
+
+        got = [np.asarray(t) for t in simulate_kernel(nki.jit(kernel), (x,), {})]
+        for values, dtype in ((got[:3], np.float32), (got[3:], step_program.tile_program.numpy_dtype("float8_e4m3"))):
+            whole, *slices = (t.view(dtype).astype(np.float32).reshape(P, -1, 4) for t in values)
+            if dtype == np.float32:
+                np.testing.assert_array_equal(whole, x)
+            for i, part in enumerate(slices, 1):
+                np.testing.assert_array_equal(part[:, 0], whole[:, i])
+
     def run_expert(self, rows):
         x, hidden, share = random(P, 3, rows), SHAPE["hidden"], SHAPE["expert_hidden"]
         into = random(P, 2 * hidden * share, seed=1) / 16

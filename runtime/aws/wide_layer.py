@@ -32,7 +32,6 @@ import argparse
 import inspect
 import itertools
 import json
-import math
 from pathlib import Path
 
 CORES, HALF, P = 8, 4, 128
@@ -125,7 +124,7 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
     import tile_ops
     import wide_pieces
     from neuron_ops import (ACTIVATIONS, BF16, FP32, FP8, UINT32, binary, copied, load, nisa, psum, sbuf, scaled, span,
-                            view)
+                            view, words)
     from nki.collectives import ReplicaGroup, all_gather, all_to_all, reduce_scatter
 
     all_cores = ReplicaGroup([list(range(CORES))])
@@ -140,11 +139,6 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
         out = in_hbm(*tile.shape, dtype=tile.dtype)
         nisa.dma_copy(dst=out, src=tile)
         return out
-
-    def words(tile):
-        """A tile's bytes as BF16."""
-        size = {FP8: 1, BF16: 2, FP32: 4}[tile.dtype]
-        return tile.ap([[tile.strides[0] * size // 2, P], [1, math.prod(tile.shape[1:]) * size // 2]], dtype=BF16)
 
     def exchanged(send):
         """`[cores, 128, n]`: part c goes to core c, and its part for this one comes back."""
