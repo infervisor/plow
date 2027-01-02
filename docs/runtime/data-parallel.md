@@ -88,4 +88,16 @@ are those of the GPU ranks.
   on the chip again before `nrt_close`. Nothing restarts by itself while a rank lives:
   `--exit-on-engine-death` exits when the last one is dead.
 * **A panic or a crash** ends every rank: the release profile aborts.
+* **Start:** the ranks load at the same time, but their cores meet one chip after the other (30 ms each):
+  libnrt has one address for it per process, and two chips that used it at once waited for each other
+  for ever. Measured with Gemma 4 26B FP8 (32.8 GB a chip, files in the page cache), chips of one socket,
+  means of three starts:
+
+  | ranks | port open | of that, engines loaded in |
+  |---|---|---|
+  | 1 | 23.2 s | 9.6 s |
+  | 2 | 23.2 s | 10.3 s |
+  | 4 | 25.5 s | 13.2 s |
+
+  `nrt_init` takes 10 to 12 s of it, for any number of ranks.
 * Ranks are loaded at startup and stay loaded: no `--start-unloaded`, no load or unload of a rank.

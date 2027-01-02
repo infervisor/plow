@@ -6,6 +6,8 @@
 //! nothing waits for the host while steps are in flight.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -56,7 +58,7 @@ fn no_prefill<T>() -> Result<T> {
 
 fn map(path: PathBuf) -> Result<Mmap> {
     // SAFETY: packet files are not changed while the engine is loaded.
-    std::fs::File::open(&path)
+    File::open(&path)
         .and_then(|f| unsafe { Mmap::map(&f) })
         .map_err(|source| RuntimeError::Io { path, source })
 }
@@ -597,6 +599,9 @@ fn on_every_core<T: Send>(cores: u32, f: impl Fn(u32) -> Result<T> + Sync) -> Re
     })
 }
 
+/// Weights are read in parts of this size. To send mapped files takes a third longer with four chips at once.
+const READ: usize = 4 << 20;
+
 /// Write the weights, one thread per home core. Returns what caches start from.
 fn upload(
     dir: &Path,
@@ -605,6 +610,7 @@ fn upload(
 ) -> Result<HashMap<usize, Mmap>> {
     let kept = on_every_core(packet.cores, |core| {
         let mut kept = Vec::new();
+        let mut buffer = vec![0; READ];
         for (i, t) in packet.tensors.iter().enumerate() {
             let (Kind::Weight { file: name } | Kind::StateFrom { file: name }) = &t.kind else {
                 continue;
@@ -612,14 +618,24 @@ fn upload(
             if t.home != core {
                 continue;
             }
-            let file = map(dir.join(name))?;
-            if file.len() != bytes(t) {
-                let (len, expect) = (file.len(), bytes(t));
+            let path = dir.join(name);
+            let failed = |source| RuntimeError::Io {
+                path: path.clone(),
+                source,
+            };
+            let mut file = File::open(&path).map_err(failed)?;
+            let (len, expect) = (file.metadata().map_err(failed)?.len(), bytes(t));
+            if len != expect as u64 {
                 return device(format!("{name}: {len} bytes, not {expect}"));
             }
-            match t.kind {
-                Kind::Weight { .. } => memory[i][0].write(0, &file)?,
-                _ => kept.push((i, file)),
+            if matches!(t.kind, Kind::StateFrom { .. }) {
+                kept.push((i, map(path)?));
+                continue;
+            }
+            for at in (0..expect).step_by(READ) {
+                let part = &mut buffer[..READ.min(expect - at)];
+                file.read_exact(part).map_err(failed)?;
+                memory[i][0].write(at, part)?;
             }
         }
         Ok(kept)
