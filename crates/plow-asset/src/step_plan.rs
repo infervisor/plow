@@ -31,6 +31,13 @@ pub struct StepPlan {
     /// Positions of each: 1 unless it says so, in a prefill 128.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub block: u32,
+    /// A prefill whose block `b` belongs to core `b % cores`: a core has the hidden values of its own blocks, and
+    /// multiplies them by whole matrices. Only the heads and the experts are split over the cores as in every other
+    /// program, and all cores exchange their rows around them. Then [`Tiles`] are those of `dense_by_row`, one copy
+    /// for an HBM stack in the order of use, `[loads, 128, load_tiles x 128]`, and the scales behind them are
+    /// [`Columns`] of `scales_by_row`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_row: bool,
     /// Positions the caches hold per row.
     pub context: u32,
     /// The compiler schedules a longer program badly; `step_program.py` refuses to build one.
@@ -153,8 +160,9 @@ pub struct Span {
 
 /// An op on named SBUF values, `[128, tiles, rows]` unless said otherwise. A prefill has `rows x block` rows:
 /// each core norms, routes and sums its own share of them, and multiplies all. `Gather` and `Scatter` lead from
-/// one to the other. `hidden` is the residual
-/// stream; `branches` holds the dense MLP's output, then the experts'.
+/// one to the other. With [`StepPlan::by_row`] it multiplies its own share too; the exchanges around attention and the
+/// experts belong to those ops. `hidden` is the residual stream; `branches` holds the dense MLP's output, then the
+/// experts'.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -204,7 +212,8 @@ pub enum Op {
         scale: Columns,
         out: String,
     },
-    /// `out = act(x . gate * s) * (x . up * s)`; `weight` and `scale` hold gate then up.
+    /// `out = act(x . gate * s) * (x . up * s)`; `weight` and `scale` hold gate then up. With
+    /// [`StepPlan::by_row`] they hold the two in turns, an output tile of each.
     GatedLinear {
         x: String,
         weight: Tiles,
@@ -395,6 +404,21 @@ pub enum Op {
         to: Columns,
         out: String,
     },
+    /// Keys and values of head after head: each its key tiles, then its value tiles. Where a key-value head spans a
+    /// half, one matrix gives both.
+    KeysValues {
+        x: String,
+        weight: Tiles,
+        scale: Columns,
+        k_gain: Columns,
+    },
+    /// The cores' query heads, in rounds of one or of a part of one for each core.
+    Queries {
+        x: String,
+        weight: Tiles,
+        scale: Columns,
+        q_gain: Columns,
+    },
     /// Cut each expert's rows into pieces of 64 and deal them to `passes` passes in `lanes` lanes. The next
     /// piece of an expert comes behind the one before in its lane and needs no load. Rows without a place are
     /// counted in `refused`, per block. The experts read `x / row_scale` in FP8.
@@ -404,6 +428,20 @@ pub enum Op {
         row_scale: String,
         passes: u32,
         lanes: u32,
+    },
+    /// The same for a run that holds every routing: the rows of an expert are cut into pieces of 128, and a last one
+    /// of at most 64. A core has `singles` turns for one piece each, then `pairs` of turns for two of the short ones.
+    PlanTurns {
+        x: String,
+        routing: String,
+        row_scale: String,
+        singles: u32,
+        pairs: u32,
+        lanes: u32,
+    },
+    ExpertTurns {
+        experts: LayerExperts,
+        act: String,
     },
     /// Those experts on those rows. `skip_empty`: a pass without rows does not run.
     ExpertPieces {

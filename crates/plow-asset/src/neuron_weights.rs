@@ -28,6 +28,10 @@ pub fn experts_of(shape: &ModelShape, layer: u32) -> LayerExperts {
     }
 }
 
+/// Files of a packing by row.
+pub const DENSE_BY_ROW: &str = "dense_by_row.bin";
+pub const SCALES_BY_ROW: &str = "scales_by_row.bin";
+
 /// The checkpoint, by tensor name.
 pub trait Tensors: Sync {
     fn shape(&self, name: &str) -> Packed<&[u64]>;
@@ -42,6 +46,9 @@ pub struct PackedWeights {
     pub version: u32,
     pub layout: Layout,
     pub packing: Packing,
+    /// The dense matrices again, for the programs that split their rows over the cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_row: Option<Packing>,
     /// The files that come from the checkpoint. No bundle holds one.
     pub files: BTreeMap<String, PackedFile>,
     /// The packet's other weights: plow made them from the config alone.
@@ -80,7 +87,7 @@ impl PackedWeights {
             layout: &self.layout,
             halved: halved(),
         };
-        packer.write(&self.packing, &files)?;
+        packer.write(&self.packing, self.by_row.as_ref(), &files)?;
         let written = files.written();
         if written == self.files {
             return Ok(());
@@ -152,6 +159,10 @@ pub struct Packing {
     blocks: Vec<Block>,
     pub columns: u32,
     pub tiles: u32,
+    /// Tiles of a load. Of a packing that every core reads whole, in the order of use: its splits have one entry,
+    /// and a matrix comes in parts. `dense` is then `[loads, 128, load x 128]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    load: Option<u32>,
 }
 
 /// Features of the whole matrix.
@@ -176,6 +187,26 @@ fn places(runs: &[(u32, u32)]) -> Vec<(u32, u32, u32)> {
 }
 
 impl Packing {
+    pub fn by_row(load: u32) -> Packing {
+        Packing {
+            load: Some(load),
+            ..Default::default()
+        }
+    }
+
+    /// What follows starts a load.
+    pub fn end_load(&mut self) {
+        self.tiles = self.tiles.next_multiple_of(self.load.unwrap_or(1));
+    }
+
+    fn load_tiles(&self) -> u32 {
+        self.load.unwrap_or(self.tiles).max(1)
+    }
+
+    pub fn loads(&self) -> u32 {
+        self.tiles.div_ceil(self.load_tiles())
+    }
+
     fn constant(&mut self, tensor: String, n: u32, fill: Fill) -> Columns {
         let at = Columns {
             at: self.columns,
@@ -276,14 +307,21 @@ pub struct Packer<'a> {
 type Packed<T> = Result<T, String>;
 
 impl Packer<'_> {
-    /// Every file of `pack` and of the layout that `files` expects.
-    pub fn write(&self, pack: &Packing, files: &Files) -> Packed<()> {
+    /// Every file of both packings and of the layout that `files` expects.
+    pub fn write(&self, pack: &Packing, by_row: Option<&Packing>, files: &Files) -> Packed<()> {
         let raw = |name: String, bytes: &[u8]| files.put(&name, |out| write(out, bytes));
         for (c, t) in self.constants(pack)?.iter().enumerate() {
             raw(format!("constants.c{c}.bin"), &le_bytes(t))?;
         }
         for (c, t) in self.dense(pack)?.iter().enumerate() {
             raw(format!("dense.c{c}.bin"), t)?;
+        }
+        if let Some(pack) = by_row {
+            raw(
+                SCALES_BY_ROW.into(),
+                &le_bytes(&self.constants(pack)?.concat()),
+            )?;
+            raw(DENSE_BY_ROW.into(), &self.dense(pack)?.concat())?;
         }
         files.put("router.bin", |out| self.router(out))?;
         files.put("embedding.bin", |out| self.embedding(out))?;
@@ -360,10 +398,18 @@ impl Packer<'_> {
         Ok(())
     }
 
+    /// Cores with tensors of their own.
+    fn holders(&self, pack: &Packing) -> usize {
+        match pack.load {
+            Some(_) => 1,
+            None => self.layout.cores as usize,
+        }
+    }
+
     /// `constants [128, columns]` of every core.
     pub fn constants(&self, pack: &Packing) -> Packed<Vec<Vec<f32>>> {
         let wide = pack.columns as usize;
-        let mut out = vec![vec![0f32; PARTITIONS as usize * wide]; self.layout.cores as usize];
+        let mut out = vec![vec![0f32; PARTITIONS as usize * wide]; self.holders(pack)];
         for c in &pack.constants {
             let values = self.float(&c.tensor)?;
             let value = |i: u32| {
@@ -382,7 +428,8 @@ impl Packer<'_> {
                 }
                 _ => values.len() as u32,
             };
-            if values.len() != features as usize {
+            // The packing by core has checked what comes in parts.
+            if values.len() != features as usize && pack.load.is_none() {
                 let n = values.len();
                 return Err(format!("{}: {n} values, not {features}", c.tensor));
             }
@@ -409,24 +456,41 @@ impl Packer<'_> {
         Ok(out)
     }
 
-    /// `dense [128, tiles x 128]` of every core.
+    /// `dense [loads, 128, load x 128]` of every core. Without a size of loads all tiles are one.
     pub fn dense(&self, pack: &Packing) -> Packed<Vec<Vec<u8>>> {
         let tile = PARTITIONS as usize;
-        let wide = pack.tiles as usize * tile;
-        let mut out = vec![vec![0u8; tile * wide]; self.layout.cores as usize];
+        let wide = pack.load_tiles() as usize * tile;
+        let bytes = pack.loads() as usize * tile * wide;
+        let mut out = vec![vec![0u8; bytes]; self.holders(pack)];
         for b in &pack.blocks {
-            let (rows, cols) = (extent(&b.outputs), extent(&b.inputs));
-            let codes = self.bytes(&b.weight, "F8_E4M3", &[rows as usize, cols as usize])?;
+            let (rows, cols) = (extent(&b.outputs) as usize, extent(&b.inputs) as usize);
+            let first = b.outputs.iter().flatten().map(|(at, _)| *at as usize);
+            let first = first.min().unwrap_or(0);
+            let whole = match pack.load {
+                Some(_) => {
+                    let all = self.checkpoint.shape(&b.weight)?.first();
+                    rows.max(all.map_or(0, |n| *n as usize))
+                }
+                None => rows,
+            };
+            self.of_shape(&b.weight, &[whole, cols])?;
+            let (dtype, codes) = self
+                .checkpoint
+                .read(&b.weight, Some(first * cols..rows * cols))?;
+            if dtype != "F8_E4M3" {
+                return Err(format!("{}: {dtype}, not F8_E4M3", b.weight));
+            }
             std::thread::scope(|s| {
                 for (core, tensor) in out.iter_mut().enumerate() {
                     let (codes, halved) = (&codes, &self.halved);
                     s.spawn(move || {
                         let inputs = places(&b.inputs[core]);
                         for (row, j, m) in places(&b.outputs[core]) {
-                            let row = &codes[(row * cols) as usize..][..cols as usize];
+                            let row = &codes[(row as usize - first) * cols..][..cols];
                             for &(col, i, p) in &inputs {
-                                let t = (b.at.at + j * b.at.inputs + i) as usize;
-                                tensor[p as usize * wide + t * tile + m as usize] =
+                                let t = (b.at.at + j * b.at.inputs + i) as usize * tile;
+                                let load = t / wide * tile + p as usize;
+                                tensor[load * wide + t % wide + m as usize] =
                                     halved[row[col as usize] as usize];
                             }
                         }
@@ -872,7 +936,17 @@ pub mod tiny {
         let q = [("layers.0.q".to_string(), share)];
         packing.scales(&q);
         packing.tiles(&q, &whole);
+        // The last head first, with what reads it in turns.
+        let mut by_row = Packing::by_row(3);
+        for part in [(512, 512), (0, 128), (128, 384)] {
+            let q = [("layers.0.q".to_string(), vec![vec![part]])];
+            by_row.scales(&q);
+            by_row.tiles(&q, &vec![vec![(0, 128)]]);
+        }
+        by_row.end_load();
         let mut expect = vec![
+            (DENSE_BY_ROW.into(), (3 * 3) << 14),
+            (SCALES_BY_ROW.into(), 8 * 128 * 4),
             ("router.bin".into(), 512),
             ("embedding.bin".into(), 1 << 20),
         ];
@@ -892,11 +966,12 @@ pub mod tiny {
             layout: &layout,
             halved: halved(),
         };
-        packer.write(&packing, &files).unwrap();
+        packer.write(&packing, Some(&by_row), &files).unwrap();
         PackedWeights {
             version: PackedWeights::VERSION,
             layout,
             packing,
+            by_row: Some(by_row),
             files: files.written(),
             made: ["ranks.bin".to_string()].into(),
         }
@@ -1000,7 +1075,20 @@ mod tests {
         };
         let mut checkpoint = tiny::Checkpoint::new();
         let plan = tiny::emit(&checkpoint, &at("build"));
-        assert_eq!(plan.files.len(), 38);
+        assert_eq!(plan.files.len(), 40);
+        let of = |name: &str| std::fs::read(root.join("build").join(name)).unwrap();
+        let (by_core, by_row) = (
+            (0..8).map(|c| of(&format!("dense.c{c}.bin"))),
+            of(DENSE_BY_ROW),
+        );
+        // Core c has output tile c. By row the last four come first.
+        for (core, tile) in by_core.zip([4usize, 5, 6, 7, 0, 1, 2, 3]) {
+            let (load, at) = (tile / 3, tile % 3);
+            for p in 0..128 {
+                let row = &by_row[((load * 128 + p) * 3 + at) * 128..][..128];
+                assert!(row == &core[p * 128..][..128], "tile {tile}");
+            }
+        }
         let packet = tiny::packet(&plan);
         packet.check(&hwspec::aws::isa::NEURONCORE_V3).unwrap();
         assert_eq!(packet.neffs(), ["decode.neff"].into());
@@ -1016,7 +1104,7 @@ mod tests {
         let down = checkpoint.0.get_mut("layers.0.experts.down_proj").unwrap();
         down.2[5] ^= 0x10;
         let e = read.rebuild(&checkpoint, &at("other")).unwrap_err();
-        assert!(e.starts_with("1 of 38 packed files differ"), "{e}");
+        assert!(e.starts_with("1 of 40 packed files differ"), "{e}");
         assert!(e.contains("experts_out_0.s1.bin"), "{e}");
         let mut newer: serde_json::Value = serde_json::from_slice(&json).unwrap();
         newer["version"] = 2.into();

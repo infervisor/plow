@@ -17,13 +17,28 @@ pub(super) const LANES: u32 = 6;
 pub(super) const LOADS: u32 = 2;
 pub(super) const LOAD_TILES: u32 = 104;
 
+/// Loads of `StepPlan::by_row`, one for each output of most matrices: a product on a core's own rows takes as long
+/// as its weights.
+pub(super) const ROW_LOADS: u32 = 4;
+pub(super) const ROW_LOAD_TILES: u32 = 22;
+/// Blocks that attend together, in order: each group reads the caches that the one before has written.
+pub(super) const GROUP_TILES: u32 = 4;
+
+/// How a run splits its work over the cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// Every matrix by its outputs, with `passes` of a core over pieces of its experts' rows.
+    ByOutput { passes: u32 },
+    /// `StepPlan::by_row`, with the turns of `Op::PlanTurns`.
+    ByRow { singles: u32, pairs: u32 },
+}
+
 /// A run of the prefill: `tiles` blocks of prompts, each of any slot of `chip`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Run {
     pub(crate) chip: Chip,
     pub(crate) tiles: u32,
-    /// Passes of a core over pieces of its experts' rows.
-    pub(crate) passes: u32,
+    pub(crate) form: Form,
     /// Layers of a stage.
     pub(crate) layers: u32,
 }
@@ -37,30 +52,49 @@ pub(super) const INDEX_COLUMNS: u32 = 12;
 impl Run {
     pub(super) fn new(chip: Chip, tiles: u32) -> Result<Run, String> {
         // The rows that find no pass are refused, and their prompt starts over with one block a run of the widest
-        // form: 78 always hold all of that.
-        let (passes, layers) = match tiles {
-            2 => (64, 15),
-            4 => (78, 10),
+        // form: 78 always hold all of that. By row the turns hold every routing (`wide_pieces.holds`).
+        let (form, layers) = match tiles {
+            2 => (Form::ByOutput { passes: 64 }, 15),
+            4 => (Form::ByOutput { passes: 78 }, 10),
+            8 | 16 => {
+                let (singles, pairs) = (4 * tiles, 32);
+                (Form::ByRow { singles, pairs }, 6)
+            }
             _ => return Err(format!("the prefill does not cover {tiles} blocks a run")),
         };
+        if matches!(form, Form::ByRow { .. }) && tiles % chip.cores != 0 {
+            return Err(format!("{tiles} blocks are not as many on every core"));
+        }
         Ok(Run {
             chip,
             tiles,
-            passes,
+            form,
             layers,
         })
+    }
+
+    pub(super) fn by_row(&self) -> bool {
+        matches!(self.form, Form::ByRow { .. })
     }
 
     /// Whether the rows of any one block find all their passes. A piece has the rows of one expert, and an expert
     /// gets another one for every `PIECE` rows more.
     pub(super) fn holds_any_block(&self) -> bool {
+        let Form::ByOutput { passes } = self.form else {
+            return true;
+        };
         let (experts, chosen) = (self.chip.shape.experts, BLOCK * self.chip.shape.routed);
         let most = experts + chosen.saturating_sub(experts) / PIECE;
-        self.chip.cores_per_stack * self.passes >= most
+        self.chip.cores_per_stack * passes >= most
     }
 
     pub(super) fn rows(&self) -> u32 {
         self.tiles * BLOCK
+    }
+
+    /// Blocks that attend together.
+    pub(super) fn group(&self) -> u32 {
+        self.tiles.min(GROUP_TILES)
     }
 
     /// Rows that a core norms, routes and sums.
@@ -68,14 +102,33 @@ impl Run {
         self.rows() / self.chip.cores
     }
 
-    /// The block these rows are of.
+    /// The first block that has these rows, and how many blocks do.
     pub(super) fn own_tile(&self, core: u32) -> u32 {
-        core * self.own_rows() / BLOCK
+        match self.form {
+            Form::ByOutput { .. } => core * self.own_rows() / BLOCK,
+            Form::ByRow { .. } => core,
+        }
+    }
+
+    fn own_tiles(&self) -> u32 {
+        self.own_rows().div_ceil(BLOCK)
+    }
+
+    /// A core's rows of one of its blocks.
+    pub(super) fn block_rows(&self) -> u32 {
+        self.own_rows().min(BLOCK)
     }
 
     /// Positions of `core`'s first row in its block.
     fn own_first(&self, core: u32) -> u32 {
         core * self.own_rows() % BLOCK
+    }
+
+    /// `query_at [1, 1]`: where a core of a half finds its own query heads among those of the half, which it has for
+    /// every group.
+    pub(super) fn query_at(&self, group_rank: u32) -> u32 {
+        let s = &self.chip.shape;
+        group_rank * s.heads * s.global_head * self.group() * BLOCK
     }
 
     fn part(&self, bytes: u32, pieces: u32, from_step: u32, to_step: u32, to_row: u32) -> Part {
@@ -107,15 +160,35 @@ impl Run {
         }
     }
 
-    /// `tile_rope [128, 4, rows]`: cos and sin of the sliding, then of the global layers.
-    pub(super) fn rope(&self) -> Table {
-        self.by_block("tile_rope.bin".into(), BLOCK, BLOCK, 4)
+    /// The same for the blocks of `core` alone.
+    fn by_own_block(&self, mut table: Table, core: u32) -> Table {
+        let own = self.own_tiles();
+        let of = table.parts.remove(0);
+        let part = |i: u32| Part {
+            to: u64::from(i) * of.bytes,
+            to_step: u64::from(own) * of.bytes,
+            to_row: 0,
+            first_row: self.own_tile(core) + i * self.chip.cores,
+            rows: 1,
+            ..of
+        };
+        table.parts = (0..own).map(part).collect();
+        table
     }
 
-    /// `tile_mask [128, tiles, tiles x ring]`.
+    /// `tile_rope [128, 4, rows]`: cos and sin of the sliding, then of the global layers. By row a core has its own.
+    pub(super) fn rope(&self, core: u32) -> Table {
+        let all = self.by_block("tile_rope.bin".into(), BLOCK, BLOCK, 4);
+        match self.form {
+            Form::ByOutput { .. } => all,
+            Form::ByRow { .. } => self.by_own_block(all, core),
+        }
+    }
+
+    /// `tile_mask [128, tiles, group x ring]`.
     pub(super) fn mask(&self) -> Table {
-        let columns = self.tiles * self.chip.shape.ring_blocks;
-        let file = format!("tile_mask.r{}.bin", self.tiles);
+        let columns = self.group() * self.chip.shape.ring_blocks;
+        let file = format!("tile_mask.r{}.bin", self.group());
         self.by_block(file, BLOCK, columns, 1)
     }
 
@@ -142,17 +215,23 @@ impl Run {
         }
     }
 
-    /// `tile_rows [own rows, 1]`, by the last position of the block these rows are of.
+    /// `tile_rows [own rows, 1]`, by the last position of the block these rows are of. By row `[128, own blocks]`.
     pub(super) fn valid(&self, core: u32) -> Table {
-        let bytes = 4 * self.own_rows();
-        let mut part = self.part(bytes, 1, 0, 0, 0);
-        (part.first_row, part.rows) = (self.own_tile(core), 1);
-        Table {
-            file: format!("tile_rows.r{}.p{}.bin", self.tiles, self.own_first(core)),
-            every: 1,
-            entry: u64::from(bytes),
-            at: At::Last,
-            parts: vec![part],
+        let file = format!("tile_rows.r{}.p{}.bin", self.tiles, self.own_first(core));
+        let mut table = self.by_block(file, 1, 1, 1);
+        table.at = At::Last;
+        match self.form {
+            Form::ByRow { .. } => self.by_own_block(table, core),
+            Form::ByOutput { .. } => {
+                let bytes = 4 * self.own_rows();
+                let mut part = self.part(bytes, 1, 0, 0, 0);
+                (part.first_row, part.rows) = (self.own_tile(core), 1);
+                Table {
+                    entry: u64::from(bytes),
+                    parts: vec![part],
+                    ..table
+                }
+            }
         }
     }
 
@@ -185,7 +264,7 @@ impl Run {
                 false => MASKED,
             }
         });
-        let before = (1..self.tiles).flat_map(|d| {
+        let before = (1..self.group()).flat_map(|d| {
             let of = block.checked_sub(d).map(|b| b % ring);
             (0..ring).map(move |slot| if of == Some(slot) { -1.0 } else { 0.0 })
         });
@@ -234,7 +313,7 @@ impl Run {
 
     /// Which of `core`'s rows are not behind a last token at `within` of their block.
     pub(super) fn valid_entry(&self, first: u32, within: u32) -> Vec<f32> {
-        (0..self.own_rows())
+        (0..self.block_rows())
             .map(|r| f32::from(first + r <= within))
             .collect()
     }
@@ -248,29 +327,48 @@ impl Run {
 
     /// Per block the row of its last token on the core that has it, and whether `core` is that one.
     pub(super) fn last_entry(&self, core: u32, within: u32) -> (Vec<u32>, Vec<f32>) {
-        let own = self.own_rows();
-        let rows = (0..self.tiles).map(|tile| tile * BLOCK + within);
-        rows.map(|r| (r % own, f32::from(r / own == core))).unzip()
+        let (own, cores) = (self.own_rows(), self.chip.cores);
+        let place = |tile: u32| match self.form {
+            Form::ByOutput { .. } => {
+                let row = tile * BLOCK + within;
+                (row % own, row / own)
+            }
+            Form::ByRow { .. } => (tile / cores * BLOCK + within, tile % cores),
+        };
+        let places = (0..self.tiles).map(place);
+        places.map(|(r, c)| (r, f32::from(c == core))).unzip()
+    }
+
+    /// Rows of a piece, and how many passes take the pieces of each kind.
+    fn passes(&self) -> (u32, Vec<u32>) {
+        match self.form {
+            Form::ByOutput { passes } => (PIECE, vec![passes]),
+            Form::ByRow { singles, pairs } => (BLOCK, vec![singles, 2 * pairs]),
+        }
     }
 
     pub(super) fn number_columns(&self) -> u32 {
-        5 + self.rows() / PIECE + 3 * self.passes + BLOCK
+        let (piece, passes) = self.passes();
+        5 + self.rows() / piece + 3 * passes.iter().sum::<u32>() + BLOCK
     }
 
     /// `piece_numbers [128, number_columns]` of a core of a stack: the partition, and one more; which half of the
-    /// experts is the core's, and of the slots; the places of a piece's first row; the piece of every pass; the
-    /// passes that always load; then columns counted from one, by slot and by pass.
+    /// experts is the core's, and of the slots; the places of a piece's first row; the piece of every pass, by kind;
+    /// the passes that always load; then columns counted from one, by slot and by pass.
     pub(super) fn piece_numbers(&self, half: u32) -> Vec<f32> {
-        let n = self.passes;
-        let long = n % LANES;
-        // The first `long` lanes are one piece longer.
-        let first = |lane: u32| lane * (n / LANES) + lane.min(long);
-        let shared: Vec<u32> = (0..self.rows() / PIECE)
-            .map(|k| k * PIECE)
-            .chain((0..n).map(|i| first(i % LANES) + i / LANES))
-            .chain((0..n).map(|i| if i < LANES { 1_000_000 } else { 0 }))
-            .chain((0..BLOCK).map(|i| i % PIECE + 1))
-            .chain(1..=n)
+        let (piece, passes) = self.passes();
+        // The first lanes are one piece longer.
+        let of_pass = |n: u32, i: u32| {
+            let (lane, depth) = (i % LANES, i / LANES);
+            lane * (n / LANES) + lane.min(n % LANES) + depth
+        };
+        let each = || passes.iter().flat_map(|&n| (0..n).map(move |i| (n, i)));
+        let shared: Vec<u32> = (0..self.rows() / piece)
+            .map(|k| k * piece)
+            .chain(each().map(|(n, i)| of_pass(n, i)))
+            .chain(each().map(|(_, i)| if i < LANES { 1_000_000 } else { 0 }))
+            .chain((0..BLOCK).map(|i| i % piece + 1))
+            .chain(1..=passes.iter().sum())
             .collect();
         let of = |p: u32| [p, p + 1, half, u32::from(p < PIECE), u32::from(p >= PIECE)];
         let row = |p| {

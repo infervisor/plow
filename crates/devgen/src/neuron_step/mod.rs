@@ -302,6 +302,93 @@ impl Layer {
     fn weight(&self, name: &str) -> String {
         format!("{}{name}.weight", self.prefix)
     }
+
+    fn gate_up(&self) -> Matrix {
+        Matrix {
+            weight: self.gate_up,
+            scale: self.columns.mlp_scale,
+        }
+    }
+}
+
+/// A matrix, or two that one op reads, in the packing by row.
+#[derive(Clone, Copy)]
+struct Matrix {
+    weight: Tiles,
+    scale: Columns,
+}
+
+/// The dense matrices of a layer in the order of use of `StepPlan::by_row`.
+struct RowLayer {
+    keys_values: Matrix,
+    queries: Matrix,
+    o: Matrix,
+    gate_up: Matrix,
+    down: Matrix,
+}
+
+fn row_layer(pack: &mut Packing, chip: &Chip, cfg: &Cfg, l: &Layer) -> RowLayer {
+    type Runs = Vec<(u32, u32)>;
+    let (s, tile) = (&chip.shape, PARTITIONS);
+    let mut matrix = |parts: Vec<(&str, Runs)>, inputs: Runs| {
+        let name = |p: &str| format!("{}{p}", l.prefix);
+        let parts = parts.into_iter().map(|(p, runs)| (name(p), vec![runs]));
+        let parts: Vec<(String, Split)> = parts.collect();
+        Matrix {
+            scale: pack.scales(&parts),
+            weight: pack.tiles(&parts, &vec![inputs]),
+        }
+    };
+    let (q, k, v) = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj");
+    let (gate, up) = ("mlp.gate_proj", "mlp.up_proj");
+    let hidden = || vec![(0, cfg.hidden)];
+    let head = |width: u32, c: u32, a: u32| ((c * s.heads + a) * width, width);
+    let (keys_values, queries, heads): (_, Runs, Runs) = match l.cache {
+        Cache::Sliding(_) => {
+            let width = cfg.hd_slide;
+            let of_head = |h| [k, v].map(|m| (m, vec![(h * width, width)]));
+            let round = |a| (0..chip.cores).map(move |c| head(width, c, a));
+            (
+                (0..cfg.kvh_slide).flat_map(of_head).collect(),
+                (0..s.heads).flat_map(round).collect(),
+                vec![(0, cfg.heads * width)],
+            )
+        }
+        Cache::Global(_) => {
+            // A round has the same head of two cores in each half.
+            let (width, half) = (cfg.hd_full, chip.cores_per_half);
+            let pair = |f: u32| (0..2).flat_map(move |k| (0..2).map(move |i| k * half + 2 * f + i));
+            let round =
+                |a| (0..half / 2).flat_map(move |f| pair(f).map(move |c| head(width, c, a)));
+            // What a core attends to has tile `t` of both of its heads before tile `t + 1`.
+            let tiles = |c: u32| {
+                let tile_of = move |t, a| (head(width, c, a).0 + t * tile, tile);
+                (0..s.global_head).flat_map(move |t| (0..s.heads).map(move |a| tile_of(t, a)))
+            };
+            (
+                vec![(k, vec![(0, cfg.kvh_full * width)])],
+                (0..s.heads).flat_map(round).collect(),
+                (0..chip.cores).flat_map(tiles).collect(),
+            )
+        }
+    };
+    let keys_values = matrix(keys_values, hidden());
+    let queries = matrix(vec![(q, queries)], hidden());
+    let o = matrix(vec![("self_attn.o_proj", hidden())], heads);
+    let turns = (0..cfg.inter).step_by(tile as usize).flat_map(|at| {
+        let run = (at, tile.min(cfg.inter - at));
+        [gate, up].map(|m| (m, vec![run]))
+    });
+    let gate_up = matrix(turns.collect(), hidden());
+    let down = matrix(vec![("mlp.down_proj", hidden())], vec![(0, cfg.inter)]);
+    pack.end_load();
+    RowLayer {
+        keys_values,
+        queries,
+        o,
+        gate_up,
+        down,
+    }
 }
 
 struct Plan<'a> {
@@ -503,14 +590,14 @@ impl Plan<'_> {
         self.push(at, fetch, &[])?;
 
         // Both branches land in one value, so one exchange sums them.
-        self.gated_linear(l)?;
+        self.gated_linear(l, l.gate_up())?;
         let down = linear("mlp_hidden", l.down, c.down_scale, "branches.mlp");
         // The next layer's inputs load while the last long op of this one runs.
         self.push(next.index, next.inputs.clone(), &[])?;
         self.push(at, down, &[])?;
         self.push(at, run, &[])?;
         self.push(at, exchange("branches", "branch_sums"), &[])?;
-        self.layer_end(l, next)
+        self.layer_end(l, next, "branch_sums")
     }
 
     fn norm_rope(&mut self, l: &Layer) -> Result<(), String> {
@@ -524,11 +611,11 @@ impl Plan<'_> {
         self.push(Some(l.index), op, &fusions)
     }
 
-    fn gated_linear(&mut self, l: &Layer) -> Result<(), String> {
+    fn gated_linear(&mut self, l: &Layer, gate_up: Matrix) -> Result<(), String> {
         let op = Op::GatedLinear {
             x: "mlp_in".into(),
-            weight: l.gate_up,
-            scale: l.columns.mlp_scale,
+            weight: gate_up.weight,
+            scale: gate_up.scale,
             act: ACT.into(),
             out: "mlp_hidden".into(),
         };
@@ -538,7 +625,7 @@ impl Plan<'_> {
     }
 
     /// From the two branches' sums to the next layer's input.
-    fn layer_end(&mut self, l: &Layer, next: &NextLayer) -> Result<(), String> {
+    fn layer_end(&mut self, l: &Layer, next: &NextLayer, sums: &str) -> Result<(), String> {
         let (at, c) = (Some(l.index), &l.columns);
         let w = |name: &str| l.weight(name);
         let (post_mlp, post_experts) = (
@@ -546,7 +633,7 @@ impl Plan<'_> {
             w("post_feedforward_layernorm_2"),
         );
         let join = Op::NormPairAdd {
-            x: "branch_sums".into(),
+            x: sums.into(),
             a_gain: c.post_mlp,
             b_gain: c.post_experts,
             out: "feed_forward".into(),
@@ -831,6 +918,11 @@ pub fn lower(
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
+    let mut by_row = Packing::by_row(tiles::ROW_LOAD_TILES);
+    let row_layers: Vec<RowLayer> = layers
+        .iter()
+        .map(|l| row_layer(&mut by_row, &chip, &cfg, l))
+        .collect();
     let prefill = |p: &PrefillSpec, tiles: u32| {
         let widest = rungs.last().ok_or("no rung")?;
         let run = Run::new(*widest, tiles)?;
@@ -847,7 +939,8 @@ pub fn lower(
                 p.reach
             ));
         }
-        let stages = |reach| prefill::prefill(sites, &cfg, &run, reach, &layers, &head);
+        let stages =
+            |reach| prefill::prefill(sites, &cfg, &run, reach, &layers, &row_layers, &head);
         let short = p.reach.iter().map(|r| Ok((*r, stages(*r)?)));
         Ok(Prefill {
             run,
@@ -871,7 +964,8 @@ pub fn lower(
             ));
         }
     }
-    NeuronStep::new(level, cfg, rungs, spec, steps, prefills, pack)
+    let by_row = prefills.iter().any(|p| p.run.by_row()).then_some(by_row);
+    NeuronStep::new(level, cfg, rungs, spec, steps, prefills, pack, by_row)
 }
 
 fn step_plan(
@@ -889,6 +983,7 @@ fn step_plan(
         cores: chip.cores,
         rows: chip.rows,
         block: 1,
+        by_row: false,
         context,
         max_instructions: MAX_INSTRUCTIONS,
         loads: LOADS,

@@ -981,6 +981,164 @@ fn two_widths_share_the_caches_and_the_tables_that_fit_both() {
 }
 
 #[test]
+fn a_wide_run_splits_its_rows_over_the_cores() {
+    let prefill = Some(PrefillSpec {
+        tiles: vec![4, 8, 16],
+        reach: vec![4096],
+    });
+    let spec = StepSpec {
+        prefill,
+        ..spec(&[1, 32], 16384)
+    };
+    let step = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec).unwrap();
+    let narrow = with_prefill(&[4096], sites()).unwrap();
+    for p in &narrow.plans {
+        assert_eq!(plan(&step, &p.name), p);
+    }
+    for (tiles, singles) in [(8, 32), (16, 64)] {
+        let of = |p: &&Program| matches!(p.role, Role::Prefill { .. }) && p.rows == tiles;
+        let program = step.packet.programs.iter().find(of).unwrap();
+        assert!(program.never_drops);
+        assert_eq!(program.stages.len(), 6);
+        let mut fused = BTreeSet::new();
+        for (i, stage) in program.stages.iter().enumerate() {
+            let p = plan(&step, &format!("prefill_r{tiles}_c16384_{i}"));
+            assert!(p.by_row && stage.collective);
+            fused.extend(p.ops.iter().flat_map(|o| o.fused.clone()));
+            // The layers 5, 11, .. attend globally.
+            assert_eq!(stage.short.len(), usize::from(i < 5));
+            if i == 5 {
+                continue;
+            }
+            let shape = |name: &str| p.arg(name).map(|a| a.shape.clone()).unwrap();
+            let own = tiles * 16;
+            assert_eq!(shape("hidden"), [128, 22, own]);
+            assert_eq!(shape("tile_pairs"), [128, tiles * 4]);
+            assert_eq!(shape("tile_mask"), [128, tiles, 36]);
+            assert_eq!(shape("dense_by_row"), [25 * 147 + 5 * 187, 128, 22 * 128]);
+            assert_eq!(shape("scales_by_row"), [128, 25 * 142 + 5 * 150]);
+            assert_eq!(shape("store"), [tiles * 1024, 2880]);
+            assert!(p.arg("dense").is_none() && p.arg("own_index").is_none());
+            let turns = |o: &&StepOp| matches!(&o.op, Op::PlanTurns { singles: s, pairs: 32, .. } if *s == singles);
+            assert_eq!(p.ops.iter().filter(turns).count(), 6);
+            for (core, bindings) in stage.cores.iter().enumerate() {
+                let of = |arg: &str| {
+                    let b = bindings.iter().find(|b| b.arg == arg).unwrap();
+                    (&step.packet.tensors[b.tensor as usize], b)
+                };
+                assert_eq!(of("dense_by_row").0.home, core as u32 / 2 * 2);
+                if i == 0 {
+                    let tokens = of("tokens").1;
+                    let blocks = (tokens.offset / 512, tokens.bytes / 512);
+                    assert_eq!(blocks, (core as u64, u64::from(tiles) - 7));
+                }
+            }
+        }
+        let decode = step.plans.iter();
+        let decode = decode.filter(|p| p.name.starts_with("decode_r32"));
+        let decode = decode.flat_map(|p| &p.ops);
+        let decode: BTreeSet<Site> = decode.flat_map(|o| o.fused.clone()).collect();
+        assert_eq!(fused, decode);
+    }
+}
+
+#[test]
+fn a_layer_by_row_reads_each_matrix_once_in_the_order_of_use() {
+    let (cfg, chip) = chip(32, 16384);
+    let mut pack = Packing::by_row(tiles::ROW_LOAD_TILES);
+    let mut all = Packing::default();
+    for (index, keys, heads) in [(4, 32, 32), (5, 8, 64)] {
+        let l = layer(&mut all, &chip, &cfg, index, 0);
+        let first = (pack.tiles, pack.columns);
+        let m = row_layer(&mut pack, &chip, &cfg, &l);
+        let (mut tile, mut column) = first;
+        for (m, outputs, inputs) in [
+            (m.keys_values, keys, 22),
+            (m.queries, heads, 22),
+            (m.o, 22, heads),
+            (m.gate_up, 2 * 17, 22),
+            (m.down, 22, 17),
+        ] {
+            assert_eq!((m.weight.at, m.scale.at), (tile, column));
+            assert_eq!((m.weight.outputs, m.weight.inputs), (outputs, inputs));
+            assert_eq!(m.scale.n, outputs);
+            tile += outputs * inputs;
+            column += outputs;
+        }
+        assert_eq!((pack.tiles, pack.columns), (tile, column));
+    }
+    let packed = serde_json::to_value(&pack).unwrap();
+    let mut runs: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    for b in packed["blocks"].as_array().unwrap() {
+        let name = b["weight"].as_str().unwrap();
+        let (_, name) = name.split_once("layers.").unwrap();
+        let of: Vec<(u64, u64)> = serde_json::from_value(b["outputs"][0].clone()).unwrap();
+        runs.entry(name.into()).or_default().extend(of);
+    }
+    let q = |l: u32| &runs[&format!("{l}.self_attn.q_proj.weight")];
+    // The first head of every core, then the second ones.
+    let sliding = (0..2).flat_map(|a| (0..8).map(move |c| ((2 * c + a) * 256, 256)));
+    assert_eq!(*q(4), sliding.collect::<Vec<_>>());
+    // The first head of cores 0, 1, 4 and 5, of 2, 3, 6 and 7, then the second ones.
+    let cores = [0, 1, 4, 5, 2, 3, 6, 7];
+    let global = (0..2).flat_map(|a| cores.map(|c| ((2 * c + a) * 512, 512)));
+    assert_eq!(*q(5), global.collect::<Vec<_>>());
+    for (name, mut of) in runs {
+        of.sort_unstable();
+        let mut end = 0;
+        for (at, n) in of {
+            assert_eq!(at, end, "{name}");
+            end += n;
+        }
+        let want = match name.split_once("self_attn.q_proj") {
+            Some(("4.", _)) => 16 * 256,
+            Some(_) => 16 * 512,
+            None if name.starts_with("4.") && name.contains("self_attn.o") => 2816,
+            None if name.starts_with("4.") && name.contains("self_attn") => 8 * 256,
+            None if name.contains("k_proj") => 2 * 512,
+            None if name.contains("gate") || name.contains("up_proj") => 2112,
+            None => 2816,
+        };
+        assert_eq!(end, want, "{name}");
+    }
+}
+
+#[test]
+fn a_wide_run_writes_the_tables_of_a_cores_own_blocks() {
+    let (_, chip) = chip(32, 16384);
+    let run = Run::new(chip, 16).unwrap();
+    assert_eq!([0, 1, 3].map(|g| run.query_at(g)), [0, 4096, 12288]);
+    // Every value of an entry says where it is.
+    let entry: Vec<f32> = (0..128 * 4 * 128).map(|i| i as f32).collect();
+    let file = weights::le_bytes(&entry);
+    let state = TileState::Full;
+    for core in 0..8 {
+        let table = run.rope(core);
+        let mut tensor = vec![0u8; 2 * file.len()];
+        for block in 0..16 {
+            let place = Place {
+                slot: 0,
+                first: 0,
+                last: 127,
+                state,
+            };
+            let before = tensor.clone();
+            table.place(&file, block, &place, &mut tensor).unwrap();
+            assert_eq!(tensor != before, block % 8 == core);
+        }
+        let words = tensor.chunks_exact(4);
+        let words: Vec<f32> = words
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        for line in 0..128 * 4 {
+            let row = &words[line * 256..][..256];
+            assert!(row[..128] == entry[line * 128..][..128]);
+            assert!(row[128..] == entry[line * 128..][..128]);
+        }
+    }
+}
+
+#[test]
 fn a_prefill_frees_its_sums_before_it_exchanges_them() {
     let step = with_prefill(&[], sites()).unwrap();
     let ops = &plan(&step, "prefill_r4_c16384_1").ops;
@@ -1117,7 +1275,7 @@ fn a_prefill_that_is_not_covered_is_refused() {
     for (tiles, reach) in [
         (vec![2], vec![]),
         (vec![3], vec![]),
-        (vec![8], vec![]),
+        (vec![12], vec![]),
         (vec![], vec![]),
         (vec![4, 4], vec![]),
         (vec![4], vec![4096, 4096]),
@@ -1210,23 +1368,31 @@ fn a_block_sees_the_eight_before_it() {
 #[test]
 fn every_row_of_a_run_has_a_core_and_its_last_token_one() {
     let (_, chip) = chip(32, 16384);
-    let run = Run::new(chip, 4).unwrap();
-    for within in [0, 63, 64, 127] {
-        let mut valid = vec![0; 4];
-        let mut last = vec![vec![]; 4];
+    for (tiles, within) in [4, 16]
+        .into_iter()
+        .flat_map(|t| [0, 63, 64, 127].map(|w| (t, w)))
+    {
+        let run = Run::new(chip, tiles).unwrap();
+        let mut valid = vec![0; tiles as usize];
+        let mut last = vec![vec![]; tiles as usize];
         for core in 0..8 {
+            // By row the first of the two blocks stands for both.
             let first = core * run.own_rows() % BLOCK;
             let rows = run.valid_entry(first, within);
             valid[run.own_tile(core) as usize] += rows.iter().sum::<f32>() as u32;
             let (row, here) = run.last_entry(core, within);
-            for tile in 0..4 {
+            for tile in 0..tiles as usize {
                 if here[tile] == 1.0 {
-                    last[tile].push(core * run.own_rows() + row[tile]);
+                    last[tile].push(match run.by_row() {
+                        true => (core + 8 * (row[tile] / BLOCK)) * BLOCK + row[tile] % BLOCK,
+                        false => core * run.own_rows() + row[tile],
+                    });
                 }
             }
         }
-        assert_eq!(valid, [within + 1; 4]);
-        let want: Vec<_> = (0..4).map(|t| vec![t * BLOCK + within]).collect();
+        let whole = tiles.min(8) as usize;
+        assert_eq!(valid[..whole], vec![within + 1; whole]);
+        let want: Vec<_> = (0..tiles).map(|t| vec![t * BLOCK + within]).collect();
         assert_eq!(last, want);
     }
 }
@@ -1249,6 +1415,17 @@ fn a_pass_takes_the_next_piece_of_its_lane() {
             assert_eq!(*piece, pieces[pass - 6] + 1, "pass {pass}");
         }
     }
+    // By row the single turns and the halves are two lists.
+    let run = Run::new(chip, 8).unwrap();
+    let numbers = run.piece_numbers(0);
+    let row = &numbers[..run.number_columns() as usize];
+    assert_eq!(row.len(), 5 + 8 + 3 * (32 + 64) + 128);
+    let of_pass = &row[5 + 8..][..32 + 64];
+    assert_eq!(of_pass[..8], [0.0, 6.0, 12.0, 17.0, 22.0, 27.0, 1.0, 7.0]);
+    assert_eq!(
+        of_pass[32..40],
+        [0.0, 11.0, 22.0, 33.0, 44.0, 54.0, 1.0, 12.0]
+    );
 }
 
 #[test]

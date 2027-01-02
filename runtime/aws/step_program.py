@@ -27,6 +27,7 @@ import expert_pieces
 import neuron_ops as ops
 import tile_ops
 import tile_program
+import wide_layer
 from neuron_ops import BF16, FP8, P, UINT32
 
 VERSION = 6
@@ -820,7 +821,11 @@ def trace(plan):
         ops.nisa = counted = Counted(isa)
         try:
             tiles = any(op["op"] == "tile_inputs" for op in plan["ops"])
-            out = (TileStep if tiles else Step)(plan, mem).run()
+            if tiles and plan.get("by_row"):
+                updated = [mem[a["name"]] for a in plan["args"] if a["in_place"]]
+                out = tuple(wide_layer.stage(mem, plan).run() + updated)
+            else:
+                out = (TileStep if tiles else Step)(plan, mem).run()
         finally:
             ops.nisa = isa
         print(f"{plan['name']}: {counted.count} instructions")

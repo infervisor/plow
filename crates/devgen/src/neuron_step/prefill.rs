@@ -5,20 +5,22 @@ use plow_asset::neuron_packet::NAN_ID;
 use plow_asset::neuron_weights::experts_of;
 use plow_asset::step_plan::{Cache, Columns, Op, Reader, StepOp, Tiles};
 
-use super::tiles::{Run, LANES};
-use super::{reader, Experts, Layer, NextLayer, Plan, ACT, BLOCK, TOP_K};
+use super::tiles::{Form, Run, LANES};
+use super::{reader, Experts, Layer, Matrix, NextLayer, Plan, RowLayer, ACT, BLOCK, TOP_K};
 use crate::config::Cfg;
 use crate::rewrite_lower::Lowering;
 use crate::RewriteSites;
 
 /// The ops of a prefill by stage: `run.layers` layers each, then the head alone, which a run that ends no
-/// prompt leaves out. `reach`: positions of a prompt that the global layers read.
+/// prompt leaves out. `reach`: positions of a prompt that the global layers read. `by_row`: the matrices of a run
+/// of that form.
 pub(super) fn prefill(
     sites: &RewriteSites,
     cfg: &Cfg,
     run: &Run,
     reach: u32,
     layers: &[Layer],
+    by_row: &[RowLayer],
     head: &NextLayer,
 ) -> Result<Vec<Vec<StepOp>>, String> {
     let chip = &run.chip;
@@ -31,8 +33,12 @@ pub(super) fn prefill(
     let first = layers.first().ok_or("no layers")?;
     plan.push(None, Op::TileInputs {}, &[])?;
     plan.embedding(cfg, |scale| Op::EmbedTiles { scale })?;
-    let hidden = chip.shape.hidden;
-    plan.first_norm(cfg, first, &NextLayer::of_tiles(first, hidden))?;
+    let split = match run.form {
+        Form::ByOutput { .. } => split(chip.shape.hidden),
+        Form::ByRow { .. } => vec![],
+    };
+    let of_tiles = |l| NextLayer::of_tiles(l, split.clone());
+    plan.first_norm(cfg, first, &of_tiles(first))?;
     let last = NextLayer {
         inputs: Op::NormInputs { columns: head.gain },
         ..head.clone()
@@ -42,10 +48,18 @@ pub(super) fn prefill(
         let cut = next.filter(|n| n.index % run.layers == 0);
         let feeds = match (next, cut) {
             (None, _) => None,
-            (Some(next), None) => Some(NextLayer::of_tiles(next, hidden)),
+            (Some(next), None) => Some(of_tiles(next)),
             (Some(next), Some(_)) => Some(NextLayer::in_next_stage(next, chip, Experts::Routed)),
         };
-        plan.tiles_layer(run, reach, l, feeds.as_ref().unwrap_or(&last))?;
+        let feeds = feeds.as_ref().unwrap_or(&last);
+        match run.form {
+            Form::ByOutput { passes } => plan.tiles_layer(run, passes, reach, l, feeds)?,
+            Form::ByRow { singles, pairs } => {
+                let matrices = by_row.get(i).ok_or("no matrices by row")?;
+                let turns = (singles, pairs);
+                plan.row_tiles_layer(turns, reach, l, matrices, feeds)?;
+            }
+        }
         if let Some(next) = cut {
             let values: Vec<String> = ["hidden", "normed", "refused"].map(String::from).into();
             plan.push(
@@ -57,7 +71,7 @@ pub(super) fn prefill(
             )?;
             plan.stages.push(vec![]);
             plan.push(None, Op::TileInputs {}, &[])?;
-            let inputs = NextLayer::of_tiles(next, hidden).inputs;
+            let inputs = of_tiles(next).inputs;
             plan.push(Some(next.index), inputs, &[])?;
             plan.push(Some(next.index), Op::Receive { values }, &[])?;
         }
@@ -104,12 +118,12 @@ fn split(hidden: u32) -> Vec<u32> {
 
 impl NextLayer {
     /// Each block reads its own slot's caches, and none its open ones: the prefill writes whole blocks.
-    fn of_tiles(l: &Layer, hidden: u32) -> NextLayer {
+    fn of_tiles(l: &Layer, split: Vec<u32>) -> NextLayer {
         NextLayer {
             index: Some(l.index),
             norm: l.weight("input_layernorm"),
             gain: l.columns.input,
-            split: split(hidden),
+            split,
             inputs: Op::LayerInputs {
                 columns: l.columns.all,
                 router: l.index,
@@ -125,6 +139,7 @@ impl Plan<'_> {
     fn tiles_layer(
         &mut self,
         run: &Run,
+        passes: u32,
         reach: u32,
         l: &Layer,
         next: &NextLayer,
@@ -154,18 +169,7 @@ impl Plan<'_> {
         self.push(at, gather(&["normed"]), &[])?;
         self.push(at, linear("normed", l.qkv, c.qkv_scale, "qkv"), &[])?;
         self.norm_rope(l)?;
-        let out = "attended".to_string();
-        let (attend, keep) = match l.cache {
-            Cache::Sliding(slot) => (
-                Op::AttendTilesSliding { slot, out },
-                Op::KeepTilesSliding { slot },
-            ),
-            Cache::Global(slot) => {
-                let blocks = reach / BLOCK / run.chip.cores_per_half;
-                let attend = Op::AttendTilesGlobal { slot, blocks, out };
-                (attend, Op::KeepTilesGlobal { slot })
-            }
-        };
+        let (attend, keep) = self.attend_tiles(l, reach);
         self.push(at, attend, &[])?;
         self.push(at, linear("attended", l.o, c.o_scale, "attention"), &[])?;
         self.push(at, keep, &[])?;
@@ -206,7 +210,7 @@ impl Plan<'_> {
             out: "mlp_in".into(),
         };
         self.push(at, regain, &[norm(pre.as_str())])?;
-        let (passes, lanes) = (run.passes, LANES);
+        let lanes = LANES;
         let pieces = Op::PlanPieces {
             x,
             routing: "routing".into(),
@@ -215,7 +219,7 @@ impl Plan<'_> {
             lanes,
         };
         self.push(at, pieces, &[])?;
-        self.gated_linear(l)?;
+        self.gated_linear(l, l.gate_up())?;
         let down = linear("mlp_hidden", l.down, c.down_scale, "branches.mlp");
         self.push(at, down, &[])?;
         // It leaves SBUF here, for the experts' tiles, and is exchanged behind their passes.
@@ -233,6 +237,111 @@ impl Plan<'_> {
         self.push(at, Op::AddPieces { out }, &[])?;
         self.push(next.index, next.inputs.clone(), &[])?;
         self.push(at, scatter("branches.experts", "branch_sums.experts"), &[])?;
-        self.layer_end(l, next)
+        self.layer_end(l, next, "branch_sums")
+    }
+
+    fn attend_tiles(&self, l: &Layer, reach: u32) -> (Op, Op) {
+        let out = "attended".to_string();
+        match l.cache {
+            Cache::Sliding(slot) => (
+                Op::AttendTilesSliding { slot, out },
+                Op::KeepTilesSliding { slot },
+            ),
+            Cache::Global(slot) => {
+                let blocks = reach / BLOCK / self.chip.cores_per_half;
+                let attend = Op::AttendTilesGlobal { slot, blocks, out };
+                (attend, Op::KeepTilesGlobal { slot })
+            }
+        }
+    }
+
+    /// A layer of `StepPlan::by_row`.
+    fn row_tiles_layer(
+        &mut self,
+        (singles, pairs): (u32, u32),
+        reach: u32,
+        l: &Layer,
+        m: &RowLayer,
+        next: &NextLayer,
+    ) -> Result<(), String> {
+        let (at, c) = (Some(l.index), &l.columns);
+        let w = |name: &str| l.weight(name);
+        let linear = |x: &str, m: &Matrix, out: &str| Op::Linear {
+            x: x.into(),
+            weight: m.weight,
+            scale: m.scale,
+            out: out.into(),
+        };
+        let keys_values = Op::KeysValues {
+            x: "normed".into(),
+            weight: m.keys_values.weight,
+            scale: m.keys_values.scale,
+            k_gain: c.k,
+        };
+        let queries = Op::Queries {
+            x: "normed".into(),
+            weight: m.queries.weight,
+            scale: m.queries.scale,
+            q_gain: c.q,
+        };
+        let (q, k) = (w("self_attn.q_norm"), w("self_attn.k_norm"));
+        self.push(at, keys_values, &[(Lowering::NormRope, &k)])?;
+        self.push(at, queries, &[(Lowering::NormRope, &q)])?;
+        let (attend, keep) = self.attend_tiles(l, reach);
+        self.push(at, attend, &[])?;
+        self.push(at, keep, &[])?;
+        self.push(at, linear("attended", &m.o, "attention"), &[])?;
+
+        let seam = Op::NormResidualNorm {
+            x: "attention".into(),
+            post_gain: c.post_attention,
+            readers: vec![
+                reader(c.pre_experts, "experts_in"),
+                reader(c.router, "router_in"),
+                reader(c.pre_mlp, "mlp_in"),
+            ],
+        };
+        let sites = [
+            w("post_attention_layernorm"),
+            w("pre_feedforward_layernorm_2"),
+            format!("{}router.scale", l.prefix),
+            w("pre_feedforward_layernorm"),
+        ];
+        let sites = sites
+            .each_ref()
+            .map(|w| (Lowering::NormResidualNorm, w.as_str()));
+        self.push(at, seam, &sites)?;
+        let (x, routing, row_scale) = ("experts_in", "routing", "row_scale");
+        let scale = Op::ScaleRows {
+            x: x.into(),
+            out: row_scale.into(),
+        };
+        self.push(at, scale, &[])?;
+        let route = Op::RouteTiles {
+            x: "router_in".into(),
+            expert_scale: c.expert_scale,
+            out: routing.into(),
+        };
+        self.push(at, route, &[])?;
+        let turns = Op::PlanTurns {
+            x: x.into(),
+            routing: routing.into(),
+            row_scale: row_scale.into(),
+            singles,
+            pairs,
+            lanes: LANES,
+        };
+        self.push(at, turns, &[])?;
+        self.gated_linear(l, m.gate_up)?;
+        self.push(at, linear("mlp_hidden", &m.down, "branches.mlp"), &[])?;
+        let experts = Op::ExpertTurns {
+            experts: experts_of(&self.chip.shape, l.index),
+            act: ACT.into(),
+        };
+        self.push(at, experts, &[])?;
+        self.push(next.index, next.inputs.clone(), &[])?;
+        let out = "branches.experts".into();
+        self.push(at, Op::AddPieces { out }, &[])?;
+        self.layer_end(l, next, "branches")
     }
 }
