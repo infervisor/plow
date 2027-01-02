@@ -248,15 +248,17 @@ pb_check_assets() {
     pb_ok "packet $packet sha=$got"
 }
 
-# A Trainium packet names its programs, weights and tables; all of them lie beside it.
+# A Trainium packet names its programs, weights and tables; all of them lie beside it. Programs with listed
+# experts need the slot check of neuron_check.sh --packet, which goes by the NEFF: no compiler is made to keep it.
 pb_check_neuron_files() {
     local packet="${1:?packet}" out
     if out=$(python3 - "$packet" 2>&1 <<'PYEOF'
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
 path = Path(sys.argv[1])
 packet = json.loads(path.read_text())
-programs = {stage["neff"] for p in packet["programs"] for stage in p["stages"]}
+stages = [stage for p in packet["programs"] for stage in p["stages"]]
+programs = {stage["neff"] for stage in stages}
 data = {k["file"] for t in packet["tensors"] if isinstance(t["kind"], dict)
         for k in t["kind"].values() if "file" in k}
 missing = sorted(f for f in programs | data if not (path.parent / f).is_file())
@@ -264,7 +266,16 @@ if missing:
     sys.exit(f"{len(missing)} file(s) of the packet are missing: {', '.join(missing[:3])}")
 if not programs:
     sys.exit("the packet has no programs")
-print(f"{len(programs)} NEFF(s) and {len(data)} data file(s)")
+listed = {s["neff"] for s in stages for b in s["cores"][0]
+          if packet["tensors"][b["tensor"]]["name"].startswith("expert_places.")}
+report = path.with_name("slot-check.json")
+checked = json.loads(report.read_text())["programs"] if report.is_file() else {}
+good = {e["sha256"] for e in checked.values() if e["passed"]}
+bad = sorted(f for f in listed if hashlib.sha256((path.parent / f).read_bytes()).hexdigest() not in good)
+if bad:
+    sys.exit(f"{len(bad)} of {len(listed)} NEFF(s) without a passed slot check, {bad[0]} first: "
+             "run scripts/bench/neuron_check.sh --packet on them")
+print(f"{len(programs)} NEFF(s), {len(listed)} of them slot-checked, and {len(data)} data file(s)")
 PYEOF
     ); then
         pb_ok "$out beside $packet"

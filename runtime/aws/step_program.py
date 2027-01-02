@@ -2,16 +2,24 @@
 """Compile a Trainium step plan (`plow_asset::step_plan`) to a Neuron executable.
 
   step_program.py PLAN.json --neff OUT.neff     needs the Neuron SDK, no device
+  step_program.py --check-slots PACKET_DIR      on a leased chip: nothing else writes into the experts' slots
 
 The plan fixes every op, shape and weight; this file walks it, one call into `neuron_ops.py` per op. In the
 NEFF, parameters keep the plan's names and what `next_token` hands the host is `output_0`.
 """
 import argparse
+import datetime
+import hashlib
 import inspect
 import io
 import json
+import os
+import re
+import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import zlib
 from pathlib import Path
 
@@ -601,11 +609,202 @@ def check_interface(plan, neff):
             raise SystemExit(f"{neff}: {kind}s differ from the plan: {sorted(got ^ want)}")
 
 
+# A slot without an expert skips its loads and multiplies what its buffer holds by zero, so the buffer must hold
+# finite numbers: what an earlier load or the clear at the start left there. The compiler takes a skipped load
+# for one that fills the buffer, and may give the place to other data before it. It fixes every address, so one
+# traced run of a NEFF on any inputs shows it for good, and for all cores, which run the same NEFF.
+
+SBUF, PARTITION = P << 18, 1 << 18
+BYTES = {"fp8e4": 1, "fp8_exp4": 1, "fp8": 1, "int8": 1, "uint8": 1, "bfloat16": 2, "bf16": 2, "fp16": 2,
+         "int16": 2, "uint16": 2, "fp32": 4, "int32": 4, "uint32": 4}
+# They write registers, PSUM, semaphores or an engine's own tables.
+NOT_SBUF = {"", "ACT_TABLE_LOAD", "ALU_OP", "COMPARE_BRANCH", "DRAIN", "EVENT_SEMAPHORE",
+            "EVENT_SEMAPHORE_RANGE_CLEAR", "LDWEIGHTS", "MATCH_VALUE_LOAD", "MATMUL", "MOVE", "MOVE_SHAPE", "NOP",
+            "NOTIFY", "SET_ORDERING_MODE", "TENSOR_LOAD", "WRITE"}
+
+
+def sbuf_writes(listing):
+    """Every write into SBUF in `neuron-explorer view --output-format json`, in order of time, as `(time, first
+    byte in a partition, end, opcode, may be skipped)`. One it cannot place is an error."""
+    def extent(size, steps, counts):
+        pairs = zip(map(int, steps.split(",")), map(int, counts.split(",")))
+        return size + sum(abs(step) * (n - 1) for step, n in pairs if abs(step) < PARTITION)
+
+    listing = sorted((i for i in listing if i.get("operands")), key=lambda i: i["timestamp"])
+    shape = re.compile(r"dst_(?:shape|pattern)=\[([\d,]+)\]\[([\d,]+)\]")
+    place = re.compile(r"dst_(addr|table_offset)_imm=0x(\w+)")
+    # A DMA names its target by address, or by the entry of a table. What steps from partition to partition is SBUF.
+    bases, tables, dmas = set(), set(), []
+    for i in listing:
+        if i["opcode"].startswith("DMA"):
+            text = i["operands"]
+            if i["opcode"] not in ("DMA_DIRECT2D", "DMA_INDIRECT"):
+                raise SystemExit(f"cannot tell where this writes: {i['opcode']} {text}")
+            form, at = place.search(text).groups()
+            table = re.search(r"dst_table_index=(\d+)", text)
+            # The last shape or pattern is the one that counts: a shape register replaces the pattern.
+            steps, counts = (shape.search(text[text.find("dst_shape=["):]) if "dst_shape=[" in text
+                             else shape.search(text)).groups()
+            dmas.append((i, form, int(at, 16), table and table[1], steps, counts))
+            if str(PARTITION) in steps.split(","):
+                if form == "addr":
+                    bases.add(int(at, 16) // SBUF)
+                else:
+                    tables.add(table[1])
+    dmas = {id(d[0]): d[1:] for d in dmas}
+    # `tiles`: where the last write that starts at a place ended. `added`: what a register was added to last.
+    out, tiles, added = [], {}, {}
+    for i in listing:
+        text, code, skip = i["operands"], i["opcode"], False
+        if code == "ALU_OP":
+            target = re.search(r"dst=\$R\[(\d+)\]", text)
+            step = re.search(r"op=ADD .*src1=0x(\w+) ", text)
+            if target:
+                added[i.get("subgroup"), target[1]] = int(step[1], 16) if step else None
+        if id(i) in dmas:
+            form, at, table, steps, counts = dmas[id(i)]
+            if not ((at // SBUF in bases) if form == "addr" else (table in tables)):
+                continue
+            first = at % PARTITION
+            end = first + extent(int(re.search(r"dst_elem_size=(\d+)", text)[1]), steps, counts)
+            skip = code == "DMA_INDIRECT" and "idx_bound_is_err=1" not in text
+        elif code in NOT_SBUF:
+            continue
+        else:
+            found = re.search(r"dst=(\w+)@(?:0x(\w+)|\$R\[(\d+)\]@)\[([-\d,]+)\]\[([\d,]+)\]", text)
+            dtype, at, register, steps, counts = found.groups() if found else [None] * 5
+            size = BYTES.get(dtype)
+            if at is not None and int(at, 16) >= PARTITION:
+                continue
+            # A register picks a column of a tile: of the one that starts at what was added last.
+            first = int(at, 16) if at is not None else added.get((i.get("subgroup"), register))
+            if size is None or (at is None and first not in tiles):
+                raise SystemExit(f"cannot tell where this writes: {code} {text}")
+            steps = ",".join(str(int(s) * size) for s in (steps or "").split(","))
+            end = first + extent(size, steps, counts) if at is not None else tiles[first]
+        tiles[first] = end
+        out.append((i["timestamp"], first, end, code, skip))
+    return out
+
+
+def slots_written(listing):
+    """Per place that skipped loads would have filled: `(loads, [others that write there])`, from the clear
+    before the first load to the last load. Without such a clear the others are `None`."""
+    writes, places = sbuf_writes(listing), {}
+    for time, first, end, _, skip in writes:
+        if skip:
+            places.setdefault((first, end), []).append(time)
+    out = {}
+    for (first, end), times in places.items():
+        there = [w for w in writes if w[1] < end and w[2] > first]
+        clear = [w[0] for w in there if w[3] == "MEMSET" and w[1] <= first and w[2] >= end and w[0] < times[0]]
+        out[first, end] = len(times), [
+            w for w in there if clear[-1] < w[0] < times[-1] and (w[1], w[2], w[4]) != (first, end, True)
+        ] if clear else None
+    return out
+
+
+def run_traced(folder, packet, stage, trace_file):
+    """Run a stage once on every core, all its tensors zero, and trace the first core."""
+    import numpy as np
+    from nki.runtime import NrtpyModel, NrtpyTensor
+    from nrtpy.nrtpy_singleton import get_nrtpy_singleton
+    cores, tensors = stage["cores"], packet["tensors"]
+    placed, failed, ready = {}, [], threading.Barrier(len(cores))
+
+    def placed_zeros(t):
+        dtype = tile_program.numpy_dtype(tensors[t]["dtype"])
+        return NrtpyTensor.from_numpy(np.zeros(tensors[t]["shape"], dtype), core_id=tensors[t]["home"])
+
+    def bound(b):
+        whole, dtype = placed[b["tensor"]], tile_program.numpy_dtype(tensors[b["tensor"]]["dtype"])
+        size = np.dtype(dtype).itemsize
+        if b["bytes"] == int(np.prod(tensors[b["tensor"]]["shape"])) * size:
+            return whole
+        part = get_nrtpy_singleton().slice_from_tensor(whole.tensor_ref, offset=b["offset"], size=b["bytes"],
+                                                       name=b["arg"])
+        return NrtpyTensor(part, [b["bytes"] // size], dtype, name=b["arg"])
+
+    def rank(core):
+        try:
+            for t in {b["tensor"] for c in cores for b in c if tensors[b["tensor"]]["home"] == core}:
+                placed[t] = placed_zeros(t)
+            ready.wait()
+            together = stage["collective"]
+            model = NrtpyModel.load_from_neff(folder / stage["neff"], core_id=core, cc_enabled=together,
+                                              rank_id=core if together else 0,
+                                              world_size=len(cores) if together else 1)
+            inputs = {b["arg"]: bound(b) for b in cores[core] if b["io"] == "in"}
+            outputs = model._allocate_outputs_with_aliases(inputs)
+            ready.wait()
+            model(inputs, outputs, save_trace=core == 0, ntff_name=str(trace_file))
+        except BaseException as e:
+            failed.append(f"core {core}: {e!r}")
+            ready.abort()
+
+    threads = [threading.Thread(target=rank, args=(c,)) for c in range(len(cores))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if failed:
+        raise SystemExit(f"{stage['neff']}: {failed[0]}")
+
+
+def check_slots(folder):
+    """Check every program with listed experts of a packet, and leave `slot-check.json` beside it."""
+    data = (folder / "packet.json").read_bytes()
+    packet, programs = json.loads(data), {}
+    tile_program.set_environment(packet["target"])
+    chip = int(os.environ.get("GPULEASE_DEVICES", "0").split(",")[0].split(":")[-1])
+    os.environ.setdefault("NEURON_RT_ROOT_COMM_ID", f"127.0.0.1:{21600 + chip}")
+    explorer = next((p for p in (Path(d) / "neuron-explorer" for d in
+                                 [*os.environ["PATH"].split(os.pathsep), "/opt/aws/neuron/bin"]) if p.exists()), None)
+    if explorer is None:
+        raise SystemExit("no neuron-explorer")
+    for program in packet["programs"]:
+        for stage in program["stages"]:
+            tables = {packet["tensors"][b["tensor"]]["name"] for b in stage["cores"][0]}
+            slots = {int(re.search(r"\.n(\d+)\.", t + ".")[1]) for t in tables if t.startswith("expert_places.")}
+            if not slots or stage["neff"] in programs:
+                continue
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as scratch:
+                traced, listing = Path(scratch) / "core0.ntff", Path(scratch) / "core0.json"
+                run_traced(folder, packet, stage, traced)
+                done = subprocess.run([explorer, "view", "-n", folder / stage["neff"], "-s", traced, "--output-format",
+                                       "json", "--output-file", listing], capture_output=True, text=True)
+                if done.returncode or not listing.exists():
+                    raise SystemExit(f"{stage['neff']}: {(done.stderr or done.stdout)[-800:]}")
+                places = slots_written(json.loads(listing.read_text())["instruction"])
+            loads = sum(n for n, _ in places.values())
+            # Two loads for every pair of slots in every layer: else the trace or its reading is not whole.
+            layers, rest = divmod(loads, max(slots))
+            others = [[hex(w[1]), w[2] - w[1], w[3]] for _, found in places.values() for w in found or []]
+            uncleared = sum(found is None for _, found in places.values())
+            programs[stage["neff"]] = dict(
+                sha256=hashlib.sha256((folder / stage["neff"]).read_bytes()).hexdigest(), slots=max(slots),
+                layers=layers, loads=loads, places=len(places), never_cleared=uncleared, other_writes=others[:20],
+                passed=bool(layers) and not rest and not uncleared and not others)
+            print(json.dumps({stage["neff"]: programs[stage["neff"]]}), flush=True)
+    result = dict(
+        check="nothing but their own loads writes into the expert slots", packet_sha256=hashlib.sha256(data).hexdigest(),
+        date=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), programs=programs,
+        passed=all(p["passed"] for p in programs.values()))
+    (folder / "slot-check.json").write_text(json.dumps(result, indent=1) + "\n")
+    print(f"{folder}: {len(programs)} programs, {'passed' if result['passed'] else 'FAILED'}")
+    return 0 if result["passed"] else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("plan", type=Path)
-    ap.add_argument("--neff", type=Path, required=True)
+    ap.add_argument("plan", type=Path, nargs="?")
+    ap.add_argument("--neff", type=Path)
+    ap.add_argument("--check-slots", type=Path, metavar="PACKET_DIR")
     args = ap.parse_args()
+    if args.check_slots:
+        return check_slots(args.check_slots)
+    if not (args.plan and args.neff):
+        ap.error("PLAN.json with --neff, or --check-slots")
     plan = json.loads(args.plan.read_text())
     if plan["version"] != VERSION:
         raise SystemExit(f"{args.plan}: version {plan['version']}, want {VERSION}")

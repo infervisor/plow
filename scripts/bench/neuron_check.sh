@@ -3,6 +3,12 @@
 #
 #   scripts/bench/gpuq.py --vendor aws submit check 1 scripts/bench/neuron_check.sh --venv VENV --out DIR
 #   scripts/bench/neuron_check.sh --venv VENV --out DIR --no-chip
+#   scripts/bench/gpuq.py --vendor aws submit slots 1 scripts/bench/neuron_check.sh --venv VENV --packet DIR
+#
+# --packet checks a new packet instead, once before it serves: it traces every program with listed experts on
+# the leased chip and fails if anything else writes into their slots (docs/bringup/isa/trn2.md, section 8).
+# The result is DIR/slot-check.json, with the hash of every NEFF; plowbench-doctor.sh refuses a packet
+# without it. About a minute and 1 GB of $TMPDIR per program.
 #
 # 1. checks the tools, 2. builds plowc and neuron_op_check, 3. lowers, simulates and compiles the
 # projections below, 4. runs them on the leased chip's first core against a CPU reference,
@@ -12,23 +18,24 @@
 # Steps 2 and 3 load the host CPU: do not run them beside a timed benchmark.
 set -euo pipefail
 
-venv='' out='' chip=1
+venv='' out='' chip=1 packet=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --venv) venv=${2:?}; shift 2 ;;
         --out) out=${2:?}; shift 2 ;;
         --no-chip) chip=0; shift ;;
+        --packet) packet=${2:?}; shift 2 ;;
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
 done
 stop() { echo "neuron_check: $*" >&2; exit 2; }
-[ -n "$venv" ] && [ -n "$out" ] || stop "--venv and --out are required"
+[ -n "$venv" ] && [ -n "$out$packet" ] || stop "--venv and --out (or --packet) are required"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 python=$(cd "$venv/bin" 2>/dev/null && pwd)/python
 [ -x "$python" ] || stop "no $venv/bin/python"
 
 # --- 1. tools ---
-for tool in cargo cmake cc git; do
+[ -n "$packet" ] || for tool in cargo cmake cc git; do
     command -v "$tool" >/dev/null || stop "$tool is not on PATH"
 done
 "$python" - <<'PY' || stop "the venv cannot build for Trainium (reason above)"
@@ -51,6 +58,10 @@ if [ "$chip" = 1 ]; then
     [ -n "${GPULEASE_DEVICES:-}" ] && [ "${NEURON_LOGICAL_NC_CONFIG:-}" = 1 ] || stop "not under a gpuq lease (or pass --no-chip)"
     first=$((${GPULEASE_DEVICES%%,*} * 8))
     ldconfig -p | grep -q 'libnrt\.so\.1' || [ -e /opt/aws/neuron/lib/libnrt.so.1 ] || stop "no libnrt.so.1"
+fi
+if [ -n "$packet" ]; then
+    [ "$chip" = 1 ] && [ -f "$packet/packet.json" ] || stop "--packet needs a chip and $packet/packet.json"
+    NEURON_RT_VISIBLE_CORES="$first-$((first + 7))" exec "$python" "$root/runtime/aws/step_program.py" --check-slots "$packet"
 fi
 mkdir -p "$out/ops"
 out=$(cd "$out" && pwd)

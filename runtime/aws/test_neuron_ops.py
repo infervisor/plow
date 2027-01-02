@@ -704,5 +704,44 @@ class Ops(unittest.TestCase):
             np.testing.assert_allclose(g, w, rtol=1e-2)
 
 
+class SlotCheck(unittest.TestCase):
+    """What `step_program.slots_written` reads from neuron-explorer's listing of a traced run."""
+
+    def listing(self, *others):
+        sbuf = 0x806000000000
+        load = ("DMA_INDIRECT", "src_elem_size=64 dst_elem_size=64 dst_pattern=[3][0] dst_table_offset_imm=0x8000 "
+                                "dst_table_index=7 dst_shape=[262144,64,1,1][128,2,1,1]")
+        run = [(0, "DMA_DIRECT2D", f"dst_elem_size=32 dst_pattern=[262144,1][128,1] dst_addr_imm={sbuf + 0x4000:#x} "),
+               (10, "MEMSET", "dst=int32@0x8000[1,1,1,1][32,1,1,1] "), (20, *load), (60, *load), *others]
+        return [dict(timestamp=t, opcode=code, operands=text, subgroup="Vector") for t, code, text in run]
+
+    def test_only_writes_between_the_clear_and_the_last_load_count(self):
+        def found(*others):
+            (place, (loads, writes)), = step_program.slots_written(self.listing(*others)).items()
+            self.assertEqual((place, loads), ((0x8000, 0x8080), 2))
+            return writes
+
+        vector = "dst=fp32@{}[1,8,1,1][4,2,1,1] "
+        self.assertEqual(found(), [])
+        for at, count in (("0x8000", 1), ("0x807c", 1), ("0x7fd4", 1), ("0x8080", 0), ("0x7fd0", 0)):
+            self.assertEqual(len(found((40, "TENSOR_TENSOR", vector.format(at)))), count, at)
+        self.assertEqual(found((5, "COPY", vector.format("0x8000")), (70, "COPY", vector.format("0x8000"))), [])
+        # One partition only; then a column of the tile at 0x4000 by a register, and of one at the slots.
+        one = "dst_elem_size=4 dst_pattern=[1,1][1,1] dst_addr_imm={:#x} "
+        self.assertEqual(len(found((40, "DMA_DIRECT2D", one.format(0x806000008040)))), 1)
+        self.assertEqual(found((40, "DMA_DIRECT2D", one.format(0x804200008040))), [])
+        for base, count in ((0x4000, 0), (0x8000, 1)):
+            add = (39, "ALU_OP", f" op=ADD dtype=uint32 src0=$R[61] src1={base:#x} dst=$R[60] ")
+            self.assertEqual(len(found(add, (40, "CAST", "dst=bf16@$R[60]@[1,1,1,1][8,1,1,1] "))), count)
+
+    def test_a_place_without_a_clear_and_an_unknown_write_are_told(self):
+        moved = [i for i in self.listing() if i["opcode"] != "MEMSET"]
+        self.assertEqual(list(step_program.slots_written(moved).values()), [(2, None)])
+        for code, text in (("NEW_OP", "x=1 "), ("DMA_OTHER", "dst_addr_imm=0x806000008000 "),
+                           ("CAST", "dst=bf16@$R[3]@[1][8] "), ("COPY", "dst=fp4@0x8000[1][8] ")):
+            with self.assertRaises(SystemExit):
+                step_program.slots_written(self.listing((40, code, text)))
+
+
 if __name__ == "__main__":
     unittest.main()

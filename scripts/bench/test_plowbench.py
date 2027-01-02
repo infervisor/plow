@@ -1,4 +1,5 @@
 import os
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -130,8 +131,8 @@ class TrainiumTests(unittest.TestCase):
         packet = root / "neuron/packet.json"
         packet.write_text(json.dumps(dict(
             target="trn2",
-            programs=[dict(stages=[dict(neff="step.neff")])],
-            tensors=[dict(kind="state"), dict(kind=dict(weight=dict(file="w.bin"))),
+            programs=[dict(stages=[dict(neff="step.neff", cores=[[dict(tensor=0)]])])],
+            tensors=[dict(kind="state", name="token.r8.c0"), dict(kind=dict(weight=dict(file="w.bin"))),
                      dict(kind=dict(by_position=dict(file="pos.bin"))),
                      dict(kind=dict(tile_pairs=dict(seen=0.0, hidden=-1.0)))],
         )))
@@ -149,13 +150,28 @@ class TrainiumTests(unittest.TestCase):
             packet = self.bundle(Path(directory))
             whole = self.sh('pb_check_neuron_files "$1"', packet)
             self.assertEqual(whole.returncode, 0, whole.stdout)
-            self.assertIn("1 NEFF(s) and 2 data file(s)", whole.stdout)
+            self.assertIn("1 NEFF(s), 0 of them slot-checked, and 2 data file(s)", whole.stdout)
             for name in ("step.neff", "w.bin", "pos.bin"):
                 (packet.parent / name).unlink()
                 result = self.sh('pb_check_neuron_files "$1"', packet)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stdout)
                 (packet.parent / name).touch()
+
+    def test_listed_experts_need_a_slot_check_of_this_very_neff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packet = self.bundle(Path(directory))
+            whole = json.loads(packet.read_text())
+            whole["tensors"][0]["name"] = "expert_places.r8.n32.c0"
+            packet.write_text(json.dumps(whole))
+            right = hashlib.sha256(b"").hexdigest()
+            for sha, passed, code in ((None, True, 1), (right, True, 0), (right, False, 1), ("0" * 64, True, 1)):
+                if sha:
+                    entry = dict(sha256=sha, passed=passed)
+                    (packet.parent / "slot-check.json").write_text(json.dumps(dict(programs={"step.neff": entry})))
+                result = self.sh('pb_check_neuron_files "$1"', packet)
+                self.assertEqual(result.returncode, code, result.stdout)
+                self.assertIn("1 of them slot-checked" if code == 0 else "neuron_check.sh --packet", result.stdout)
 
     def test_plowrt_must_be_built_for_trainium(self):
         with tempfile.TemporaryDirectory() as directory:

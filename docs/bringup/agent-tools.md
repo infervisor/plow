@@ -130,6 +130,10 @@ nix develop --command scripts/bench/plowbench-doctor.sh [assets-dir] [object-dir
 ```
 Checks: Nix environment, dangerous inherited `PLOW_*` env vars, binary dependencies, cuBLASLt version compatibility, packet hashes, GPU queue health, scratch disk capacity, and capability inventory.
 
+A new Trainium packet needs one more check, once per emission and under gpuq: `scripts/bench/neuron_check.sh --venv VENV --packet
+DIR`. It traces the programs with listed experts on a chip and leaves `slot-check.json` beside the packet; the doctor refuses a
+packet without it (`docs/bringup/isa/trn2.md`, "Listed experts").
+
 ### Capability Inventory
 Audit declared routes statically:
 ```bash

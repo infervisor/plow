@@ -465,8 +465,10 @@ two cores of a stack load and run only those, each half of them, from fixed SBUF
 - The loads of a slot without an expert are skipped, and its weight is zero. Its buffer is cleared once, but the
   compiler may put other bytes there, see "A skipped load can leave foreign bytes" in §8. That cannot give a
   wrong token: zero times them is zero, or a NaN, which the head flags and plowrt reports. Addresses are fixed
-  when a program is compiled, so one trace of a NEFF shows whether it can happen: trace every listed program of
-  a packet before it serves. None so far has a foreign write. Ways without that risk [plow measured]: load any
+  when a program is compiled, and all cores run the same NEFF, so one trace of it on any inputs shows whether
+  it can happen. `scripts/bench/neuron_check.sh --packet DIR` does that for every listed program and leaves
+  `slot-check.json` beside the packet; `plowbench-doctor.sh` refuses a packet whose NEFFs are not in it. Run it
+  once per emission. None so far has a foreign write. Ways without that risk [plow measured]: load any
   expert into an empty slot, +8% of a step at 8 rows and +4.5% at 32; clear it with an `and`, +16% and +33%;
   fixed addresses, for which 72 KB are missing beside the attention at 32 rows.
 - 16 and 32 rows get a second, faster program with fewer slots, `decode_listed_...`. It returns the most
@@ -581,7 +583,9 @@ Write these down before code. They are what reviewers and the next agent check.
     one, so that nothing has to survive between layers. The compiler adds 16 KB to the offset. Checked in
     traces of four layers.
   - Or do not skip: let an absent entry read a row of zeros. That is right for loads with a vector of indices
-    too, which were not tested at a fixed address.
+    too, which were not tested at a fixed address, and takes the time of a load.
+  - Or keep the skip, where foreign bytes can do no silent harm, and check every NEFF: `neuron_check.sh
+    --packet`, see "Listed experts" in §6.
   - No cure: spare bytes that no load fills, read at the end of the program (holds in short programs, fails in
     longer ones), and `disable_address_rotation()`. One tile for all buffers gives right results but runs 3.5
     times slower, because every load then blocks all of them.
