@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Sliding layers of a prefill of 1,024 or 2,048 rows on the eight cores of a chip, in one program.
+"""Layers of a prefill of 1,024 or 2,048 rows on the eight cores of a chip, in one program.
 
-  wide_layer.py PLAN.json --groups 4 --layers 12,13 --neff OUT.neff      compile; needs no device
+  wide_layer.py PLAN.json .. --groups 4 --layers 9,10,11 --neff OUT.neff      compile; needs no device
 
-`PLAN.json` is plowc's plan of the 512-row prefill stage that holds the layers, and of the one behind them. Its
-constants, router, experts and caches are read as they are. plowc does not emit this program yet, and plowrt does
-not run it; layers with global attention are not written.
+The plans are plowc's, of the 512-row prefill stages that hold the layers and the one behind them. Their constants,
+router, experts and caches are read as they are. A program with layer 0 begins with the tokens. plowc does not emit
+these programs yet, and plowrt does not run them.
 
 A run has `groups` groups of four blocks of 128 rows, and block b belongs to core b mod 8. A 512-row run splits every
 product over the cores and gathers all rows on all of them after it. Here:
@@ -13,36 +13,49 @@ product over the cores and gathers all rows on all of them after it. Here:
   - Dense products: a core has its own rows only, and all of the weights. The two cores of an HBM stack read one copy
     of them, `dense_L`, in the order of use. Its tiles `[128 inputs, 128 outputs]` are by output, and for each output
     by input: keys and values of head 0 .. 7 (k0 k1 v0 v1), queries in two rounds (head r of every core, two tiles),
-    o, gate and up in turns, down. `scale_L` has one column for each output tile.
+    o, gate and up in turns, down. `scale_L` has one column for each output tile. A layer with global attention has
+    one projection of four tiles for key and value of each of its two heads, and its queries come in four rounds of
+    four tiles each: head e of the cores 2 f and 2 f + 1 of both halves, for (e, f) = (0, 0), (0, 1), (1, 0), (1, 1).
   - Attention: a core has its heads, as in a 512-row run, and takes group by group, in order. A group reads its rings
-    before its own blocks are written. Keys, values, queries and results change hands in `all_to_all`.
+    before its own blocks are written. Keys, values, queries and results change hands in `all_to_all`. Global
+    attention: a half of the cores shares a key-value head, and each of its cores has the queries of all eight heads
+    for the sealed blocks that it holds. `query_at` is where its own two begin. The half adds up its sums while the
+    next group is at work.
   - Experts: one pass over them for all rows (`wide_pieces.py`).
 
 For a check against as many 512-row runs there are `exact_norms`: with them keys, values, caches and the results of
-attention have their bytes. Without them the norms round their squares (`row_norms.py`). What follows attention never has
-those bytes: o and down are one sum instead of eight rounded ones, and another core adds up what the experts give a row.
+attention have their bytes. Without them the norms round their squares (`row_norms.py`). What follows attention never
+has those bytes: o and down are one sum instead of eight rounded ones, and another core adds up what the experts give a
+row.
 """
 import argparse
 import inspect
+import itertools
 import json
 import math
 from pathlib import Path
 
-CORES, P = 8, 128
+CORES, HALF, P = 8, 4, 128
 # Weight tiles of a load, and loads in SBUF.
 LOAD_TILES, BUFFERS = 22, 4
-# BF16 words of a partition for a block's codes, its keys, and its four scales.
-CODE_WORDS, KEY_WORDS, SCALE_WORDS = 256, 256, 8
-BLOCK_WORDS = CODE_WORDS + KEY_WORDS + SCALE_WORDS
-# Output tiles of one sliding layer: keys and values of eight heads, and their queries.
-KV_TILES, QUERY_TILES = 32, 32
-GROUP_BLOCKS = 4
+# BF16 words of a partition for a block: its codes, its keys, in a global layer its values, and its four scales.
+SLIDING_WORDS, GLOBAL_WORDS = 256 + 256 + 8, 512 + 512 + 512 + 8
+# Output tiles of a layer with sliding and with global attention: keys and values, and queries.
+SLIDING_TILES, GLOBAL_TILES = (32, 32), (8, 64)
+# Rows of a group, its blocks, and the feature tiles of a core's two global query heads.
+GROUP, GROUP_BLOCKS, GLOBAL_QUERIES = 512, 4, 8
 # Of the MLP's 2,112 hidden features, with zeros behind them.
 MLP_TILES = 17
 
 
-def sliding_layers(plan):
-    return {op["layer"] for op in plan["ops"] if op["op"] == "attend_tiles_sliding"}
+def merged(plans):
+    """The plans of stages that follow each other as one: each layer's ops, and every argument once."""
+    args = {a["name"]: a for plan in plans for a in plan["args"]}
+    return dict(plans[0], ops=[op for plan in plans for op in plan["ops"]], args=list(args.values()))
+
+
+def is_global(plan, layer):
+    return "attend_tiles_global" in layer_ops(plan, layer)
 
 
 def layer_ops(plan, layer):
@@ -55,34 +68,49 @@ def layer_ops(plan, layer):
 
 
 def arguments(plan, groups, layers):
-    """The plan's arguments for `groups` groups, and the weights of each layer."""
+    """The plan's arguments that the layers use, for `groups` groups, and what only these programs have."""
     from wide_pieces import TURNS
-    own, rows = P * groups // 2, 512 * groups
+    own, rows = P * groups // 2, GROUP * groups
     singles, pairs = TURNS[rows]
     hidden, mlp = plan["shape"]["hidden"], MLP_TILES
-    outputs = KV_TILES + QUERY_TILES + 2 * hidden + 2 * mlp
-    inputs = [hidden] * (KV_TILES + QUERY_TILES) + [32] * hidden + [hidden] * 2 * mlp + [mlp] * hidden
     blocks = GROUP_BLOCKS * groups
     shapes = dict(tile_index=[blocks, 12], tile_mask=[P, blocks, 36], tile_pairs=[P, 4 * blocks], tile_full=[P, blocks],
                   tile_rope=[P, 4, own], hidden=[P, hidden, own], normed=[P, hidden, own], refused=[P, blocks],
-                  piece_numbers=[P, 5 + blocks + 3 * (singles + 2 * pairs) + P], tile_rows=[P, groups // 2])
-    args = [dict(a, shape=shapes.get(a["name"], a["shape"])) for a in plan["args"]
-            if a["name"] not in ("own_index", "dense")]
+                  piece_numbers=[P, 5 + blocks + 3 * (singles + 2 * pairs) + P], tile_rows=[P, groups // 2],
+                  tokens=[own, 1])
+    kinds = {is_global(plan, layer) for layer in layers}
+    tensors = {layer_ops(plan, layer)["expert_pieces"]["experts"]["tensor"] for layer in layers}
+    unused = {"own_index", "dense"}
+    unused |= {a["name"] for a in plan["args"] if a["name"].startswith(("experts_in_", "experts_out_"))
+               and int(a["name"].rpartition("_")[2]) not in tensors}
+    if layers[0] != 0:
+        unused |= {"tokens", "embedding"}
+    if True not in kinds:
+        unused |= {"global_kv", "global_open", "global_scale"}
+    if False not in kinds:
+        unused |= {"sliding_kv", "sliding_open", "sliding_k_scale", "sliding_v_scale"}
+    args = [dict(a, shape=shapes.get(a["name"], a["shape"])) for a in plan["args"] if a["name"] not in unused]
     for layer in layers:
+        kv, queries = GLOBAL_TILES if is_global(plan, layer) else SLIDING_TILES
+        products = (kv + queries + 2 * mlp) * hidden + hidden * (queries + mlp)
         args.append(dict(name=f"dense_{layer}", dtype="float8_e4m3", in_place=False,
-                         shape=[-(-sum(inputs) // LOAD_TILES), P, LOAD_TILES * P]))
-        args.append(dict(name=f"scale_{layer}", dtype="float32", in_place=False, shape=[P, outputs]))
+                         shape=[-(-products // LOAD_TILES), P, LOAD_TILES * P]))
+        args.append(dict(name=f"scale_{layer}", dtype="float32", in_place=False,
+                         shape=[P, kv + queries + 2 * hidden + 2 * mlp]))
+    if True in kinds:
+        args.append(dict(name="query_at", dtype="int32", in_place=False, shape=[1, 1]))
+    # One for all programs of a run. It has to be finite before the first one.
+    args.append(dict(name="store", dtype="float8_e4m3", in_place=True, shape=[8 * rows, hidden * P + 64]))
     return args
 
 
 def trace(plan, groups, layers, exact_norms=False):
     """The kernel, and its arguments. `exact_norms`: only to check it against runs of 512 rows."""
-    assert set(layers) <= sliding_layers(plan), "only layers with sliding attention that are in the plan"
     args = arguments(plan, groups, layers)
 
     def kernel(**mem):
-        layer_kernel(mem, plan, groups, exact_norms).run(layers)
-        return tuple(mem[a["name"]] for a in args if a["in_place"])
+        returned = layer_kernel(mem, plan, groups, exact_norms).run(layers)
+        return tuple(returned + [mem[a["name"]] for a in args if a["in_place"]])
     kernel.__name__ = kernel.__qualname__ = f"wide{groups}_{'_'.join(map(str, layers))}"
     kernel.__signature__ = inspect.Signature(
         [inspect.Parameter(a["name"], inspect.Parameter.POSITIONAL_OR_KEYWORD) for a in args])
@@ -96,12 +124,13 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
     import row_norms
     import tile_ops
     import wide_pieces
-    from neuron_ops import (ACTIVATIONS, BF16, FP32, FP8, binary, copied, load, nisa, psum, sbuf, span, view)
+    from neuron_ops import (ACTIVATIONS, BF16, FP32, FP8, UINT32, binary, copied, load, nisa, psum, sbuf, scaled, span,
+                            view)
     from nki.collectives import ReplicaGroup, all_gather, all_to_all, reduce_scatter
 
     all_cores = ReplicaGroup([list(range(CORES))])
     # Blocks and rows of a core, and rows of the run.
-    blocks, rows = groups // 2, 512 * groups
+    blocks, rows = groups // 2, GROUP * groups
     own = P * blocks
 
     def in_hbm(*shape, dtype=BF16):
@@ -118,10 +147,22 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
         return tile.ap([[tile.strides[0] * size // 2, P], [1, math.prod(tile.shape[1:]) * size // 2]], dtype=BF16)
 
     def exchanged(send):
-        """`[cores, 128, n]`: part c goes to core c, and comes back from it."""
+        """`[cores, 128, n]`: part c goes to core c, and its part for this one comes back."""
         received = in_hbm(*send.shape)
         all_to_all([send], [received], all_cores, 0)
         return received
+
+    def block_tiles(tiles, values):
+        """A block as it travels: codes, keys, values where they are asked for, and four scales."""
+        tiles = [sbuf(P, 2 * tiles, P, dtype=FP8)] + [sbuf(P, tiles * P, dtype=BF16) for _ in range(1 + values)]
+        return tiles + [sbuf(P, 4)]
+
+    def copy_words(tiles, part, at, to_hbm):
+        """Between `tiles` and the columns of `part [128, n]` in HBM from `at` on."""
+        for tile in map(words, tiles):
+            there = part[:, at:at + tile.shape[1]]
+            nisa.dma_copy(dst=there if to_hbm else tile, src=tile if to_hbm else there)
+            at += tile.shape[1]
 
     class WideLayers:
         def __init__(self):
@@ -133,9 +174,7 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
             self.norms = (row_norms.ExactNorms(shape["eps"], self.dense) if exact_norms else
                           row_norms.RowNorms(shape["eps"]))
             self.hidden_tiles = shape["hidden"]
-            rope = load(mem["tile_rope"])
-            self.cos, self.sin = rope[:, 0], rope[:, 1]
-            self.causal, self.full, self.used = (load(mem[name]) for name in ("triangle", "tile_full", "tile_rows"))
+            self.full, self.used = load(mem["tile_full"]), load(mem["tile_rows"])
             pairs, mask = load(mem["tile_pairs"]), load(mem["tile_mask"])
             columns = GROUP_BLOCKS * tile_ops.INDEX_COLUMNS
             index = mem["tile_index"].reshape((1, columns * groups))
@@ -151,10 +190,19 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
                     full=self.full[:, here]))
             self.pieces = wide_pieces.WidePieces(
                 dict(hidden=shape["hidden"], expert_hidden=shape["expert_hidden"]), GROUP_BLOCKS * groups,
-                load(mem["piece_numbers"]), load(mem["piece_masks"]), *wide_pieces.TURNS[rows])
+                load(mem["piece_numbers"]), load(mem["piece_masks"]), *wide_pieces.TURNS[rows],
+                store=mem["store"])
+
+        def embed(self):
+            """The rows' tokens, and the input of layer 0."""
             self.refused = sbuf(P, GROUP_BLOCKS * groups)
             nisa.memset(self.refused, 0.0)
-            self.hidden, self.normed = load(mem["hidden"]), load(mem["normed"])
+            scale = next(op["scale"] for op in plan["ops"] if op["op"] == "embed_tiles")
+            self.hidden = sbuf(P, self.hidden_tiles, own)
+            for j in range(blocks):
+                part = slice(j * P, (j + 1) * P)
+                nisa.tensor_copy(dst=self.hidden[:, :, part],
+                                 src=self.block.embedding(mem["embedding"], mem["tokens"][part], scale))
 
         def open_layer(self, layer):
             """Starts the layer's weight loads. `self.weights` gives its tiles in order, `self.scale` its scales."""
@@ -178,7 +226,9 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
 
         def constants_of(self, layer):
             """Loads the layer's gains and scales: a function from a field of an op to its columns."""
-            columns = layer_ops(plan, layer)["layer_inputs"]["columns"]
+            # Behind the last layer comes the norm of the head's input.
+            last_norm = [op for op in plan["ops"] if op["op"] == "norm_inputs"][-1:]
+            columns = layer_ops(plan, layer).get("layer_inputs", *last_norm)["columns"]
             tile = load(mem["constants"][:, columns["at"]:columns["at"] + columns["n"]])
             return lambda field: tile[:, field["at"] - columns["at"]:field["at"] - columns["at"] + field["n"]]
 
@@ -207,41 +257,48 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
             self.dense.products(self.normed, 2 * len(gains), self.weights, take)
             finish(*waiting.pop())
 
+        def send_blocks(self, send, heads, blocks_, wide):
+            """A head's blocks of the own rows to the cores that have the head."""
+            for j, block in enumerate(blocks_):
+                scales = sbuf(P, 4)
+                for i, x in enumerate((block.k_scale, block.v_scale, block.ln_v_scale, block.over_v_scale)):
+                    nisa.tensor_copy(dst=scales[:, i:i + 1], src=x)
+                tiles = [block.codes, block.keys] + [block.values] * (wide == GLOBAL_WORDS) + [scales]
+                for core in heads:
+                    copy_words(tiles, send[core], j * wide, to_hbm=True)
+
+        def received_block(self, keys_values, b, tiles, wide):
+            """Block `b` of the run, of a head with `tiles` feature tiles."""
+            codes, keys, *values, factors = block = block_tiles(tiles, values=wide == GLOBAL_WORDS)
+            copy_words(block, keys_values[b % CORES], b // CORES * wide, to_hbm=False)
+            return tile_ops.Block(keys, values[0] if values else None, codes, *(
+                copied(factors[:, i:i + 1], BF16 if i == 3 else FP32) for i in range(4)))
+
         def keys_values(self, gain):
             """Own rows of every head, as blocks, to the core that has the head."""
-            send = in_hbm(CORES, P, BLOCK_WORDS * blocks)
-            received = in_hbm(CORES, P, BLOCK_WORDS * blocks)
-            keys = {}
+            send, keys = in_hbm(CORES, P, SLIDING_WORDS * blocks), {}
 
             def finish(i, value, sums):
                 head, is_value = divmod(i, 2)
-                if not is_value:
+                if is_value:
+                    values = self.norms.head(value, sums)
+                    self.send_blocks(send, [head], self.dense.blocks(keys.pop(head), values), SLIDING_WORDS)
+                else:
                     keys[head] = self.norms.rotated_head(value, sums, gain, self.cos, self.sin)
-                    return
-                for j, block in enumerate(self.dense.blocks(keys.pop(head), self.norms.head(value, sums))):
-                    scales = sbuf(P, 4)
-                    for k, x in enumerate((block.k_scale, block.v_scale, block.ln_v_scale, block.over_v_scale)):
-                        nisa.tensor_copy(dst=scales[:, k:k + 1], src=x)
-                    at = j * BLOCK_WORDS
-                    for x, n in ((block.codes, CODE_WORDS), (block.keys, KEY_WORDS), (scales, SCALE_WORDS)):
-                        nisa.dma_copy(dst=send[head, :, at:at + n], src=words(x))
-                        at += n
             self.heads(0, [gain, None] * CORES, finish)
-            all_to_all([send], [received], all_cores, 0)
-            return received
+            return exchanged(send)
 
         def queries(self, gain):
             """Two query heads for each core, in rounds of one."""
             rounds = []
             for r in range(2):
-                send, received = in_hbm(CORES, P, 2 * own), in_hbm(CORES, P, 2 * own)
+                send = in_hbm(CORES, P, 2 * own)
 
                 def finish(c, value, sums):
                     turned = self.norms.rotated_head(value, sums, gain, self.cos, self.sin, BF16)
                     nisa.dma_copy(dst=send[c], src=turned.reshape((P, 2 * own)))
-                self.heads(KV_TILES + 2 * CORES * r, [gain] * CORES, finish)
-                all_to_all([send], [received], all_cores, 0)
-                rounds.append(received)
+                self.heads(SLIDING_TILES[0] + 2 * CORES * r, [gain] * CORES, finish)
+                rounds.append(exchanged(send))
             return rounds
 
         def fetch_group(self, g, slot, keys_values, queries):
@@ -259,20 +316,13 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
                 nisa.dma_copy(dst=tile, src=span(cache, P, wide, slot * P * slots * wide,
                                                  plan["shape"]["slot_group"] * wide, reads[tile_ops.READ_KV]))
                 rings.append(tile)
-            own_blocks = []
-            for b in range(GROUP_BLOCKS * g, GROUP_BLOCKS * (g + 1)):
-                source, at = keys_values[b % CORES], b // CORES * BLOCK_WORDS
-                codes, keys, factors = sbuf(P, 4, P, dtype=FP8), sbuf(P, 2 * P, dtype=BF16), sbuf(P, 4)
-                for x, n in ((codes, CODE_WORDS), (keys, KEY_WORDS), (factors, SCALE_WORDS)):
-                    nisa.dma_copy(dst=words(x), src=source[:, at:at + n])
-                    at += n
-                own_blocks.append(tile_ops.Block(
-                    keys, None, codes, *(copied(factors[:, i:i + 1], BF16 if i == 3 else FP32) for i in range(4))))
-            asked = sbuf(P, 4, 512, dtype=BF16)
+            own_blocks = [self.received_block(keys_values, GROUP_BLOCKS * g + i, 2, SLIDING_WORDS)
+                          for i in range(GROUP_BLOCKS)]
+            asked = sbuf(P, 4, GROUP, dtype=BF16)
             for i in range(GROUP_BLOCKS):
                 b = GROUP_BLOCKS * g + i
                 for r, received in enumerate(queries):
-                    nisa.dma_copy(dst=view(asked, (512, 2), (1, P), at=2 * r * 512 + i * P),
+                    nisa.dma_copy(dst=view(asked, (GROUP, 2), (1, P), at=2 * r * GROUP + i * P),
                                   src=received[b % CORES].ap([[2 * own, P], [own, 2], [1, P]], offset=b // CORES * P))
             attention.keep_sliding(slot, own_blocks, group["full"], group["writes"], mem["sliding_kv"],
                                    mem["sliding_open"], mem["sliding_k_scale"], mem["sliding_v_scale"])
@@ -280,12 +330,12 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
 
         def attend(self, slot, keys_values, queries):
             """`[128, 32, own rows]` BF16: what all heads give to the own rows. Two groups are in SBUF."""
-            send, received = ([in_hbm(CORES, P, 4 * P) for _ in range(blocks)] for _ in range(2))
+            send, received = [in_hbm(CORES, P, 4 * P) for _ in range(blocks)], []
             fetched = [self.fetch_group(g, slot, keys_values, queries) for g in range(min(2, groups))]
             for g, group in enumerate(self.groups):
                 scales, rings, own_blocks, asked = fetched[g]
                 fetched[g] = None
-                out = sbuf(P, 4, 512, dtype=BF16)
+                out = sbuf(P, 4, GROUP, dtype=BF16)
                 cached = [self.attention.cached_sliding(*scales[i], group["bias"][i]) for i in range(GROUP_BLOCKS)]
                 for i in range(GROUP_BLOCKS):
                     self.attention.attention_sliding(i, rings[i], asked, own_blocks, cached[i], group["pairs"],
@@ -293,18 +343,164 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
                 del scales, rings, own_blocks, asked
                 if g + 2 < groups:
                     fetched.append(self.fetch_group(g + 2, slot, keys_values, queries))
-                for i in range(GROUP_BLOCKS):
-                    b = GROUP_BLOCKS * g + i
-                    nisa.dma_copy(dst=send[b // CORES][b % CORES].ap([[4 * P, P], [P, 4], [1, P]]),
-                                  src=view(out, (512, 4), (1, P), at=i * P))
+                self.give_back(send[g // 2], g, out)
                 if g % 2:
-                    all_to_all([send[g // 2]], [received[g // 2]], all_cores, 0)
-            attended = sbuf(P, 4 * CORES, own, dtype=BF16)
-            for j in range(blocks):
+                    received.append(exchanged(send[g // 2]))
+            return self.attended(received, 4)
+
+        def give_back(self, send, g, out):
+            """What attention gives group `g`, `[128, tiles, 512]`, to the cores that have its blocks."""
+            tiles = out.shape[1]
+            for i in range(GROUP_BLOCKS):
+                nisa.dma_copy(dst=send[(GROUP_BLOCKS * g + i) % CORES].ap([[tiles * P, P], [P, tiles], [1, P]]),
+                              src=view(out, (GROUP, tiles), (1, P), at=i * P))
+
+        def attended(self, received, tiles):
+            out = sbuf(P, tiles * CORES, own, dtype=BF16)
+            for j, parts in enumerate(received):
                 for c in range(CORES):
-                    nisa.dma_copy(dst=view(attended, (own, 4), (1, P), at=4 * c * own + j * P),
-                                  src=received[j][c].ap([[4 * P, P], [P, 4], [1, P]]))
-            return attended
+                    nisa.dma_copy(dst=view(out, (own, tiles), (1, P), at=tiles * c * own + j * P),
+                                  src=parts[c].ap([[tiles * P, P], [P, tiles], [1, P]]))
+            return out
+
+        # Global attention.
+
+        def keys_values_global(self, gain):
+            """As `keys_values`: one projection is the key and, under another norm, the value."""
+            send = in_hbm(CORES, P, GLOBAL_WORDS * blocks)
+            for half in range(2):
+                raw = self.dense.linear(self.normed, 4, self.weights, self.scale[:, 4 * half:4 * half + 4])
+                raw = copied(copied(raw, BF16))
+                inverse = self.dense.inverse_rms(raw)
+                values = binary(raw, view(inverse, (0, 4), (1, own)))
+                keys = self.dense.rotated_global(raw, inverse, gain, self.cos, self.sin)
+                self.send_blocks(send, range(HALF * half, HALF * (half + 1)), self.dense.blocks(keys, values),
+                                 GLOBAL_WORDS)
+            return exchanged(send)
+
+        def queries_global(self, gain):
+            """Each round brings every core one head of two cores of its half: `[cores, 128, 2, 4, own rows]`."""
+            rounds, at = [], GLOBAL_TILES[0]
+            for _ in range(4):
+                send = in_hbm(CORES, P, 2 * 4 * own)
+                for half, i in itertools.product(range(2), repeat=2):
+                    raw = self.dense.linear(self.normed, 4, self.weights, self.scale[:, at:at + 4])
+                    at += 4
+                    inverse = self.dense.inverse_rms(raw)
+                    turned = copied(self.dense.rotated_global(raw, inverse, gain, self.cos, self.sin), BF16)
+                    for core in range(HALF * half, HALF * (half + 1)):
+                        nisa.dma_copy(dst=send[core, :, 4 * i * own:4 * (i + 1) * own],
+                                      src=turned.reshape((P, 4 * own)))
+                rounds.append(exchanged(send))
+            return rounds
+
+        def fetch_group_global(self, g, slot, keys_values, queries):
+            """The scales of what a group sees in the cache, its own blocks and the queries of the half; and then its
+            blocks go into the cache."""
+            group, attention, shape = self.groups[g], self.attention, plan["shape"]
+            slots, sealed = attention.slots, shape["global_blocks"]
+            scales = [[load(span(mem["global_scale"], P, sealed, at=(slot * P * 3 + plane) * slots * sealed,
+                                 step=3 * slots * sealed, row=reads[tile_ops.READ_GLOBAL])) for plane in range(3)]
+                      for reads in group["reads"]]
+            own_blocks, asked = [], sbuf(P, HALF, GLOBAL_QUERIES, GROUP, dtype=BF16)
+            for i in range(GROUP_BLOCKS):
+                b = GROUP_BLOCKS * g + i
+                own_blocks.append(self.received_block(keys_values, b, 4, GLOBAL_WORDS))
+                for (head, first), received in zip(itertools.product(range(2), repeat=2), queries):
+                    at = (2 * first * GLOBAL_QUERIES + head) * GROUP + i * P
+                    nisa.dma_copy(dst=view(asked, (GLOBAL_QUERIES * GROUP, 2), (2 * GROUP, 4), (1, P), at=at),
+                                  src=received[b % CORES].ap([[8 * own, P], [4 * own, 2], [own, 4], [1, P]],
+                                                             offset=b // CORES * P))
+            attention.keep_global(slot, own_blocks, group["writes"], mem["global_kv"], mem["global_open"],
+                                  mem["global_scale"])
+            return scales, own_blocks, asked
+
+        def attend_sealed(self, i, first, count, cache, asked, cached, values, totals):
+            """`TileOps.attention_sealed` for queries `[128, cores of a half, 8 tiles, 512]`."""
+            attention, wide = self.attention, GLOBAL_QUERIES * P
+            tile_ops.clear_codes(cache, cached.seen[:, first:first + count], 1, wide)
+            for core in range(0, HALF, 2):
+                summed, total = psum(P, 4, 4 * P), psum(1, 4 * P)
+                of_block = [view(asked, (GLOBAL_QUERIES * GROUP, 2), (GROUP, 2), (1, P),
+                                 at=(core * GLOBAL_QUERIES + 2 * t) * GROUP + i * P) for t in range(4)]
+                for b in range(first, first + count):
+                    codes = [view(cache, (1, P), at=(b - first) * wide + t * P) for t in range(8)]
+                    weight = sbuf(P, 4 * P, dtype=BF16)
+                    attention.weigh(codes[:4], of_block, cached.k_scale[:, b:b + 1], cached.bias[:, b:b + 1], weight)
+                    attention.add_block(codes[4:], cached.over_v_scale[:, b:b + 1], weight, summed, total, b == first)
+                for t in range(4):
+                    part, into = summed[:, t].reshape((P, 2, 2 * P)), values[:, core:core + 2, t]
+                    if first == 0:
+                        nisa.tensor_copy(dst=into, src=part)
+                    else:
+                        binary(part, into, nl.add, dst=into)
+                into = totals[:, core:core + 2]
+                binary(total.reshape((1, 2, 2 * P)), into, nl.add, dst=into)
+
+        def joined(self, summed, run_values, run_total):
+            """`TileOps.attention_joined` once the half has its sums."""
+            width, per_block, by_block = 2 * GROUP, 5 * 2 * P, (P, 2, GROUP_BLOCKS, P)
+            mine, out = load(summed), sbuf(P, GLOBAL_QUERIES, GROUP, dtype=BF16)
+
+            def with_run(t, of_run):
+                total = sbuf(P, width)
+                binary(view(mine, (P, 2), (per_block, GROUP_BLOCKS), (1, P), at=t * 2 * P), of_run.reshape(by_block),
+                       nl.add, dst=total.reshape(by_block))
+                return total
+            inverse = sbuf(P, width)
+            nisa.reciprocal(dst=inverse, data=scaled(with_run(4, run_total), nl.maximum, tile_ops.TINY))
+            for t in range(4):
+                binary(with_run(t, run_values[:, t]), inverse, dst=view(out, (1, width), at=t * width))
+            return out
+
+        def attend_global(self, op, keys_values, queries):
+            """`[128, 64, own rows]` BF16, as `attend`. One group at a time, with two loads of sealed blocks."""
+            slot, held, attention = op["slot"], op["blocks"], self.attention
+            sealed, wide = plan["shape"]["global_blocks"], GLOBAL_QUERIES * P
+            step = attention.slots * sealed * wide
+            send, received, waiting = [in_hbm(CORES, P, GLOBAL_QUERIES * P) for _ in range(blocks)], [], None
+            own_queries = nisa.scalar_load(load(mem["query_at"])[0:1, 0:1])
+            turns = [(i, first, min(tile_ops.SUMMED, held - first)) for i in range(GROUP_BLOCKS)
+                     for first in range(0, held, tile_ops.SUMMED)]
+
+            def load_sealed(g, i, first, count):
+                tile = sbuf(P, count * wide, dtype=FP8)
+                row, at = self.groups[g]["reads"][i][tile_ops.READ_GLOBAL], slot * P * step + first * wide
+                nisa.dma_copy(dst=tile, src=span(mem["global_kv"], P, count * wide, at, step, row))
+                return tile
+
+            def finish(g, *sums):
+                self.give_back(send[g // 2], g, self.joined(*sums))
+                if g % 2:
+                    received.append(exchanged(send[g // 2]))
+
+            for g, group in enumerate(self.groups):
+                scales, own_blocks, asked = self.fetch_group_global(g, slot, keys_values, queries)
+                loads = [load_sealed(g, *turn) for turn in turns[:2]]
+                mine = copied(view(asked, (1, GLOBAL_QUERIES * GROUP), register=own_queries), BF16)
+                run = attention.attention_run(mine.reshape((P, GLOBAL_QUERIES, GROUP)), own_blocks, group["pairs"],
+                                              self.causal)
+                del mine, own_blocks
+                cached, sums = [attention.cached_global(*planes) for planes in scales], attention.sums()
+                for n, (i, first, count) in enumerate(turns):
+                    if first == 0:
+                        of_block = attention.open_sums()
+                    self.attend_sealed(i, first, count, loads[n], asked, cached[i], *of_block)
+                    loads[n] = None
+                    if n + 2 < len(turns):
+                        loads.append(load_sealed(g, *turns[n + 2]))
+                    if first + count == held:
+                        attention.send_sums(sums, i, *of_block)
+                del asked, cached, scales
+                if waiting:
+                    finish(*waiting)
+                waiting = g, attention.scatter(sums, attention.halves), *run
+                del run
+            finish(*waiting)
+            del waiting
+            return self.attended(received, GLOBAL_QUERIES)
+
+        # The experts and the MLP.
 
         def route(self, router_in, router, expert_scale, row_scale):
             """Every row's experts and scale, in the order of the run: two tiles `[128, rows]` BF16 once the
@@ -361,19 +557,44 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
         def run(self, layers):
             self.open_layer(layers[0])
             of = self.constants_of(layers[0])
+            if layers[0] == 0:
+                self.embed()
+                self.normed = self.dense.norm(self.hidden, of(layer_ops(plan, 0)["norm"]["reader"]["gain"]))
+            else:
+                self.hidden, self.normed, self.refused = (load(mem[name]) for name in ("hidden", "normed", "refused"))
             for k, layer in enumerate(layers):
                 of = self.layer(layer, of, layers[k + 1] if k + 1 < len(layers) else None)
             for name in ("hidden", "normed", "refused"):
                 nisa.dma_copy(dst=mem[name], src=getattr(self, name))
+            if layer_ops(plan, layers[-1] + 1):
+                return []
+            # Behind the last layer: how many of each block's rows lack an expert. The turns leave none out.
+            whole = tile_ops.TileOps(plan["shape"], CORES, GROUP_BLOCKS * groups)
+            counted = nl.ndarray((GROUP_BLOCKS * groups, 1), dtype=UINT32, buffer=nl.shared_hbm)
+            nisa.dma_copy(dst=counted.reshape((1, GROUP_BLOCKS * groups)), src=whole.count_refused(self.refused))
+            return [counted]
 
         def layer(self, layer, of, following):
             """`of`: the layer's constants. Opens the layer `following`, and gives the constants of the next one."""
             op, hidden = layer_ops(plan, layer), self.hidden_tiles
-            # Attention.
-            gains = op["norm_rope_sliding"]
-            keys_values, queries = self.keys_values(of(gains["k_gain"])), self.queries(of(gains["q_gain"]))
-            attended = self.attend(op["attend_tiles_sliding"]["slot"], keys_values, queries)
-            at, norm = KV_TILES + QUERY_TILES, op["norm_residual_norm"]
+            # Attention. Its tables are not in SBUF while the experts run.
+            at = 2 * is_global(plan, layer)
+            self.cos, self.sin = (rope[:, i] for rope in [load(mem["tile_rope"][:, at:at + 2])] for i in range(2))
+            self.causal = load(mem["triangle"])
+            if is_global(plan, layer):
+                gains, attend, at = op["norm_rope_global"], op["attend_tiles_global"], sum(GLOBAL_TILES)
+                keys_values = self.keys_values_global(of(gains["k_gain"]))
+                queries = self.queries_global(of(gains["q_gain"]))
+                residual = spilled(self.hidden)
+                self.hidden = None
+                attended = self.attend_global(attend, keys_values, queries)
+                self.hidden = load(residual)
+            else:
+                gains, attend, at = op["norm_rope_sliding"], op["attend_tiles_sliding"], sum(SLIDING_TILES)
+                keys_values = self.keys_values(of(gains["k_gain"]))
+                queries = self.queries(of(gains["q_gain"]))
+                attended = self.attend(attend["slot"], keys_values, queries)
+            norm = op["norm_residual_norm"]
             attention = self.under_norm(attended, hidden, at, of(norm["post_gain"]))
             at += hidden
             del attended
@@ -443,7 +664,7 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("plan", type=Path)
+    ap.add_argument("plans", type=Path, nargs="+", help="in the order of their layers")
     ap.add_argument("--groups", type=int, choices=(2, 4), default=4, help="of 512 rows")
     ap.add_argument("--layers", required=True, help="with commas, in order")
     ap.add_argument("--neff", type=Path, required=True)
@@ -451,7 +672,7 @@ def main():
 
     import numpy as np
     import tile_program
-    plan = json.loads(args.plan.read_text())
+    plan = merged([json.loads(path.read_text()) for path in args.plans])
     tile_program.set_environment(plan["target"])
     kernel, inputs = trace(plan, args.groups, [int(layer) for layer in args.layers.split(",")])
     zeros = {a["name"]: np.zeros(a["shape"], tile_program.numpy_dtype(a["dtype"])) for a in inputs}

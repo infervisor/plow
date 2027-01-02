@@ -63,8 +63,11 @@ def dealt(n, lanes):
 class WidePieces(ExpertPieces):
     """One for a program. A layer calls `own_rows` (or `rows` for each group), `plan` and `run`, in this order."""
 
-    def __init__(self, shape, tiles, numbers, masks, singles, pairs, lanes=LANES, address=0, act="gelu_tanh"):
-        """`numbers` and `masks`: `test_wide_pieces.tables`."""
+    def __init__(self, shape, tiles, numbers, masks, singles, pairs, lanes=LANES, address=0, act="gelu_tanh",
+                 store=None):
+        """`numbers` and `masks`: `test_wide_pieces.tables`. `store [8 x rows, stored columns]` FP8 in HBM, where
+        outputs wait for their rows: finite at the start, and what it holds then counts for nothing. Without one the
+        program fills its own at every start."""
         self.hidden, self.share, self.act = shape["hidden"], shape["expert_hidden"], ACTIVATIONS[act]
         self.tiles, self.singles, self.halves, self.lanes = tiles, singles, 2 * pairs, lanes
         # The base class calls a turn a pair.
@@ -85,7 +88,11 @@ class WidePieces(ExpertPieces):
         self.stored_columns = self.narrow + 64
         self.layer = self.written = 0
         self._place(address)
-        self._open_store()
+        if store is None:
+            self._open_store()
+        else:
+            self.store = store
+            self._check_past(store, 0)
 
     def experts(self, turn):
         return 1 if turn < self.singles else 2
