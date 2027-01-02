@@ -24,11 +24,7 @@ class ExpertSums:
         of its partner, and of a block one choice after the other. Behind the features of an output, in FP32, is what
         undoes its scale. `unit [128, 128]`."""
         self.hidden, self.unit, self.store, self.first = hidden, unit, store, first
-        # These take turns. The compiler gives the place of a tile of its own to the next one before its last reader is
-        # through.
         self.groups = [slice(h, min(h + 4, hidden)) for h in range(0, hidden, 4)]
-        self.summed = [psum(P, group.stop - group.start, P) for group in self.groups]
-        self.diagonals = [sbuf(P, P, dtype=BF16) for _ in range(4)]
         self.pairs = ReplicaGroup([[c, c + cores // HALVES] for c in range(cores // HALVES)])
 
     def open(self, blocks):
@@ -37,6 +33,10 @@ class ExpertSums:
         self.order = [(half * blocks + block) * CHOICES + choice
                       for block in range(blocks) for half in range(HALVES) for choice in range(CHOICES)]
         self.blocks, self.fetched = blocks, []
+        # These take turns. The compiler gives the place of a tile of its own to the next one before its last reader is
+        # through.
+        self.summed = [psum(P, group.stop - group.start, P) for group in self.groups]
+        self.diagonals = [sbuf(P, P, dtype=BF16) for _ in range(4)]
         with nl.no_reorder():
             for _ in range(AHEAD):
                 self._fetch()
