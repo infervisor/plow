@@ -60,6 +60,9 @@ the prefill yet.
 
 - The first token equals FP32's on 30 of 32 prompts of 24 to 1,841 tokens packed into shared runs, and on single prompts of
   4,991 and 12,491 tokens. Both misses have margins under 0.4.
+- Prompts that share a run change each other's rounding, and so their later tokens: 28 of 32 differ at some point within 97.
+  An expert runs in FP8 or BF16 depending on how many rows of the whole run chose it. It does not cost accuracy: over 3,962
+  rows the final hidden state is 0.105 from FP32 alone and 0.107 packed (median relative error), and no row lost an expert.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
