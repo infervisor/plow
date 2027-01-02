@@ -844,6 +844,8 @@ pub struct NeuronEngine {
     submitted: u64,
     /// Steps that needed more than their program has, and ran again.
     reruns: u64,
+    /// The rows that the last complete step was fed.
+    stepped: usize,
     /// The first run that failed. It leaves the caches and the other cores in an unknown state.
     failed: Option<DeviceErrorInfo>,
 }
@@ -934,6 +936,7 @@ impl NeuronEngine {
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
             reruns: 0,
+            stepped: 0,
             failed: None,
             set,
         };
@@ -1367,8 +1370,10 @@ impl NeuronEngine {
         read?;
         // The spare rows of a narrow rung all name slot 0.
         let ids = step.rows.iter().zip(step.ids.iter().flatten());
+        self.stepped = 0;
         for (row, &id) in ids.filter(|(row, _)| row.fed.is_some()) {
             out[row.slot] = id;
+            self.stepped += 1;
         }
         Ok(())
     }
@@ -1405,6 +1410,9 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             Some(First::Token(id)) => Ok(id),
             _ => device("the prompt dropped rows"),
         }
+    }
+    fn stepped_rows(&self) -> Option<usize> {
+        Some(self.stepped)
     }
     fn take_reruns(&mut self) -> u64 {
         std::mem::take(&mut self.reruns)

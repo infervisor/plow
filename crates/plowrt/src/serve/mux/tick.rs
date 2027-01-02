@@ -2848,6 +2848,9 @@ pub(super) fn run_one_tick(
             match step_result {
                 Ok(quantum) => {
                     decode_progress = completed_decode(&feeds, quantum);
+                    if let (Some(p), Some(rows)) = (&mut decode_progress, e.stepped_rows()) {
+                        p.extent = rows;
+                    }
                 }
                 Err(err) => {
                     // The batched launch failed — every fed slot loses.

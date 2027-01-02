@@ -104,6 +104,10 @@ pub trait SlotEngine: Send {
     fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
         Ok(Vec::new())
     }
+    /// See [`SeqEngine::stepped_rows`].
+    fn stepped_rows(&self) -> Option<usize> {
+        None
+    }
     /// Steps since the last call that needed more than their program has, and ran again.
     fn take_reruns(&mut self) -> u64 {
         0
@@ -1270,6 +1274,10 @@ impl SeqEngine for CpuServe {
         self.prefill_chunk(slot, prompt, cap)
     }
 
+    fn stepped_rows(&self) -> Option<usize> {
+        self.eng.stepped_rows()
+    }
+
     fn multistep_quantum(&self, _feeds: &[(usize, u32)], _requested: usize) -> Option<usize> {
         None
     }
@@ -1380,6 +1388,7 @@ pub(crate) mod tests {
         /// Prompts that ended and were not asked for.
         ended: Vec<usize>,
         limit: Option<SamplingLimit>,
+        stepped: usize,
         /// Slots and blocks that drop rows in a run that holds other blocks too, or in any.
         crowded: Vec<(usize, u32)>,
         broken: Vec<(usize, u32)>,
@@ -1528,8 +1537,12 @@ pub(crate) mod tests {
             self.log.lock().unwrap().push('+');
             Ok(())
         }
+        fn stepped_rows(&self) -> Option<usize> {
+            Some(self.stepped)
+        }
         fn complete_step(&mut self, out: &mut [u32]) -> Result<()> {
             out.copy_from_slice(&self.steps.pop_front().expect("a queued step"));
+            self.stepped = out.iter().filter(|id| **id != LOST).count();
             self.log.lock().unwrap().push('-');
             Ok(())
         }

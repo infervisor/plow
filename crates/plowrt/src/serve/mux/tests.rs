@@ -4920,7 +4920,10 @@ mod queued_ahead {
         BUNDLE.get_or_init(|| prefill_test_bundle("queued-ahead"))
     }
 
-    fn tick(state: &AppState, slots: &mut Vec<Option<Slot>>) -> Option<crate::DeviceErrorInfo> {
+    fn tick(
+        state: &AppState,
+        slots: &mut Vec<Option<Slot>>,
+    ) -> (Option<crate::DeviceErrorInfo>, Option<DecodeProgress>) {
         #[cfg(feature = "cuda")]
         let cut = QuantumCut { turn: None };
         #[cfg(not(feature = "cuda"))]
@@ -4944,7 +4947,7 @@ mod queued_ahead {
             crate::serve::policy::PolicyState::new(crate::serve::policy::Objective::Latency),
         );
         *slots = out.0;
-        out.5
+        (out.5, out.6)
     }
 
     fn request(rows: usize, tokens: usize) -> (Option<Slot>, crate::serve::stream::ChunkReceiver) {
@@ -4961,7 +4964,7 @@ mod queued_ahead {
         slots[0] = slot;
         let mut ids = Vec::new();
         for _ in 0..20 {
-            assert!(tick(state, slots).is_none());
+            assert!(tick(state, slots).0.is_none());
             while let Ok(chunk) = rx.try_recv() {
                 match chunk {
                     StreamChunk::Token { id, .. } => ids.push(id),
@@ -4986,7 +4989,7 @@ mod queued_ahead {
             let (state, mut slots) = (state(), empty());
             let (slot, rx) = request(6, 30);
             slots[0] = slot;
-            (0..6).for_each(|_| assert!(tick(&state, &mut slots).is_none()));
+            (0..6).for_each(|_| assert!(tick(&state, &mut slots).0.is_none()));
             slots[0].as_mut().unwrap().parked_at = Some(Instant::now());
             drop(rx);
             tick(&state, &mut slots);
@@ -5014,5 +5017,18 @@ mod queued_ahead {
         assert!(state.refuse_sampling(SLUG, &warm).is_some());
         install(None);
         assert!(state.refuse_sampling(SLUG, &warm).is_none());
+    }
+
+    #[test]
+    fn a_step_counts_the_rows_it_ran_not_the_highest_slot() {
+        let (state, mut slots) = (state(), empty());
+        let (slot, _rx) = request(6, 30);
+        slots[3] = slot;
+        let extents = (0..6).filter_map(|_| tick(&state, &mut slots).1.map(|p| p.extent));
+        let extents: Vec<_> = extents.collect();
+        assert!(
+            extents.len() > 2 && extents.iter().all(|&e| e == 1),
+            "{extents:?}"
+        );
     }
 }

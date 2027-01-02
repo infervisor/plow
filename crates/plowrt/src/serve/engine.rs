@@ -320,6 +320,11 @@ pub trait SeqEngine {
     fn prefill_ladder(&self) -> Vec<(u32, bool)> {
         Vec::new()
     }
+    /// The rows that the last step ran for, on an engine that picks a rung by their number. `None`: by the
+    /// highest slot.
+    fn stepped_rows(&self) -> Option<usize> {
+        None
+    }
     fn multistep_quantum(&self, feeds: &[(usize, u32)], requested: usize) -> Option<usize>;
     fn multi_step(
         &mut self,
