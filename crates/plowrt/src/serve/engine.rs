@@ -781,6 +781,18 @@ impl ServeEngine {
         }
     }
 
+    /// For the router: what this engine holds of earlier prompts.
+    pub fn rank_probe(&self) -> Option<super::dp::RankProbe> {
+        #[cfg(feature = "cpu")]
+        if let ServeEngine::Cpu(e) = self {
+            return e.store_probe().map(super::dp::RankProbe::Store);
+        }
+        #[cfg(any(feature = "cuda", feature = "hsa"))]
+        return self.vmm_prefix_probe().map(super::dp::RankProbe::Cache);
+        #[cfg(not(any(feature = "cuda", feature = "hsa")))]
+        None
+    }
+
     /// The prefix cache's read-only attach probe, for cache-aware admission order.
     #[cfg(any(feature = "cuda", feature = "hsa"))]
     pub fn vmm_prefix_probe(&self) -> Option<crate::memory::vmm::PrefixProbe> {

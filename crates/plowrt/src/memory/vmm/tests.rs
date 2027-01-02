@@ -1084,7 +1084,7 @@ fn dp_route_microbench() {
             .slots_capacity
             .store(16, Ordering::Relaxed);
         set.ranks[r].set_up(true);
-        set.set_probe(r, p.prefix_probe());
+        set.set_probe(r, p.prefix_probe().map(crate::serve::dp::RankProbe::Cache));
     }
     println!(
         "block_rows {br} stringzilla={}",

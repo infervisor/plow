@@ -983,10 +983,7 @@ impl AppState {
             self.sampling_honoured
                 .write()
                 .insert(set.model.clone(), set.any_samples());
-            #[cfg(any(feature = "cuda", feature = "hsa"))]
-            set.set_probe(r, engine.vmm_prefix_probe());
-            #[cfg(not(any(feature = "cuda", feature = "hsa")))]
-            let _ = r;
+            set.set_probe(r, engine.rank_probe());
         } else {
             drop(max_ctx);
         }

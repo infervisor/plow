@@ -26,9 +26,36 @@ use rustc_hash::FxHashMap;
 
 use crate::memory::vmm::{PrefixKey, PrefixProbe};
 use crate::obs::Metrics;
+#[cfg(feature = "cpu")]
+use crate::serve::prefix_store::StoreProbe;
 
 /// Ranks per model; also the width of a retry's exclusion mask.
 pub const MAX_DP: usize = 32;
+
+/// What a rank's engine holds of earlier prompts.
+pub enum RankProbe {
+    Cache(PrefixProbe),
+    #[cfg(feature = "cpu")]
+    Store(StoreProbe),
+}
+
+impl RankProbe {
+    fn block_rows(&self) -> u32 {
+        match self {
+            RankProbe::Cache(p) => p.block_rows(),
+            #[cfg(feature = "cpu")]
+            RankProbe::Store(p) => p.block_rows(),
+        }
+    }
+
+    fn try_matched_rows(&self, key: &PrefixKey, prompt: &[u32]) -> Option<u32> {
+        match self {
+            RankProbe::Cache(p) => p.try_matched_rows(key, prompt),
+            #[cfg(feature = "cpu")]
+            RankProbe::Store(p) => p.try_matched_rows(key, prompt),
+        }
+    }
+}
 
 /// The instance key of `model`'s rank `rank`.
 pub fn rank_key(model: &str, rank: usize) -> String {
@@ -401,7 +428,7 @@ pub struct DpRank {
     /// The rank's dispatcher metrics: the load signal.
     pub metrics: Arc<Metrics>,
     /// Its engine's prefix cache, while one is resident.
-    probe: RwLock<Option<PrefixProbe>>,
+    probe: RwLock<Option<RankProbe>>,
     /// Host CPUs on its GPU's socket: the rank's dispatcher thread runs there (empty: unpinned).
     pub cpus: Vec<usize>,
     /// Vendor of its device group (a mixed-vendor set's ranks differ; docs/arch/30 §4).
@@ -546,7 +573,7 @@ impl DpSet {
 
     /// The first resident cache's block size keys the probe; a rank whose cache uses another
     /// (a variant on another vendor) is not probed.
-    pub fn set_probe(&self, rank: usize, probe: Option<PrefixProbe>) {
+    pub fn set_probe(&self, rank: usize, probe: Option<RankProbe>) {
         if let Some(p) = &probe {
             let _ = self
                 .block_rows
@@ -1259,6 +1286,31 @@ mod tests {
             .unwrap();
         assert!(r.key.is_none(), "no block size known yet: nothing hashed");
         assert_eq!(s.stats.probes.load(Relaxed), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "cpu")]
+    fn a_prompt_goes_to_the_rank_whose_store_keeps_its_beginning() {
+        let s = set(3);
+        up(&s);
+        let first: Vec<u32> = (0..2000).collect();
+        let mut stores = [(); 3].map(|_| crate::serve::prefix_store::PrefixStore::new(4, 4, 128));
+        stores[2].start(0, &first);
+        stores[2].keep(0, &first, 2000).unwrap();
+        for (r, store) in stores.iter().enumerate() {
+            s.set_probe(r, Some(RankProbe::Store(store.probe())));
+        }
+        let route = |with: u32| {
+            let prompt: Vec<u32> = first.iter().copied().chain([with; 2096]).collect();
+            s.route(&RouteCfg::default(), None, Some(&prompt), 0)
+                .unwrap()
+        };
+        // The copy is queued, and nobody knows yet whether the prefill before it lost rows.
+        assert_eq!(route(7).reason, Reason::LeastLoaded);
+        stores[2].accept(0);
+        let r = route(8);
+        assert_eq!((r.rank, r.reason), (2, Reason::Prefix));
+        assert_eq!(r.key.unwrap().hashes.len(), 32);
     }
 
     #[test]
