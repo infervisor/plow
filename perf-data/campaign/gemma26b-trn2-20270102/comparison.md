@@ -158,7 +158,8 @@ run follows the one before, a few seconds in all:
 | 4,096 reach, with the new norms | 132.3 | 76.5 |
 | the same with the new plan of the experts | 132.4 | **74.3** |
 | 16,384 reach, a prompt of 15,872 tokens, first version | 141.3 | 93.9 |
-| the same with the new norms and the new plan | 141.2 | **85.6** |
+| the same with the new norms and the new plan | 141.2 | 85.6 |
+| both reaches from plowc's own plan, 4,096 and 16,384 | | **73.8** and **82.1** |
 
 - The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.58 at 4,096 reach. With four runs of 512 it is 0.33.
 - Attention is exact at far positions: layers 10, 11 and 29 over all 15,872 rows of a real prompt, results and caches byte-equal to
@@ -176,6 +177,13 @@ run follows the one before, a few seconds in all:
 
 - KL by the length of the prompt, four natural texts each, three orders: 1,024 tokens 0.353 with 512-row runs and 0.467 wide, 4,096
   0.342 and 0.386, 8,192 0.295 and 0.348, 15,872 0.185 and 0.215; vLLM 0.579, 0.346, 0.284, 0.274.
+- **No loss against 512-row runs.** 63,583 rows of 70 prompts up to about 3,500 tokens, next-token distribution against FP32, paired:
+  a second order of today's form differs by 0.000 (-0.013 to 0.013) in KL and 0.19 points in top-1, the wide form by -0.004 and -0.015
+  in two orders, and +0.28 and +0.45 points. So the KL in the table above is the scatter of 1,175 positions.
+- **Not safe to serve yet.** The trace check finds 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
+  programs with layers. In the traced runs every pair came in the right order.
+- Tensor has two speeds: 0.422 and 0.514 ns a BF16 column, 0.212 and 0.257 at the double rate. A program is fast for its first 10 to
+  360 us and slow for about 91% of its product time, in traces of several layers. So a short benchmark flatters a kernel.
 - Ten minutes without a pause, real rows: the chip runs above its power limit for about four minutes and then holds it. The 512-row
   run goes from 35.3 to 37.9 ms, three wide layers from 8.8 to 9.8.
 - Where a layer's time goes, critical path of cores 0 and 5, 2,048 rows: the experts' passes 770 us, fetching and adding their results
