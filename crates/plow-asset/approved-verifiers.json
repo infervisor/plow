@@ -168,6 +168,13 @@
       "toolchain": "leanprover/lean4:v4.15.0",
       "commit": "combined/canary-voxcpm2-leher",
       "note": "speech_fusion.v1 DecSelfAttnSite FP8 outMinBytes per-head scales (4*B*QH) and explicit hstats hypothesis on bf16_fused_ln_gemm_eq / bf16_fused_ln_site_eq"
+    },
+    {
+      "sha256": "6751b3f2f0de42af0264c8982e2234943307801ce756777969b1bf5bfd5145a5",
+      "lean_sources_sha256": "d3e8829e0eaf3fddbdc18e4ebb10b242a240e62049409266baf1e7f58628be59",
+      "toolchain": "leanprover/lean4:v4.15.0",
+      "commit": "trainium/gemma26b-fp8",
+      "note": "Plow.Rewrite rules norm-pair-add-fuse (FusedNormPairAdd) and rmsnorm-proportional-rope-fuse (FusedNormProportionalRope), each proved equal to the ops it replaces; user-approved 2027-01-02"
     }
   ]
 }
