@@ -565,6 +565,11 @@ impl ServeEngine {
                 e.observe_buckets(Arc::clone(buckets));
                 false
             }
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => {
+                e.observe_buckets(buckets);
+                false
+            }
             #[allow(unreachable_patterns)]
             _ => {
                 let _ = buckets;

@@ -733,6 +733,211 @@ impl Drop for Program {
     }
 }
 
+/// A libnrt for tests: tensors are host memory, and a launch is a call of the test's [`fake::Run`].
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// A test with a fake libnrt has the process's connection for itself.
+    pub static ALONE: Mutex<()> = Mutex::new(());
+
+    /// What the executable with this text does to the tensors bound to it.
+    pub type Run = fn(&str, &Bindings);
+
+    /// The queued launches so far, by the text of their executable.
+    pub static RAN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static RUN: Mutex<Run> = Mutex::new(|_, _| ());
+
+    struct Memory {
+        data: *mut u8,
+        bytes: usize,
+        _own: Option<Box<[u32]>>,
+    }
+
+    #[derive(Default)]
+    pub struct Bindings(HashMap<String, (*mut u8, usize)>);
+
+    impl Bindings {
+        pub fn read(&self, name: &str) -> Option<Vec<u32>> {
+            let (data, bytes) = *self.0.get(name)?;
+            // SAFETY: tensors are allocated as words, and a test launches from one thread.
+            let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), bytes / 4) };
+            Some(words.to_vec())
+        }
+
+        pub fn write(&self, name: &str, words: &[u32]) {
+            let (data, bytes) = self.0[name];
+            assert_eq!(bytes, words.len() * 4);
+            // SAFETY: as in `read`, and it has this many.
+            unsafe { data.cast::<u32>().copy_from(words.as_ptr(), words.len()) };
+        }
+    }
+
+    pub fn open(run: Run) -> Arc<Nrt> {
+        *RUN.lock() = run;
+        RAN.lock().clear();
+        let api = Api {
+            nrt_get_visible_vnc_count: count,
+            nrt_load: load,
+            nrt_unload: unload,
+            nrt_execute: execute,
+            nrta_execute_schedule: schedule,
+            nrta_is_completed: completed,
+            nrt_allocate_tensor_set: new_set,
+            nrt_destroy_tensor_set: drop_set,
+            nrt_add_tensor_to_tensor_set: add,
+            nrt_tensor_allocate: allocate,
+            nrt_tensor_allocate_slice: slice,
+            nrt_tensor_free: free,
+            nrt_tensor_memset: fill,
+            nrt_tensor_read: read,
+            nrt_tensor_write: write,
+            nrta_tensor_read: read_queued,
+            ..Api::fake()
+        };
+        Nrt::shared(|| Ok(api)).unwrap()
+    }
+
+    unsafe fn give<T>(to: *mut *mut c_void, value: T) -> i32 {
+        *to = Box::into_raw(Box::new(value)).cast();
+        0
+    }
+    unsafe extern "C" fn count(cores: *mut u32) -> i32 {
+        *cores = 8;
+        0
+    }
+    unsafe extern "C" fn load(
+        neff: *const c_void,
+        bytes: usize,
+        _: i32,
+        _: i32,
+        to: *mut *mut c_void,
+    ) -> i32 {
+        let text = std::slice::from_raw_parts(neff.cast::<u8>(), bytes);
+        give(to, String::from_utf8(text.to_vec()).unwrap())
+    }
+    unsafe extern "C" fn unload(program: *mut c_void) -> i32 {
+        drop(Box::from_raw(program.cast::<String>()));
+        0
+    }
+    unsafe extern "C" fn execute(
+        program: *mut c_void,
+        inputs: *const c_void,
+        outputs: *mut c_void,
+    ) -> i32 {
+        let (inputs, outputs) = (
+            &*inputs.cast::<Bindings>(),
+            &*outputs.cast::<Bindings>().cast_const(),
+        );
+        let all = inputs.0.iter().chain(&outputs.0);
+        let all = all.map(|(name, memory)| (name.clone(), *memory)).collect();
+        let run = *RUN.lock();
+        run(&*program.cast::<String>(), &Bindings(all));
+        0
+    }
+    unsafe extern "C" fn schedule(
+        program: *mut c_void,
+        inputs: *const c_void,
+        outputs: *mut c_void,
+        _: i32,
+        status: *mut i32,
+        _: *mut u64,
+    ) -> i32 {
+        RAN.lock().push((*program.cast::<String>()).clone());
+        *status = execute(program, inputs, outputs);
+        0
+    }
+    unsafe extern "C" fn completed(_: u64, done: *mut bool) -> i32 {
+        *done = true;
+        0
+    }
+    unsafe extern "C" fn new_set(to: *mut *mut c_void) -> i32 {
+        give(to, Bindings::default())
+    }
+    unsafe extern "C" fn drop_set(set: *mut *mut c_void) {
+        drop(Box::from_raw((*set).cast::<Bindings>()));
+    }
+    unsafe extern "C" fn add(set: *mut c_void, name: *const c_char, tensor: *mut c_void) -> i32 {
+        let name = std::ffi::CStr::from_ptr(name).to_str().unwrap();
+        let memory = &*tensor.cast::<Memory>();
+        let set = &mut *set.cast::<Bindings>();
+        set.0.insert(name.into(), (memory.data, memory.bytes));
+        0
+    }
+    unsafe extern "C" fn allocate(
+        _: i32,
+        _: i32,
+        bytes: usize,
+        _: *const c_char,
+        to: *mut *mut c_void,
+    ) -> i32 {
+        let mut own = vec![0u32; bytes.div_ceil(4)];
+        let data = own.as_mut_ptr().cast();
+        give(
+            to,
+            Memory {
+                data,
+                bytes,
+                _own: Some(own.into()),
+            },
+        )
+    }
+    unsafe extern "C" fn slice(
+        whole: *const c_void,
+        offset: usize,
+        bytes: usize,
+        _: *const c_char,
+        to: *mut *mut c_void,
+    ) -> i32 {
+        let data = (*whole.cast::<Memory>()).data.add(offset);
+        let _own = None;
+        give(to, Memory { data, bytes, _own })
+    }
+    unsafe extern "C" fn free(tensor: *mut *mut c_void) {
+        drop(Box::from_raw((*tensor).cast::<Memory>()));
+    }
+    unsafe extern "C" fn fill(tensor: *mut c_void, at: u64, value: i32, bytes: usize) -> i32 {
+        let data = (*tensor.cast::<Memory>()).data.add(at as usize);
+        data.write_bytes(value as u8, bytes);
+        0
+    }
+    unsafe extern "C" fn read(
+        tensor: *const c_void,
+        to: *mut c_void,
+        at: usize,
+        bytes: usize,
+    ) -> i32 {
+        let data = (*tensor.cast::<Memory>()).data.add(at);
+        data.copy_to(to.cast(), bytes);
+        0
+    }
+    unsafe extern "C" fn write(
+        tensor: *mut c_void,
+        from: *const c_void,
+        at: usize,
+        bytes: usize,
+    ) -> i32 {
+        let data = (*tensor.cast::<Memory>()).data.add(at);
+        data.copy_from(from.cast(), bytes);
+        0
+    }
+    unsafe extern "C" fn read_queued(
+        to: *mut c_void,
+        tensor: *mut c_void,
+        at: u64,
+        bytes: u64,
+        _: i32,
+        _: i32,
+        status: *mut i32,
+        _: *mut u64,
+    ) -> i32 {
+        *status = read(tensor, to, at as usize, bytes as usize);
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,9 +952,6 @@ mod tests {
         }
     }
 
-    /// A test with a fake libnrt has the process's connection for itself.
-    static FAKE: Mutex<()> = Mutex::new(());
-
     #[test]
     fn a_process_opens_the_runtime_once_and_its_last_user_closes_it() {
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -763,7 +965,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
             CLOSES.fetch_add(1, Relaxed);
         }
-        let _alone = FAKE.lock();
+        let _alone = fake::ALONE.lock();
         let open = || {
             Nrt::shared(|| {
                 Ok(Api {
@@ -822,7 +1024,7 @@ mod tests {
             *done = true;
             0
         }
-        let _alone = FAKE.lock();
+        let _alone = fake::ALONE.lock();
         for (nrta_is_completed, kept) in [(lost as _, 2), (done as _, 1)] {
             let api = Api {
                 nrta_is_completed,

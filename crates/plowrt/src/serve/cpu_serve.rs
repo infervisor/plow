@@ -108,6 +108,8 @@ pub trait SlotEngine: Send {
     fn stepped_rows(&self) -> Option<usize> {
         None
     }
+    /// Count its prefill runs in `buckets`, if it picks their width itself.
+    fn observe_buckets(&mut self, _buckets: &Arc<crate::obs::bucket::BucketDemand>) {}
     /// Steps since the last call that needed more than their program has, and ran again.
     fn take_reruns(&mut self) -> u64 {
         0
@@ -392,6 +394,10 @@ impl CpuServe {
 
     pub fn engine(&self) -> &dyn SlotEngine {
         &*self.eng
+    }
+
+    pub fn observe_buckets(&mut self, buckets: &Arc<crate::obs::bucket::BucketDemand>) {
+        self.eng.observe_buckets(buckets);
     }
 
     fn check_slot(&self, slot: usize) -> Result<()> {
