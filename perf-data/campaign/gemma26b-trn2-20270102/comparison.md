@@ -123,13 +123,26 @@ single-request row:
   requests, for prompts of 1,238 and 1,848 tokens. Before the engine pointed unused tiles at the run's own slot there were 11 and
   9 different answers. Prompts that share a run still change each other's rounding.
 - The same greedy request can get another answer alone than among 32: "4, 7" alone and "4,7" in 63 of 64 tries together. The
-  one-row decode is another program, and prompts that share a prefill run round differently. To be measured again with the
-  BF16 prefill.
+  one-row decode is another program, and prompts that share a prefill run round differently. With the BF16 prefill below, three
+  short prompts gave the same answer alone and in 64 of 64 tries together.
 - A run holds up decoding for its whole length, which is the 47.8 ms between tokens.
 - This packet only returns the most likely token: a request with a temperature above zero, or with none where the checkpoint's
   default is above zero, gets a 400. A packet whose heads sample (`docs/bringup/isa/trn2.md`) was checked over HTTP: 2,400 draws
   at temperature 0.5 follow the squared frequencies of 2,400 at 1.0, `top_k` 1 equals temperature 0, `top_k` and `top_p` are
   never crossed, and a seeded request repeats. The head costs 0.07 to 0.09 ms per step. Nothing is reused between requests.
+
+The same with the BF16 prefill packet (51.2 ms per run), the more accurate one and the one meant for serving:
+
+| Case | Prompt tokens | First token ms, p50 / max | Between tokens ms, p50 / p90 |
+|---|---|---|---|
+| 1 request at a time | 950 | 109 / 109 | 4.0 / 6.2 |
+| 1 request at a time | 5,950 | 613 / 614 | 3.9 / 6.3 |
+| 1 request at a time | 11,950 | 1,220 / 1,220 | 4.0 / 6.3 |
+| 1 request, 200 tokens | 22 | 53 | 3.9 / 4.1 |
+| 32 at once, 200 tokens each | 23 to 24 | 342 / 622 | 20.9 / 24.1 |
+| 8 at once | 5,950 | 3,143 / 5,004 | 53.0 / 60.5 |
+
+Two prompts of 1,238 and 1,848 tokens gave one answer in 20 tries behind other requests, but not the answer they give alone.
 
 ### Conversations, before prefix reuse
 
@@ -144,6 +157,12 @@ tokens, 6 turns on average, about 40 tokens out, temperature 0. One chip, `f2` d
 | 0.25 | 0.92 | 688 / 2,701 | 3.9 / 64 | 39% | 0 |
 
 32, 51 and 87 requests were measured, so the p99 is close to the worst one. Not run on the H100 yet.
+
+With the BF16 prefill packet the first token takes 662 ms at p50 at 0.08 conversations per second (32 requests, 41% good). At
+0.25 three of four runs ended in `NRT_EXEC_OOB` (see Prefill above); the one that finished had 939 ms and 17% good over 84
+requests. The load asks for a fixed number of output tokens, so the model goes on after its end and sometimes repeats itself.
+The same conversations with the replies written down and sent again, one at a time, did not stop the chip: 168 of 168 passed.
+That does not show that no place overflowed, since an overflow can also read a wrong row without an error.
 
 ### How full plowrt keeps the chip
 
@@ -160,6 +179,8 @@ tokens, 6 turns on average, about 40 tokens out, temperature 0. One chip, `f2` d
   always queued before the last one ends. The host queues a prefill run in 2 to 3 ms while the chip works.
 - The p95 is not idle time. When a run ends a prompt the host waits for it (109 ms in one call) before it sends out the decode
   step that finished earlier. The following tick is short by the same amount.
+- Since then a finished decode step is sent out before the wait for a prompt's first token (`0b946bf5e`). Between tokens while
+  prompts arrive, p50 / p90 / p95: 64.7 / 66.5 / 67.1 ms with the FP8 packet, 71.2 / 72.6 / 73.2 with the BF16 one.
 - What is left to gain is less work, not less waiting: decode rows that ride in the prefill run instead of their own 20 ms step,
   prompts that reuse a cached prefix, and speculative decoding. The H100 recipe has all three.
 
