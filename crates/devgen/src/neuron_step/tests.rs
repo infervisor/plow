@@ -4,6 +4,7 @@ use plow_asset::neuron_packet::{Kind, Limit, Place, PlacedTensor, Role};
 use plow_asset::step_plan::Span;
 
 use super::*;
+use crate::checkpoint::TensorReader;
 
 fn config(change: impl FnOnce(&mut Value)) -> Value {
     let layer_types: Vec<_> = (1..=30)
@@ -273,7 +274,7 @@ fn a_limited_program_is_followed_by_the_exact_one() {
 /// a limit returns no count, and nobody would see one that it has no slot for.
 #[test]
 fn a_program_without_a_limit_has_a_slot_for_every_expert_of_any_batch() {
-    for rows in [4, 8, 12, 16, 20, 24, 28, 32] {
+    for rows in [4, 8, 12, 16, 32] {
         let (_, chip) = chip(rows, 2048);
         let most = (8 * rows).min(chip.shape.experts);
         for slots in ExpertSlots::of(&chip) {
@@ -390,7 +391,7 @@ fn what_the_step_does_not_cover_is_refused() {
     };
     let set = |key: &str, value: Value| config(|c| c[key] = value);
     let one = || spec(&[1], 2048);
-    for rows in [0, 2, 6, 64] {
+    for rows in [0, 2, 6, 20, 24, 28, 64] {
         refuse(config(|_| ()), spec(&[rows], 2048));
     }
     for context in [0, 2000, 2048 + 128, 32768] {
@@ -400,8 +401,123 @@ fn what_the_step_does_not_cover_is_refused() {
     refuse(set("num_key_value_heads", 4.into()), one());
     refuse(set("moe_intermediate_size", 512.into()), one());
     refuse(set("vocab_size", 262208.into()), one());
+    refuse(set("num_experts", 32.into()), one());
+    let rope =
+        |kind: &str, key: &str, value: Value| config(|c| c["rope_parameters"][kind][key] = value);
+    refuse(rope("full_attention", "rope_type", "default".into()), one());
+    refuse(
+        rope("sliding_attention", "partial_rotary_factor", 0.5.into()),
+        one(),
+    );
     assert!(lower(IsaLevel::Trn3, &config(|_| ()), sites(), &one()).is_err());
     assert!(lower(IsaLevel::Sm120a, &config(|_| ()), sites(), &one()).is_err());
+}
+
+/// A checkpoint of these tensors, all their bytes `fill`.
+struct Shard(std::path::PathBuf);
+
+impl Shard {
+    fn new(name: &str, tensors: &[(&str, &str, &[usize])], fill: &[u8], metadata: Value) -> Shard {
+        let dir = format!("plow-neuron-step-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header = serde_json::json!({ "__metadata__": metadata });
+        let mut end = 0;
+        for (name, dtype, shape) in tensors {
+            let bytes = shape.iter().product::<usize>() * if *dtype == "BF16" { 2 } else { 1 };
+            header[*name] = serde_json::json!({
+                "dtype": dtype, "shape": shape, "data_offsets": [end, end + bytes]
+            });
+            end += bytes;
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let data = fill.iter().copied().cycle();
+        let data = data.take(if fill.is_empty() { 0 } else { end });
+        let length = (header.len() as u64).to_le_bytes();
+        let file: Vec<u8> = length.into_iter().chain(header).chain(data).collect();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        Shard(dir)
+    }
+
+    fn packed<T>(&self, pack: impl Fn(&weights::Packer) -> Result<T, String>) -> Result<T, String> {
+        let (_, chip) = chip(1, 2048);
+        pack(&weights::Packer {
+            checkpoint: &TensorReader::open(&self.0).unwrap(),
+            chip: &chip,
+            prefix: "",
+            layers: 1,
+            halved: weights::halved(),
+        })
+    }
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const ONE: [u8; 2] = [0x80, 0x3f];
+
+#[test]
+fn a_weight_of_another_shape_is_refused() {
+    let router = |shape: &[usize]| {
+        let tensor = ("layers.0.router.proj.weight", "BF16", shape);
+        Shard::new("shape", &[tensor], &ONE, Value::Null).packed(|p| p.router(&mut vec![]))
+    };
+    router(&[128, 2816]).unwrap();
+    assert!(router(&[2816, 128])
+        .unwrap_err()
+        .contains("not [128, 2816]"));
+}
+
+#[test]
+fn a_constant_that_no_program_can_use_is_refused() {
+    let scale = |values: &[u8]| {
+        let tensor = ("layer_scalar", "BF16", &[1][..]);
+        let mut pack = Packing::default();
+        pack.over_square("layer_scalar", 1.0);
+        Shard::new("scale", &[tensor], values, Value::Null).packed(|p| p.constants(&pack))
+    };
+    scale(&ONE).unwrap();
+    assert!(scale(&[0, 0]).unwrap_err().contains("not a scale"));
+    assert!(scale(&[0x80, 0xbf]).unwrap_err().contains("not a scale"));
+    // More values than the matrix has rows.
+    let gain = |n: usize| {
+        let (_, chip) = chip(1, 2048);
+        let mut pack = Packing::default();
+        pack.features("norm.weight", &chip.whole(2816), 1.0);
+        let tensor = ("norm.weight", "BF16", &[n][..]);
+        Shard::new("gain", &[tensor], &ONE, Value::Null).packed(|p| p.constants(&pack))
+    };
+    gain(2816).unwrap();
+    assert!(gain(2817).unwrap_err().contains("2817 values, not 2816"));
+}
+
+/// Old executables and an old packet would load beside new weights of the same size.
+#[test]
+fn an_emission_that_fails_leaves_nothing_that_loads() {
+    let step = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec(&[1], 2048)).unwrap();
+    let out = Shard::new("out", &[], &[], Value::Null);
+    let old = |file: &str| out.0.join(file);
+    let neff = step.packet.programs[0].stages[0].neff.as_str();
+    let fails = |tensors: &[(&str, &str, &[usize])], fill: &[u8], metadata: Value| {
+        for file in ["packet.json", neff] {
+            std::fs::write(old(file), "old").unwrap();
+        }
+        step.write(&Shard::new("in", tensors, fill, metadata).0, &out.0)
+            .unwrap_err()
+    };
+    let norm: (&str, &str, &[usize]) = ("model.language_model.norm.weight", "BF16", &[2816]);
+    assert!(fails(&[norm], &ONE, Value::Null).contains("checkpoint has no"));
+    assert!(!old("packet.json").exists() && !old(neff).exists());
+    // Checkpoints it does not cover touch nothing.
+    let head: (&str, &str, &[usize]) = ("lm_head.weight", "BF16", &[2, 2]);
+    assert!(fails(&[norm, head], &ONE, Value::Null).contains("a tied head only"));
+    let hollow = serde_json::json!({"plow.header_only": "1"});
+    assert!(fails(&[norm], &[], hollow).contains("no tensor data"));
+    assert!(old("packet.json").exists() && old(neff).exists());
 }
 
 #[test]

@@ -149,9 +149,10 @@ impl Chip {
             cfg.ple == 0 && cfg.kv_shared == 0 && cfg.mlp_act == 0,
             "per-layer inputs, shared caches or another activation",
         )?;
+        // A core loads the open global blocks of its rows, a fourth of all, at once or in fours.
         need(
-            rows == 1 || (rows % GROUP == 0 && (GROUP..=MAX_ROWS).contains(&rows)),
-            "a row count other than 1 or a multiple of 4 up to 32",
+            [1, 4, 8, 12, 16, MAX_ROWS].contains(&rows),
+            "a row count other than 1, 4, 8, 12, 16 or 32",
         )?;
         need(
             (1..=MAX_CONTEXT).contains(&context) && context % (BLOCK * map.cores_per_half) == 0,
@@ -182,7 +183,7 @@ impl Chip {
             "this expert width",
         )?;
         need(
-            cfg.n_exp <= PARTITIONS && cfg.top_k == 8,
+            cfg.n_exp == PARTITIONS && cfg.top_k == 8,
             "this expert count or top k",
         )?;
         need(cfg.vocab % (cores * CHUNK) == 0, "this vocabulary")?;
@@ -728,6 +729,16 @@ pub fn lower(
     spec: &StepSpec,
 ) -> Result<NeuronStep, String> {
     let cfg = config::gemma4(config)?;
+    let rope = |kind: &str, key: &str| {
+        let text = config.get("text_config").unwrap_or(config);
+        text["rope_parameters"][kind][key].clone()
+    };
+    // The tables divide the exponent by the width of a head, also where only a part of it rotates.
+    let whole = |kind| rope(kind, "partial_rotary_factor").as_f64().unwrap_or(1.0) == 1.0;
+    let (sliding, full) = ("sliding_attention", "full_attention");
+    if !whole(sliding) || !whole(full) && rope(full, "rope_type") != "proportional" {
+        return Err("the decode step does not cover this rotary embedding".into());
+    }
     let ascending = spec.rows.windows(2).all(|w| w[0] < w[1]);
     let Some(&widest) = spec.rows.last().filter(|_| ascending) else {
         return Err(format!("not ascending rungs: {:?}", spec.rows));

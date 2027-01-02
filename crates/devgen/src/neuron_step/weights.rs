@@ -5,9 +5,8 @@ use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use hwspec::aws::isa::{Dtype, PARTITIONS};
+use hwspec::aws::isa::PARTITIONS;
 use plow_asset::step_plan::{Columns, LayerExperts, Tiles};
-use plow_asset::tile_program::bytes_of;
 
 use super::{Chip, CHUNK};
 use crate::checkpoint::TensorReader;
@@ -57,6 +56,12 @@ pub(super) struct Packing {
     blocks: Vec<Block>,
     pub(super) columns: u32,
     pub(super) tiles: u32,
+}
+
+/// Features of the whole matrix.
+fn extent(split: &Split) -> u32 {
+    let ends = split.iter().flatten().map(|(at, n)| at + n);
+    ends.max().unwrap_or(0)
 }
 
 fn tiles_of(runs: &[(u32, u32)]) -> u32 {
@@ -192,15 +197,22 @@ impl Packer<'_> {
         }
     }
 
-    fn bytes(&self, name: &str, dtype: &str, bytes: u64) -> Packed<Vec<u8>> {
+    fn bytes(&self, name: &str, dtype: &str, shape: &[usize]) -> Packed<Vec<u8>> {
+        self.of_shape(name, shape)?;
         let (got, data) = self.checkpoint.read(name)?;
-        if got != dtype || data.len() as u64 != bytes {
-            let n = data.len();
-            return Err(format!(
-                "{name}: {n} bytes of {got}, not {bytes} of {dtype}"
-            ));
+        if got != dtype {
+            return Err(format!("{name}: {got}, not {dtype}"));
         }
         Ok(data)
+    }
+
+    /// A transposed matrix has as many bytes.
+    fn of_shape(&self, name: &str, shape: &[usize]) -> Packed<()> {
+        let (got, want) = (self.checkpoint.shape(name)?, shape.iter());
+        if got != want.map(|n| *n as u64).collect::<Vec<_>>() {
+            return Err(format!("{name}: {got:?}, not {shape:?}"));
+        }
+        Ok(())
     }
 
     /// `constants [128, columns]` of every core.
@@ -214,10 +226,20 @@ impl Packer<'_> {
                 values.get(i as usize).copied().ok_or_else(missing)
             };
             let one = value(0)?;
-            if !matches!(c.fill, Fill::Features { .. } | Fill::Repeated)
-                && values.iter().any(|v| *v != one)
-            {
-                return Err(format!("{} differs between features", c.tensor));
+            let features = match &c.fill {
+                Fill::Features { split, .. } => extent(split),
+                Fill::Repeated => c.at.n,
+                Fill::Uniform | Fill::OverSquare(_) if values.iter().any(|v| *v != one) => {
+                    return Err(format!("{} differs between features", c.tensor));
+                }
+                Fill::OverSquare(_) if one.is_nan() || one <= 0.0 => {
+                    return Err(format!("{}: {one} is not a scale", c.tensor));
+                }
+                _ => values.len() as u32,
+            };
+            if values.len() != features as usize {
+                let n = values.len();
+                return Err(format!("{}: {n} values, not {features}", c.tensor));
             }
             for (core, tensor) in out.iter_mut().enumerate() {
                 let at = |p: u32, column: u32| (p as usize) * wide + (c.at.at + column) as usize;
@@ -248,15 +270,8 @@ impl Packer<'_> {
         let wide = pack.tiles as usize * tile;
         let mut out = vec![vec![0u8; tile * wide]; self.chip.cores as usize];
         for b in &pack.blocks {
-            let (dtype, codes) = self.checkpoint.read(&b.weight)?;
-            let extent = |split: &Split| split.iter().flatten().map(|(at, n)| at + n).max();
-            let (rows, cols) = (
-                extent(&b.outputs).unwrap_or(0),
-                extent(&b.inputs).unwrap_or(0),
-            );
-            if dtype != "F8_E4M3" || codes.len() != rows as usize * cols as usize {
-                return Err(format!("{}: not {rows} x {cols} of FP8", b.weight));
-            }
+            let (rows, cols) = (extent(&b.outputs), extent(&b.inputs));
+            let codes = self.bytes(&b.weight, "F8_E4M3", &[rows as usize, cols as usize])?;
             std::thread::scope(|s| {
                 for (core, tensor) in out.iter_mut().enumerate() {
                     let (codes, halved) = (&codes, &self.halved);
@@ -287,7 +302,7 @@ impl Packer<'_> {
         let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
         for l in 0..self.layers {
             let name = self.layer(l, "router.proj.weight");
-            let w = self.bytes(&name, "BF16", (e * k * p * 2) as u64)?;
+            let w = self.bytes(&name, "BF16", &[e, k * p])?;
             let mut packed = Vec::with_capacity(w.len());
             for part in 0..p {
                 for tile in 0..k {
@@ -308,6 +323,7 @@ impl Packer<'_> {
         let (k, p, ids) = (s.hidden as usize, PARTITIONS as usize, CHUNK as usize);
         let row = k * p * 2;
         let name = format!("{}embed_tokens.weight", self.prefix);
+        self.of_shape(&name, &self.vocabulary())?;
         for c in 0..s.vocab_chunks {
             let first = ((core * s.vocab_chunks + c) as usize) * ids * row;
             let (dtype, w) = self
@@ -347,9 +363,9 @@ impl Packer<'_> {
         let first = stack as usize * w;
         for l in layers {
             let gate_up = self.layer(l, "experts.gate_up_proj");
-            let gate_up = self.bytes(&gate_up, "F8_E4M3", (e * 2 * inner * h) as u64)?;
+            let gate_up = self.bytes(&gate_up, "F8_E4M3", &[e, 2 * inner, h])?;
             let down = self.layer(l, "experts.down_proj");
-            let down = self.bytes(&down, "F8_E4M3", (e * h * inner) as u64)?;
+            let down = self.bytes(&down, "F8_E4M3", &[e, h, inner])?;
             let mut packed = vec![0u8; 2 * w * h];
             for x in 0..e {
                 let of = &gate_up[x * 2 * inner * h..][..2 * inner * h];
@@ -422,11 +438,15 @@ impl Packer<'_> {
     }
 
     pub(super) fn embedding(&self, out: &mut dyn Write) -> Packed<()> {
-        let s = &self.chip.shape;
-        let ids = u64::from(s.vocab_chunks * CHUNK * self.chip.cores);
         let name = format!("{}embed_tokens.weight", self.prefix);
-        let bytes = ids * u64::from(s.hidden * PARTITIONS) * bytes_of(Dtype::Bf16);
-        write(out, &self.bytes(&name, "BF16", bytes)?)
+        write(out, &self.bytes(&name, "BF16", &self.vocabulary())?)
+    }
+
+    /// Shape of the embedding, which is the head too.
+    fn vocabulary(&self) -> [usize; 2] {
+        let s = &self.chip.shape;
+        let ids = s.vocab_chunks * CHUNK * self.chip.cores;
+        [ids as usize, (s.hidden * PARTITIONS) as usize]
     }
 }
 

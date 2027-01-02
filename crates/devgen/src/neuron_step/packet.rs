@@ -701,8 +701,31 @@ impl NeuronStep {
         format!("{}.plan.json", plan.name)
     }
 
-    /// Write the plans, `packet.json` and every file it names except the executables.
+    /// Write the plans, `packet.json` and every file it names except the executables. Those and the packet of an
+    /// earlier emission go first: beside new weights of the same size they would load.
     pub fn write(&self, checkpoint: &Path, dir: &Path) -> Result<(), String> {
+        let weights = TensorReader::open(checkpoint)?;
+        if let Some(head) = ["lm_head.weight", "model.lm_head.weight"]
+            .into_iter()
+            .find(|name| weights.has_tensor(name))
+        {
+            return Err(format!("{head}: the decode step covers a tied head only"));
+        }
+        if crate::checkpoint::header_only_dir(checkpoint) {
+            return Err(format!("{}: no tensor data", checkpoint.display()));
+        }
+        let stages = self.packet.programs.iter().flat_map(|p| &p.stages);
+        for stale in ["packet.json"]
+            .into_iter()
+            .chain(stages.flat_map(|s| s.neffs()))
+        {
+            match std::fs::remove_file(dir.join(stale)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{stale}: {e}"));
+                }
+                _ => {}
+            }
+        }
         let json = |name: String, value: serde_json::Result<Vec<u8>>| {
             let path = dir.join(name);
             let value = value.map_err(|e| format!("{}: {e}", path.display()))?;
@@ -716,7 +739,7 @@ impl NeuronStep {
             expect: self.file_bytes(),
         };
         self.write_tables(&files)?;
-        self.write_weights(checkpoint, &files)?;
+        self.write_weights(&weights, &files)?;
         json(
             "packet.json".into(),
             serde_json::to_vec_pretty(&self.packet),
@@ -828,10 +851,9 @@ impl NeuronStep {
         Ok(())
     }
 
-    fn write_weights(&self, checkpoint: &Path, files: &Files) -> Result<(), String> {
-        let checkpoint = TensorReader::open(checkpoint)?;
+    fn write_weights(&self, checkpoint: &TensorReader, files: &Files) -> Result<(), String> {
         let packer = Packer {
-            checkpoint: &checkpoint,
+            checkpoint,
             chip: &self.rungs[0],
             prefix: &self.cfg.prefix,
             layers: self.cfg.layers,
