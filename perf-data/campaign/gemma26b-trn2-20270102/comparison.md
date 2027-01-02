@@ -62,9 +62,19 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
 - Prompts that share a run change each other's rounding, and so their later tokens: 28 of 32 differ at some point within 97.
   An expert runs in FP8 or BF16 depending on how many rows of the whole run chose it. It does not cost accuracy: over 3,962
   rows the final hidden state is 0.105 from FP32 alone and 0.107 packed (median relative error), and no row lost an expert.
-- **Not ready for production: its accuracy is checked only on the 32 prompts its expert scales were fitted to.** On new text
-  they clip. In one Chinese article, layer 29, the worst 1% of rows are 62% off FP32. A check on other texts is under way. The
-  decode programs fit no scales.
+- **It fails the accuracy gate: about 10 points below decode.** Next-token agreement with FP32 over all 26,131 rows of the 32
+  prompts:
+
+  | | all rows | rows where FP32 leads by more than 2 logits |
+  |---|---|---|
+  | FP32 model with BF16 activations | 87.2% | 96.8% |
+  | plowc's 32-row decode, same tokens fed | 86.7% | 96.5% |
+  | this prefill, one prompt alone | 77.1% | 91.5% |
+  | this prefill, packed | 76.9% | 91.5% |
+
+  The H100 recipe may lose at most 1.5 points at its gate, with FP8 activations scaled per token. This kernel uses fixed scales
+  fitted to these prompts, and on other text they clip too. Whether the scales explain the whole gap is being tested. Until
+  then the times here are those of a kernel that must change.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
@@ -85,7 +95,8 @@ single-request row:
 | 32 at once, 200 tokens each | 23 to 24 | 309 / 570 | 20.8 / 24.7 |
 | 8 at once | 5,950 | 2,733 / 4,347 | 6.7 / 47.8 |
 
-- A fact placed in the middle of the text was answered right in 20 of 20 long prompts.
+- A fact placed in the middle of the text was answered right in 20 of 20 long prompts. That shows the path works, not that
+  its quality is right: see the accuracy gate above.
 - First-token time is the number of 512-token runs times 44.8 ms. The H100 takes 76.2 ms for 4,096 tokens in one run, 18.6 us
   per token against 87.5 here, so the gap at long prompts is 4.7x and not the 2.3x of a 512-token run.
 - A run holds up decoding for its whole length, which is the 47.8 ms between tokens.
