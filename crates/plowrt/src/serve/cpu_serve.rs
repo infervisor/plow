@@ -38,12 +38,21 @@ pub enum SlotStep {
 #[derive(Debug, PartialEq)]
 pub enum First {
     Token(u32),
-    /// These blocks of it were computed wrongly, for want of room in the runs they shared. The prompt has to
-    /// start over, with each of them in a run of its own unless the engine [`SlotEngine::has_room`].
-    Dropped(Vec<u32>),
+    /// Blocks of it were computed wrongly, for want of room in the runs they shared. The prompt has to start over.
+    Dropped(Dropped),
     /// Its values became NaN. In a prefill that spreads to every prompt of a run, so another one of them may
     /// have caused it.
     NotFinite,
+}
+
+/// How a prompt starts over on an engine without [`SlotEngine::has_room`].
+#[derive(Debug, Default, PartialEq)]
+pub struct Dropped {
+    /// The blocks that take a run of their own.
+    pub lone: Vec<u32>,
+    /// What it had in widest launches that dropped some of it: blocks for launches of at most
+    /// [`SlotEngine::narrower_blocks`].
+    pub narrow: Vec<u32>,
 }
 
 /// In place of a token: the model's values for the row became NaN. That does not reach the other rows of a
@@ -145,6 +154,10 @@ pub trait SlotEngine: Send {
     fn take_reruns(&mut self) -> u64 {
         0
     }
+    /// Its widest launches since the last call that dropped rows.
+    fn take_refused(&mut self) -> u64 {
+        0
+    }
     /// How many copies of a slot's caches it can keep beside them.
     fn places(&self) -> usize {
         0
@@ -178,6 +191,10 @@ pub trait SlotEngine: Send {
     /// Its widest launch never gives [`First::Dropped`], and a prompt that starts over goes there.
     fn has_room(&self) -> bool {
         false
+    }
+    /// The blocks of its next narrower launch.
+    fn narrower_blocks(&self) -> u32 {
+        u32::MAX
     }
     /// [`CpuEngine::prefill_packed`].
     fn prefill_packed(&mut self, _members: &[PackMember<'_>]) -> Result<Vec<u32>> {
@@ -309,8 +326,9 @@ pub struct CpuServe {
     short_last: bool,
     /// For the token after a prompt's first, by slot.
     second_draw: Vec<Draw>,
-    /// By slot, the blocks of its prompt that were [`First::Dropped`]. They may not share a run, unless the
+    /// By slot, [`Dropped::narrow`] and [`Dropped::lone`] of its prompt. Lone blocks may not share a run, unless the
     /// engine has room for any.
+    narrow: Vec<Vec<u32>>,
     lone: Vec<Vec<u32>>,
     has_room: bool,
     store: Option<PrefixStore>,
@@ -436,6 +454,7 @@ impl CpuServe {
             ending: Vec::with_capacity(batch),
             short_last: false,
             second_draw: vec![Draw::GREEDY; batch],
+            narrow: vec![Vec::new(); batch],
             lone: vec![Vec::new(); batch],
             has_room,
             store,
@@ -628,22 +647,36 @@ impl CpuServe {
     fn stop(&self, slot: usize, rows: u32) -> u32 {
         let store = self.store.as_ref();
         let at = store.and_then(|s| s.stop(slot, self.pf_pos[slot], rows));
-        at.unwrap_or(rows)
+        let (at, narrow) = (at.unwrap_or(rows), &self.narrow[slot]);
+        let Some(block) = self.block.filter(|_| !narrow.is_empty()) else {
+            return at;
+        };
+        // So the blocks beside them stay in the runs that had room.
+        let first = self.pf_pos[slot] / block;
+        let other = |b: &u32| narrow.contains(b) != narrow.contains(&first);
+        let edge = (first..at.div_ceil(block)).find(other);
+        edge.map_or(at, |b| b * block)
     }
 
-    /// Prefill `slot` again from where it started, now with room for `blocks`. What a queued step samples for
-    /// it is dropped.
-    fn start_over(&mut self, slot: usize, blocks: Vec<u32>) -> Result<()> {
-        let had_room = |b: &&u32| match self.has_room {
-            true => !self.lone[slot].is_empty(),
-            false => self.lone[slot].contains(b),
-        };
-        if let Some(block) = blocks.iter().find(had_room) {
+    fn is_narrow(&self, slot: usize) -> bool {
+        let next = self.block.map(|block| self.pf_pos[slot] / block);
+        next.is_some_and(|b| self.narrow[slot].contains(&b))
+    }
+
+    /// Prefill `slot` again from where it started, now with room for what was `dropped`. What a queued step samples
+    /// for it is dropped.
+    fn start_over(&mut self, slot: usize, dropped: Dropped) -> Result<()> {
+        let (narrow, lone) = (&mut self.narrow[slot], &mut self.lone[slot]);
+        let all_had = self.has_room && !lone.is_empty();
+        let mut had_room = dropped.lone.iter().filter(|b| all_had || lone.contains(b));
+        let mut again = dropped.narrow.iter().filter(|b| narrow.contains(b));
+        if let Some(block) = had_room.next().or_else(|| again.next()) {
             return Err(RuntimeError::Device(format!(
                 "block {block} of the prompt dropped rows in a run with room for it"
             )));
         }
-        self.lone[slot].extend(blocks);
+        narrow.extend(dropped.narrow);
+        lone.extend(dropped.lone);
         let from = self.store.as_mut().and_then(|s| s.reject(slot));
         self.restart(slot, from)
     }
@@ -733,13 +766,17 @@ impl CpuServe {
         ahead.min().unwrap_or(u32::MAX)
     }
 
-    /// The blocks that the next run may take, with `waiting` of them in `slots`. A prompt that starts over gets
-    /// the widest one.
+    /// The blocks that the next run may take, with `waiting` of them in `slots`, the first in line first. A prompt
+    /// that starts over gets the widest one if that has room.
     fn run_blocks(&self, slots: &[usize], waiting: u32) -> u32 {
-        match slots.iter().all(|&s| self.lone[s].is_empty()) {
-            true => self.eng.run_blocks(waiting),
-            false => u32::MAX,
+        if self.has_room && slots.iter().any(|&s| !self.lone[s].is_empty()) {
+            return u32::MAX;
         }
+        let most = match slots.first().is_some_and(|&s| self.is_narrow(s)) {
+            true => self.eng.narrower_blocks(),
+            false => u32::MAX,
+        };
+        most.min(self.eng.run_blocks(waiting))
     }
 
     /// The rows of `slot` that the next run may take.
@@ -973,6 +1010,7 @@ impl CpuServe {
             self.live[slot] = false;
             self.unread.retain(|&s| s != slot);
             self.ending.retain(|e| e.0 != slot);
+            self.narrow[slot].clear();
             self.lone[slot].clear();
             if let Some(store) = &mut self.store {
                 store.release(slot);
@@ -1004,11 +1042,12 @@ impl CpuServe {
             false => widest / block,
         };
         let run = most.min(self.run_blocks(&waiting, blocks));
+        let too_wide = |s: usize| run > self.eng.narrower_blocks() && self.is_narrow(s);
         // Blocks it takes, and the room it leaves.
         let take = |room: u32, s: usize| {
             let together = self.before_lone(s, block);
             let alone = together == 0 || self.alone[s];
-            if alone && room < run {
+            if alone && room < run || too_wide(s) {
                 return (0, room);
             }
             match left(s).div_ceil(block).min(together.max(1)).min(room) {
@@ -1017,7 +1056,7 @@ impl CpuServe {
             }
         };
         let rest = |s: usize| (self.pend[s] - self.pf_pos[s]).div_ceil(block);
-        let shares = |s: usize| !self.alone[s] && self.before_lone(s, block) > 0;
+        let shares = |s: usize| !self.alone[s] && self.before_lone(s, block) > 0 && !too_wide(s);
         let (mut room, mut passed) = (run, Vec::new());
         let first = waiting.first().filter(|&&s| rest(s) > run && shares(s));
         for &s in first.iter().flat_map(|_| &waiting[1..]) {
@@ -1205,6 +1244,10 @@ impl SeqEngine for CpuServe {
         self.eng.take_reruns()
     }
 
+    fn take_refused(&mut self) -> u64 {
+        self.eng.take_refused()
+    }
+
     fn take_lost(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.lost)
     }
@@ -1269,8 +1312,8 @@ impl SeqEngine for CpuServe {
                     self.next_id[slot] = token;
                     tokens.push((slot, Ok(token)));
                 }
-                First::Dropped(blocks) => {
-                    let again = self.start_over(slot, blocks);
+                First::Dropped(dropped) => {
+                    let again = self.start_over(slot, dropped);
                     tokens.extend(again.err().map(|e| (slot, Err(e))));
                 }
             }
@@ -1704,6 +1747,9 @@ pub(crate) mod tests {
         crowded: Vec<(usize, u32)>,
         broken: Vec<(usize, u32)>,
         dropped: Vec<(usize, u32)>,
+        /// Those that drop rows in a run of more than [`NARROW`], and what their prompts had in such runs.
+        refused: Vec<(usize, u32)>,
+        narrow: Vec<(usize, u32)>,
         places: usize,
         copies: Vec<Vec<u32>>,
         /// The tokens behind each slot's caches, and whether a step has moved its rings since.
@@ -1772,8 +1818,15 @@ pub(crate) mod tests {
             });
             let tiles: Vec<_> = tiles.collect();
             let shared = tiles.len() > 1;
-            let drops =
-                |t: &&(usize, u32)| self.broken.contains(t) || shared && self.crowded.contains(t);
+            let wide = tiles.len() > NARROW as usize;
+            let refused = tiles.iter().filter(|t| wide && self.refused.contains(t));
+            let refused: Vec<_> = refused.map(|t| t.0).collect();
+            let narrow = tiles.iter().filter(|t| refused.contains(&t.0));
+            self.narrow.extend(narrow);
+            let drops = |t: &&(usize, u32)| {
+                !self.narrow.contains(t)
+                    && (self.broken.contains(t) || shared && self.crowded.contains(t))
+            };
             self.dropped.extend(tiles.iter().filter(drops));
         }
     }
@@ -1860,6 +1913,9 @@ pub(crate) mod tests {
             self.begin(ch.clen.div_ceil(16), std::iter::once((slot, ends)));
             Ok(())
         }
+        fn narrower_blocks(&self) -> u32 {
+            NARROW
+        }
         fn under_way(&self) -> bool {
             self.left > 0
         }
@@ -1884,15 +1940,16 @@ pub(crate) mod tests {
             self.log.lock().unwrap().push('f');
             let mut firsts = Vec::new();
             for slot in std::mem::take(&mut self.ended) {
-                let of = |t: &&(usize, u32)| t.0 == slot;
-                let blocks: Vec<_> = self.dropped.iter().filter(of).map(|t| t.1).collect();
-                self.dropped.retain(|t| t.0 != slot);
+                let [lone, narrow] = [&mut self.dropped, &mut self.narrow].map(|all| {
+                    let of = all.extract_if(.., |t| t.0 == slot);
+                    of.map(|t| t.1).collect::<Vec<_>>()
+                });
                 firsts.push((
                     slot,
-                    match blocks.is_empty() {
+                    match lone.is_empty() && narrow.is_empty() {
                         _ if self.nan[slot] => First::NotFinite,
                         true => First::Token(FIRST),
-                        false => First::Dropped(blocks),
+                        false => First::Dropped(Dropped { lone, narrow }),
                     },
                 ));
             }
@@ -2363,6 +2420,58 @@ pub(crate) mod tests {
         assert!(matches!(failed[..], [(0, Err(_))]));
         serve.release(0);
         assert!(serve.lone[0].is_empty());
+    }
+
+    /// Two prompts of six and five blocks, in runs of four. Both drop rows in the run that they share.
+    fn refused_in_one_run(more: Queue) -> (String, Vec<(usize, Result<u32>)>) {
+        let engine = Queue {
+            block: Some(16),
+            refused: vec![(0, 5), (1, 1)],
+            ..more
+        };
+        let prompts = [(0, 96), (1, 80)].map(|(slot, n)| (slot, vec![1; n]));
+        let (mut serve, log) = crowd(engine, &[]);
+        serve.max_ctx = 128;
+        prepare(&mut serve, &prompts);
+        let mut firsts = Vec::new();
+        while firsts.len() < 2 {
+            run(&mut serve, &prompts);
+            firsts.extend(serve.first_tokens().unwrap());
+        }
+        let log = log.lock().unwrap().replace('f', "");
+        (log, firsts)
+    }
+
+    #[test]
+    fn the_blocks_of_a_refused_run_take_narrow_ones_and_the_others_stay() {
+        let (log, firsts) = refused_in_one_run(Queue::default());
+        // The rest of the second prompt passes the first one, which starts over.
+        let before = "0:0+64 0:64+32. 1:0+32 0:0+16 1:32+48. ";
+        assert_eq!(log, [before, "0:16+48 0:64+32. 1:0+32 1:32+48. "].concat());
+        assert!(matches!(firsts[..], [(0, Ok(FIRST)), (1, Ok(FIRST))]));
+    }
+
+    #[test]
+    fn a_block_refused_in_a_narrow_run_too_runs_alone() {
+        let crowded = vec![(0, 5)];
+        let (log, firsts) = refused_in_one_run(Queue {
+            crowded,
+            ..Queue::default()
+        });
+        let before = "0:0+64 0:64+32. 1:0+32 0:0+16 1:32+48. 0:16+48 0:64+32. ";
+        let then = "0:0+64 0:64+16 1:0+16 0:80+16. 1:16+16 1:32+48. ";
+        assert_eq!(log, [before, then].concat());
+        assert!(firsts.iter().all(|f| f.1.is_ok()));
+
+        let broken = vec![(0, 5)];
+        let (_, firsts) = refused_in_one_run(Queue {
+            broken,
+            ..Queue::default()
+        });
+        let Some((0, Err(e))) = firsts.iter().find(|f| f.1.is_err()) else {
+            panic!("{firsts:?}");
+        };
+        assert!(e.to_string().contains("block 5 of the prompt"), "{e}");
     }
 
     /// Serve `prompt` in `slot` up to its first token, a step of it included if `steps`. Returns what the

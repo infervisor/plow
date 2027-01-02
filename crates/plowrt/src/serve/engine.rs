@@ -308,6 +308,10 @@ pub trait SeqEngine {
     fn take_reruns(&mut self) -> u64 {
         0
     }
+    /// Runs of the widest prefill since the last call that had no room for all their rows.
+    fn take_refused(&mut self) -> u64 {
+        0
+    }
     #[cfg(feature = "cpu")]
     fn take_store_counts(&mut self) -> super::prefix_store::StoreCounts {
         Default::default()

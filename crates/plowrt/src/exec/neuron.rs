@@ -23,7 +23,7 @@ use plow_asset::tile_program::Io;
 use crate::device::neuron::{Bound, Nrt, Program, Queued, Tensor};
 use crate::exec::cpu::engine::{Chunk, PackMember};
 use crate::obs::bucket::{BucketDemand, Family};
-use crate::serve::cpu_serve::{First, SlotEngine, SlotStep, NOT_FINITE};
+use crate::serve::cpu_serve::{Dropped, First, SlotEngine, SlotStep, NOT_FINITE};
 use crate::text::sample::{Draw, SamplingLimit};
 use crate::{DeviceErrorInfo, Result, RuntimeError};
 
@@ -1055,11 +1055,13 @@ pub struct NeuronEngine {
     prefilled: VecDeque<Prefilled>,
     /// What was read of them early, as a later prefill took the place of their result.
     firsts: Vec<(usize, First)>,
-    /// By slot, the blocks of its prompt that dropped rows.
-    dropped: Vec<Vec<u32>>,
-    /// By slot, until its next first token: its prompt dropped rows. Only the widest prefill has room for
-    /// any block that is alone in a run.
-    widest_only: Vec<bool>,
+    /// By slot, the blocks of its prompt that have to run again.
+    dropped: Vec<Dropped>,
+    /// Runs of the widest prefill that dropped rows.
+    refused: u64,
+    /// By slot, until its next first token: its prompt starts over. Only the widest prefill has room for any block
+    /// that is alone in a run.
+    again: Vec<bool>,
     /// By slot, for the first token of its prompt.
     first_draws: Vec<Draw>,
     steps: VecDeque<Step>,
@@ -1171,8 +1173,9 @@ impl NeuronEngine {
             saves: Vec::with_capacity(slots as usize),
             prefilled: VecDeque::new(),
             firsts: Vec::new(),
-            dropped: vec![Vec::new(); slots as usize],
-            widest_only: vec![false; slots as usize],
+            dropped: (0..slots).map(|_| Dropped::default()).collect(),
+            refused: 0,
+            again: vec![false; slots as usize],
             first_draws: vec![Draw::GREEDY; slots as usize],
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
@@ -1423,12 +1426,10 @@ impl NeuronEngine {
         };
         self.alive()?;
         let blocks = |m: &PackMember<'_>| m.rows.len().div_ceil(widest.block as usize);
-        let p = match members.iter().any(|m| self.widest_only[m.slot]) {
-            true => widest,
-            false => {
-                let tiles = members.iter().map(blocks).sum();
-                narrowest(&self.prefills, tiles).unwrap_or(widest)
-            }
+        let tiles = members.iter().map(blocks).sum();
+        let p = match members.iter().any(|m| self.again[m.slot]) {
+            true if widest.never_drops || tiles == 1 => widest,
+            _ => narrowest(&self.prefills, tiles).unwrap_or(widest),
         };
         let tiles = tiles_of(members, p)?;
         for m in members {
@@ -1541,7 +1542,7 @@ impl NeuronEngine {
     /// Drop what is left of `slot`'s last prompt. Nobody reads its tokens any more.
     fn vacate(&mut self, slot: usize) {
         self.firsts.retain(|f| f.0 != slot);
-        self.dropped[slot].clear();
+        self.dropped[slot] = Dropped::default();
         for p in &mut self.prefilled {
             p.tiles.retain(|(_, t)| t.slot as usize != slot);
         }
@@ -1564,7 +1565,7 @@ impl NeuronEngine {
         let Some(Prefilled { run, tiles }) = self.prefilled.pop_front() else {
             return Ok(());
         };
-        let block = self.prefills.last().expect("it ran").block;
+        let widest = *self.prefills.last().expect("it ran");
         let ends = tiles.iter().any(|(_, t)| ends_prompt(t));
         // A first token is only as good as every run up to it, and a queued step may have taken them over.
         let mut earlier = queued_until(&self.steps, &self.pending, run.number).into_iter();
@@ -1575,10 +1576,19 @@ impl NeuronEngine {
         let (ids, dropped) = self.latch(read)?;
         let checked = self.check(&ids);
         self.latch(checked)?;
+        let wide = run.program == widest.program;
+        self.refused += u64::from(wide && dropped.iter().any(|&rows| rows > 0));
+        // With all its blocks of that run, since the next one as wide may have no room for others of them.
+        let narrows = wide && !widest.never_drops && self.prefills.len() > 1 && tiles.len() > 1;
+        let drops = |row: usize| dropped.get(row).is_some_and(|&rows| rows > 0);
+        let refused = tiles.iter().filter(|(row, _)| narrows && drops(*row));
+        let refused: Vec<_> = refused.map(|(_, t)| t.slot).collect();
         for (row, tile) in tiles {
-            let slot = tile.slot as usize;
-            if dropped.get(row).is_some_and(|&rows| rows > 0) {
-                self.dropped[slot].push(tile.first / block);
+            let (slot, block) = (tile.slot as usize, tile.first / widest.block);
+            if refused.contains(&tile.slot) {
+                self.dropped[slot].narrow.push(block);
+            } else if drops(row) {
+                self.dropped[slot].lone.push(block);
             }
             if !ends_prompt(&tile) {
                 continue;
@@ -1587,10 +1597,10 @@ impl NeuronEngine {
             let dropped = std::mem::take(&mut self.dropped[slot]);
             let first = match ids[row] {
                 NOT_FINITE => First::NotFinite,
-                id if dropped.is_empty() => First::Token(id),
+                id if dropped == Dropped::default() => First::Token(id),
                 _ => First::Dropped(dropped),
             };
-            self.widest_only[slot] = !matches!(first, First::Token(_));
+            self.again[slot] = !matches!(first, First::Token(_));
             self.firsts.push((slot, first));
         }
         Ok(())
@@ -1788,6 +1798,9 @@ impl SlotEngine for NeuronEngine {
     fn take_reruns(&mut self) -> u64 {
         std::mem::take(&mut self.reruns)
     }
+    fn take_refused(&mut self) -> u64 {
+        std::mem::take(&mut self.refused)
+    }
     fn places(&self) -> usize {
         let kept = self.store.map_or(0, |s| s.entries as usize);
         kept - usize::from(self.empty.is_some())
@@ -1830,6 +1843,12 @@ impl SlotEngine for NeuronEngine {
     fn holds(&self, slot: usize) -> bool {
         let of = |run: &UnderWay| run.tiles.iter().any(|t| t.slot as usize == slot);
         self.under_way.as_ref().is_some_and(of)
+    }
+    fn narrower_blocks(&self) -> u32 {
+        match &self.prefills[..] {
+            [.., next, _] => next.tiles,
+            _ => u32::MAX,
+        }
     }
     fn passing_blocks(&self) -> u32 {
         match &self.prefills[..] {
@@ -2243,6 +2262,9 @@ mod tests {
     /// A tile that starts with this token drops a row in every prefill.
     const ALWAYS_CROWDED: u32 = 79;
 
+    /// A tile that starts with this token drops a row in the prefill of [`WIDE`] tiles.
+    const REFUSED: u32 = 80;
+
     /// The token after a tile is the one it starts with plus 1,000.
     fn mock_run(neff: &str, io: &fake::Bindings) {
         let Some(tokens) = io.read("tokens") else {
@@ -2259,6 +2281,7 @@ mod tests {
             let count = |s| match s {
                 CROWDED => u32::from(neff == "layers2"),
                 ALWAYS_CROWDED => 1,
+                REFUSED => u32::from(neff == "layers16"),
                 _ => 0,
             };
             io.write("dropped", &starts.map(count).collect::<Vec<_>>());
@@ -2362,18 +2385,17 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_that_dropped_rows_stays_on_the_widest_prefill() {
+    fn a_block_that_dropped_rows_runs_alone_on_the_widest_prefill() {
         let _alone = fake::ALONE.lock();
         let mut engine = mock_engine(&[2, 4]);
-        queue_prompt(&mut engine, 3, 2, CROWDED);
+        queue_prompt(&mut engine, 3, 1, CROWDED);
         queue_prompt(&mut engine, 5, 1, 20);
         let firsts = engine.first_tokens().unwrap();
-        assert_eq!(
-            firsts,
-            [(3, First::Dropped(vec![1])), (5, First::Token(1020))]
-        );
+        let (lone, narrow) = (vec![0], vec![]);
+        let lone = Dropped { lone, narrow };
+        assert_eq!(firsts, [(3, First::Dropped(lone)), (5, First::Token(1020))]);
         assert_eq!(widths_run(), [2, 2]);
-        queue_prompt(&mut engine, 3, 2, CROWDED);
+        queue_prompt(&mut engine, 3, 1, CROWDED);
         queue_prompt(&mut engine, 5, 1, 21);
         let firsts = engine.first_tokens().unwrap();
         assert_eq!(firsts, [(3, First::Token(1077)), (5, First::Token(1021))]);
@@ -2587,6 +2609,27 @@ mod tests {
         assert_eq!(tokens(&mut serve), others);
         assert_eq!(next_run(&mut serve, &prompts[1..2]), (vec![1], vec![WIDE]));
         assert_eq!(tokens(&mut serve), [(1, None)]);
+    }
+
+    #[test]
+    fn the_blocks_of_a_refused_wide_run_take_narrow_ones() {
+        let _alone = fake::ALONE.lock();
+        let mut engine = mock_engine(&[2, 4, WIDE]);
+        engine.prefills.last_mut().unwrap().never_drops = false;
+        let mut serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+        let mut prompt = vec![7; 30 * 128];
+        prompt[3 * 128] = REFUSED;
+        let mut ran = Vec::new();
+        let first = loop {
+            serve.prefill_chunk(4, &prompt, u32::MAX).unwrap();
+            ran.extend(widths_run());
+            if let Some(first) = SeqEngine::first_tokens(&mut serve).unwrap().pop() {
+                break first;
+            }
+        };
+        assert!(matches!(first, (4, Ok(1007))));
+        assert_eq!(ran, [WIDE, WIDE, 4, 4, 4, 4, WIDE]);
+        assert_eq!(SeqEngine::take_refused(&mut serve), 1);
     }
 
     /// What ran since the last call.

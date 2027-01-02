@@ -71,6 +71,8 @@ pub struct Metrics {
     pub kv_budget_denials: AtomicU64,
     /// Prompts prefilled again because a shared run had no room for all their rows, or computed NaN.
     pub prefill_restarts: AtomicU64,
+    /// Runs of the widest prefill that had no room for all their rows.
+    pub prefill_refused_runs: AtomicU64,
     /// Requests that ended because the model's values for them became NaN.
     pub nan_requests: AtomicU64,
     /// Decode steps that ran again because their batch needed more experts than the program has.
@@ -159,6 +161,10 @@ impl Metrics {
         );
         self.prefill_restarts.fetch_add(
             other.prefill_restarts.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefill_refused_runs.fetch_add(
+            other.prefill_refused_runs.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.nan_requests.fetch_add(
@@ -337,6 +343,9 @@ impl Metrics {
              # HELP plowrt_prefill_restarts_total Prompts prefilled again because a shared run had no room for all their rows, or computed NaN.\n\
              # TYPE plowrt_prefill_restarts_total counter\n\
              plowrt_prefill_restarts_total {}\n\
+             # HELP plowrt_prefill_refused_runs_total Runs of the widest prefill that had no room for all their rows.\n\
+             # TYPE plowrt_prefill_refused_runs_total counter\n\
+             plowrt_prefill_refused_runs_total {}\n\
              # HELP plowrt_nan_requests_total Requests that ended because the model's values for them became NaN.\n\
              # TYPE plowrt_nan_requests_total counter\n\
              plowrt_nan_requests_total {}\n\
@@ -385,6 +394,7 @@ impl Metrics {
             g(&self.slots_capacity),
             g(&self.kv_budget_denials),
             g(&self.prefill_restarts),
+            g(&self.prefill_refused_runs),
             g(&self.nan_requests),
             g(&self.decode_reruns),
             g(&self.prefix_store_hits),

@@ -2893,6 +2893,7 @@ pub(super) fn run_one_tick(
             }
             let reruns = e.take_reruns();
             (model_metrics.decode_reruns).fetch_add(reruns, Ordering::Relaxed);
+            (model_metrics.prefill_refused_runs).fetch_add(e.take_refused(), Ordering::Relaxed);
             #[cfg(feature = "cpu")]
             e.take_store_counts().add_to(&model_metrics);
             // Only now: the step's tokens do not wait for a prompt's first one.

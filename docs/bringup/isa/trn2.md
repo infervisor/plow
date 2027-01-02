@@ -543,8 +543,11 @@ other.
 
 - Each core has a fixed number of places for (expert, 64 rows). What finds none is left out and counted for its block, and
   the block is wrong. The prompt then starts over with such a block in a run of its own, on the widest prefill: only
-  there a lone block always has room. A prefill with room for any blocks says so in the packet (`never_drops`). If that is
-  the widest one, a prompt that starts over shares its runs.
+  there a lone block always has room. If it was the widest one that left rows out, all blocks that the prompt had in that
+  run take runs of the next narrower one instead, and the others stay in the runs they were in.
+  `plowrt_prefill_refused_runs_total` counts such runs, `plowrt_prefill_restarts_total` the prompts that started over. A
+  prefill with room for any blocks says so in the packet (`never_drops`). If that is the widest one, a prompt that starts
+  over shares its runs.
 - The stages of the widest prefill may have other programs between them: with `--pf-stages N` plowrt queues N at a time, a
   decode step behind each part, and runs of a narrower prefill for short prompts. Two runs of one program may not overlap,
   as they share its scratch tensors. `neuron_decode DIR --split N` checks on a chip that the caches and tokens stay the same.
