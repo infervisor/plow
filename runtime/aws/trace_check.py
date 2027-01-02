@@ -20,6 +20,7 @@ import argparse
 import bisect
 import collections
 import concurrent.futures
+import ctypes
 import datetime
 import hashlib
 import json
@@ -534,13 +535,26 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def libnrt_version():
+    """Of the host's libnrt, None without one."""
+    for name in ("libnrt.so.1", "/opt/aws/neuron/lib/libnrt.so.1"):
+        try:
+            libnrt = ctypes.CDLL(name)
+        except OSError:
+            continue
+        found = (ctypes.c_uint64 * 28)()  # nrt_version_t: four numbers, then text
+        rc = libnrt.nrt_get_version(found, ctypes.c_size_t(ctypes.sizeof(found)))
+        return None if rc else ".".join(map(str, found[:4]))
+    return None
+
+
 def passed_before(folder, packet, stages):
-    """What trace-check.json has of these very NEFFs, from this very checker."""
+    """What trace-check.json has of these very NEFFs, from this very checker on this libnrt."""
     report = folder / "trace-check.json"
     found = json.loads(report.read_text())["programs"] if report.is_file() else {}
-    checker = digest(Path(__file__))
+    checker, libnrt = digest(Path(__file__)), libnrt_version()
     return {neff: e for neff, e in found.items()
-            if neff in stages and e["passed"] and e.get("checker") == checker
+            if neff in stages and e["passed"] and e.get("checker") == checker and e.get("libnrt", libnrt) == libnrt
             and e.get("slots", 0) == listed_slots(packet, stages[neff]) and e["sha256"] == digest(folder / neff)}
 
 
@@ -567,7 +581,7 @@ def check(folder, most=None):
             run_traced(folder, packet, stage, neff, traced)
             reading.append(pool.submit(read_trace, explorer, folder, neff, traced, listed_slots(packet, stage)))
         for neff, found in (r.result() for r in concurrent.futures.as_completed(reading)):
-            found.update(sha256=digest(folder / neff), checker=digest(Path(__file__)))
+            found.update(sha256=digest(folder / neff), checker=digest(Path(__file__)), libnrt=libnrt_version())
             programs[neff] = found
             print(json.dumps({neff: found}), flush=True)
     missing = layers_missing(packet, programs)

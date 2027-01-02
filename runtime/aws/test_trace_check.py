@@ -5,6 +5,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import trace_check as check
@@ -197,6 +198,7 @@ class WholePacket(unittest.TestCase):
 
 
 class Report(unittest.TestCase):
+    @mock.patch.object(check, "libnrt_version", lambda: "2.36.47.0")
     def test_only_the_same_neff_from_the_same_checker_counts_as_passed_before(self):
         import json
         import tempfile
@@ -217,7 +219,9 @@ class Report(unittest.TestCase):
                 (folder / "trace-check.json").write_text(json.dumps({"programs": found}))
             report()
             self.assertEqual(kept(), ["a.neff", "b.neff"])
-            for other in (dict(passed=False), dict(checker="older"), dict(slots=46)):
+            report(libnrt="2.36.47.0")
+            self.assertEqual(kept(), ["a.neff", "b.neff"])
+            for other in (dict(passed=False), dict(checker="older"), dict(slots=46), dict(libnrt="2.31.0.0")):
                 report(**other)
                 self.assertEqual(kept(), ["b.neff"], other)
             report()
