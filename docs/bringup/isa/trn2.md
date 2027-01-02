@@ -330,6 +330,11 @@ address that comes from a register costs about 2% [plow measured].
 
 * You do not write semaphores. The compiler derives them from tile reads and writes. To constrain it:
   `with nl.no_reorder()`, or `instr.schedule_after(...)` / `schedule_before(...)` within one block.
+* An exchange between the cores runs completely beside matmuls whose weights are already in SBUF: 31 us
+  together, 44 and 17 alone. Beside matmuls that stream their weights from HBM it hardly does: 65 to 70 us
+  together, 44 and 39 alone. It makes no difference whether the loads use GpSimd's queue or the hardware queue
+  (`dge_mode.hwdge`). Every exchange waits for the end of the one before it, whatever its kind, so cutting one in
+  parts costs about 12 us a part. Times are plus or minus 10 us [plow measured].
 * Every queue is in order. An instruction that waits (for a peer, a collective, a DMA) holds everything
   queued behind it on that engine: issue the waiting one late, or on an idle engine
   [AWS measured: GLM-5.3 `moe_expert.py`].
@@ -364,6 +369,8 @@ address that comes from a register costs about 2% [plow measured].
   tokens]. The loop took 35.4 at token 512, 36.7 at 7,680 and 38.4 at 15,872, against 36.9 everywhere for the
   fixed 16K form. One turn of 4 blocks for 4 tiles costs 83 us per global layer, and nothing overlaps across
   it. A fixed form for prompts up to 4K saves 1.9 ms.
+* A branch inside a stream of products costs more than its own price: in the experts' loop 37 to 70 us a layer
+  when taken, about 50 when not, where skipping the work would have saved up to 134 [plow measured].
 * Conditions live in registers, and 64 loaded at once are too many (`NCC_IGCA094`): load each one just
   before its branch.
 * A branch or loop is also a wall for the scheduler. A tile that is loaded before it and used only behind it
