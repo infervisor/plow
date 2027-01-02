@@ -110,7 +110,7 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
     experts, and bring one rank to 134 rows. Sent alone the prompt is cut elsewhere and passes; packed behind a short prompt it
     failed on the first try through `plowrt`.
   - A build that refuses such rows and reports their number per tile runs all of these. Its 1,267 arrays in the three gate
-    batches equal the BF16 build's byte for byte, so the gate result below holds for it: 51.4 ms per run against 51.2. `plowrt`
+    batches equal the BF16 build's byte for byte, so the gate result above holds for it: 51.4 ms per run against 51.2. `plowrt`
     does not read the number yet. The next build leaves padding out of the routing.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
