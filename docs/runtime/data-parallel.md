@@ -118,4 +118,9 @@ are those of the GPU ranks.
   `--exit-on-engine-death`. A start can end with exit 1, see above, and the next one may be fine. A single dead rank
   does not end the process: watch `plowrt_dp_rank_up` and restart when it suits, which takes every rank down for the
   time of a start.
+* **Never kill a server that works:** end it with SIGTERM and wait until it is gone. It drains for up to 30 s
+  (`PLOW_DRAIN_TIMEOUT_MS`), so a supervisor must wait longer before it sends SIGKILL: in Kubernetes set
+  `terminationGracePeriodSeconds` to 60 or more, its default is 30; the 90 s of systemd are enough. A chip whose server
+  is killed under load may not start again (`HBM 0 scrub failed: timeout`, seen once) until the Neuron driver is loaded
+  anew, which needs every chip idle. A second process on a chip is refused by the driver.
 * Ranks are loaded at startup and stay loaded: no `--start-unloaded`, no load or unload of a rank.
