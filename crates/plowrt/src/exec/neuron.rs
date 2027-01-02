@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hwspec::aws::isa::PARTITIONS;
 use memmap2::Mmap;
@@ -323,14 +323,9 @@ impl NeuronPrograms {
                 let short = code.short.iter().map(|(_, cores)| cores);
                 short.chain([&code.whole]).map(move |cores| (cores, bound))
             });
-            for (cores, bound) in codes {
-                std::thread::scope(|s| {
-                    let cores = cores.iter().zip(bound);
-                    let threads: Vec<_> = cores
-                        .map(|(program, io)| s.spawn(move || program.execute(io)))
-                        .collect();
-                    threads.into_iter().try_for_each(join)
-                })?;
+            for (programs, bound) in codes {
+                let execute = |core| programs[core as usize].execute(&bound[core as usize]);
+                on_every_core(programs.len() as u32, execute)?;
             }
             if let Some(t) = p.sampled {
                 ids_of(&self.memory[t][0].read_queued()?.wait()?, p.limit)?;
@@ -582,10 +577,22 @@ fn join<T>(thread: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
         .unwrap_or_else(|_| device("a core's thread panicked"))
 }
 
+/// Run `f` for each core on a thread of its own. None starts before all are there: they wait for each other.
 fn on_every_core<T: Send>(cores: u32, f: impl Fn(u32) -> Result<T> + Sync) -> Result<Vec<T>> {
+    let (f, all) = (&f, &OnceLock::new());
     std::thread::scope(|s| {
-        let f = &f;
-        let threads: Vec<_> = (0..cores).map(|c| s.spawn(move || f(c))).collect();
+        let start = |core| {
+            let run = move || match *all.wait() {
+                true => f(core),
+                false => device("its peers have no threads"),
+            };
+            std::thread::Builder::new().spawn_scoped(s, run)
+        };
+        let threads: std::io::Result<Vec<_>> = (0..cores).map(start).collect();
+        all.get_or_init(|| threads.is_ok());
+        let threads = threads.map_err(|e| {
+            RuntimeError::Device(format!("a thread for each of {cores} cores: {e}"))
+        })?;
         threads.into_iter().map(join).collect()
     })
 }

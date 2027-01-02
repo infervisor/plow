@@ -256,9 +256,14 @@ impl SlotDevice {
     pub fn load_ranks(&self, ranks: usize, checkpoint: &Path) -> crate::Result<Vec<CpuServe>> {
         let scope = crate::config::current_scope();
         std::thread::scope(|s| {
-            let loads: Vec<_> = (0..ranks)
-                .map(|r| s.spawn(move || crate::config::scoped(scope, || self.load(r, checkpoint))))
-                .collect();
+            let load = |r| {
+                let load = move || crate::config::scoped(scope, || self.load(r, checkpoint));
+                std::thread::Builder::new().spawn_scoped(s, load)
+            };
+            let loads: std::io::Result<Vec<_>> = (0..ranks).map(load).collect();
+            let loads = loads.map_err(|e| {
+                crate::RuntimeError::Device(format!("a thread for each of {ranks} ranks: {e}"))
+            })?;
             let engines = loads
                 .into_iter()
                 .map(|t| t.join().expect("a load panicked"));
