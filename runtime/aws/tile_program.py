@@ -8,17 +8,47 @@ Needs the Neuron SDK's `nki` and `neuronx-cc`. Placement and order come from the
 only spells them in `nki.isa`. In the NEFF, inputs keep their program names and output n is `output_n`.
 """
 import argparse
+import contextlib
+import fcntl
 import inspect
 import json
 import math
 import os
 import shutil
 import sys
-import tempfile
 from dataclasses import replace
 from pathlib import Path
 
 VERSION = 2
+
+# A NEFF holds the path it was compiled at, and the names of the source files of its kernel. Neither may tell
+# one machine from another: equal programs give equal files.
+WORK = Path("/tmp/plow-neff")
+
+
+def name_sources_without_path():
+    from nki._backends.context import Frame
+    capture = Frame.capture
+
+    def named(frame, columns):
+        found = capture(frame, columns)
+        return found._replace(filename=os.path.basename(found.filename))
+    Frame.capture = named
+
+
+@contextlib.contextmanager
+def work_directory(name):
+    """The directory to compile `name` in, empty, for one process at a time."""
+    WORK.mkdir(exist_ok=True)
+    work = WORK / name
+    with open(WORK / f"{name}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
+        try:
+            yield str(work)
+        finally:
+            shutil.rmtree(work)
 
 
 def trace(program):
@@ -96,10 +126,11 @@ def compile_kernel(function, inputs, out):
     from nki.framework.kernel import _set_active_top_level_kernel
     import nki
 
+    name_sources_without_path()
     kernel, frontend = _resolve_framework_and_get_kernel_frontend(
         nki.jit(function), sys._getframe(0), **inputs)
     bound = kernel._bind_args((), inputs)
-    with tempfile.TemporaryDirectory(prefix="plow_neff_") as work:
+    with work_directory(out.stem) as work:
         opts = replace(kernel._compile_opts(), artifacts_dir=work)
         with _set_active_top_level_kernel(kernel):
             nir = compile_kernel_to_nir(

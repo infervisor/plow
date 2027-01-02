@@ -1,10 +1,16 @@
 """python3 -m unittest runtime/aws/test_tile_program.py   (skips without the Neuron SDK's nki)"""
 import copy
 import importlib.util
+import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import tile_program  # noqa: E402
@@ -38,6 +44,31 @@ def gemm(weight, act, double_row):
     }
 
 
+class WorkDirectory(unittest.TestCase):
+    def test_one_compile_at_a_time_in_the_same_empty_directory(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(tile_program, "WORK", Path(root) / "work"):
+            left = tile_program.WORK / "step" / "left.o"
+            left.parent.mkdir(parents=True)
+            left.touch()
+            seen = []
+
+            def compile_it(name):
+                with tile_program.work_directory("step") as work:
+                    seen.append((name, work, os.listdir(work)))
+
+            with tile_program.work_directory("step") as work:
+                other = threading.Thread(target=compile_it, args=("second",))
+                other.start()
+                other.join(0.2)
+                self.assertEqual(seen, [])
+                (Path(work) / "kernel.neff").touch()
+                with tile_program.work_directory("another"):
+                    pass
+            other.join()
+            self.assertEqual(seen, [("second", work, [])])
+            self.assertFalse(Path(work).exists())
+
+
 @unittest.skipUnless(importlib.util.find_spec("nki"), "needs the Neuron SDK")
 class Simulate(unittest.TestCase):
     def setUp(self):
@@ -62,6 +93,19 @@ class Simulate(unittest.TestCase):
         first["block"] = 0
         with self.assertRaises(SystemExit):
             tile_program.simulate(program)
+
+    def test_a_neff_does_not_tell_where_it_was_compiled(self):
+        with tempfile.TemporaryDirectory() as root:
+            neffs = []
+            for place in ("a", "b"):
+                tools = Path(shutil.copytree(Path(__file__).parent, Path(root) / place / "aws"))
+                program = tools.parent / "gemm_test.json"
+                program.write_text(json.dumps(gemm("float8_e4m3", "bfloat16", False)))
+                neff = program.with_suffix(".neff")
+                subprocess.run([sys.executable, tools / "tile_program.py", program, "--neff", neff],
+                               cwd=tools.parent, check=True, capture_output=True)
+                neffs.append(neff.read_bytes())
+            self.assertEqual(*neffs)
 
 
 if __name__ == "__main__":
