@@ -112,4 +112,10 @@ are those of the GPU ranks.
   | 4 | 25.5 s | 13.2 s |
 
   `nrt_init` takes 10 to 12 s of it, for any number of ranks.
+  All 16 chips of a node: 42.1 s, engines loaded in 24.9 s, 146 GB of host memory (one start, older packet). Files that
+  are not in the page cache take longer. The port opens last, so let a readiness probe wait for minutes.
+* **As a service:** let the supervisor restart the process when it fails (systemd `Restart=on-failure`), with
+  `--exit-on-engine-death`. A start can end with exit 1, see above, and the next one may be fine. A single dead rank
+  does not end the process: watch `plowrt_dp_rank_up` and restart when it suits, which takes every rank down for the
+  time of a start.
 * Ranks are loaded at startup and stay loaded: no `--start-unloaded`, no load or unload of a rank.
