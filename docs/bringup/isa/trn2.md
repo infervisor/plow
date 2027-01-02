@@ -312,6 +312,30 @@ address that comes from a register costs about 2% [plow measured].
   **n = 128 hangs the DMA queue on trn2** [AWS measured: `_bitonic_plan.py`,
   `bitonic_sort_design_spec.md`]. An indirect gather costs about 2.9 ns per element.
 
+### Exchanges between the cores
+
+One exchange of BF16 rows of 2,816 features, 8 cores, slowest core, the middle of a chain of 112 [plow measured]:
+
+| rows in the run | all-gather, SBUF | all-gather, HBM | reduce-scatter, HBM | all_to_all, HBM |
+|---|---|---|---|---|
+| 256 | 22.6 us | 22.9 | 22.0 | 8.9 |
+| 512 | 33.2 | 32.1 | 32.9 | 10.8 |
+| 1,024 | 58.5 | 50.5 | 54.9 | 13.0 |
+| 2,048 | 117 | 86 | 97 | 19.6 |
+| fixed part | 12 | 14 | 12 | 8 |
+| us per MB | 7 to 10 | 6.3 | 7.4 | 7 to 9 |
+
+* MB counts a core's own part: what it ends up with in an all-gather, what it hands over in the others. Writing the parts
+  to HBM and reading the result comes on top: 11 to 13 us for a reduce-scatter of 512 rows, 2 for its all_to_all.
+* So a kernel whose cores have whole rows and trade heads with `all_to_all` beats one that gathers all rows everywhere,
+  from 1,024 rows on by far.
+* An exchange takes queue 11 of each of the 16 copy engines and one write on GpSimd. Tensor, Vector and Scalar stay free.
+  Beside products that stream weights it costs them 2 to 21 us with loads of 1.4 MB, and 14 to 40 with loads of 360 KB.
+* Every load behind it in the queue waits for it. Issue the next loads first.
+* No gain: other algorithms (`NEURON_RT_CC_ALG_TYPES`; the runtime accepts four of ten on one chip, the default is the
+  fastest or within 1.5 us), the runtime's switches for packets, chunks and order, and an exchange cut in parts: two
+  halves take 44 us for 32, four quarters 67.
+
 ### Access rules inside SBUF and PSUM
 
 * Up to 4 free axes, each with a 16-bit stride; sizes up to 64K elements in SBUF, 4K in PSUM (v2). No
@@ -757,6 +781,28 @@ not multiply (INT8, and MX or FP4 on trn2).
 
 `scripts/bench/calibrate_neuron.py` measures one core, a chip (`--chip`) and its collectives
 (`--collectives`). Its read-only HBM probe stops at 2510 GB/s, below what the GEMM stream reaches.
+
+### Under the power limit
+
+All eight cores without a pause, real rows [plow measured]:
+
+| | first minute | slowest | after 9 to 10 minutes |
+|---|---|---|---|
+| product 128 x 128 x 256, BF16 rows | 153 to 180 ns | 219 to 234 (minute 4) | |
+| the same, FP8 rows | 143 to 161 | 207 (minute 4) | |
+| two products, `double_row` | 162 to 189 | 245 (minute 4) | |
+| prefill of 512 rows | 35.3 ms | 38.5 (minute 7.5) | 37.9 |
+| prefill of 2,048 rows, three layers | 8.8 ms | 10.1 (minute 6) | 9.8 |
+
+* One core alone, or rows of ones, gives 111 ns for the first line: kernel times from one core are too good.
+* A prefill keeps its speed for four to five minutes, products alone for seconds. So time a program for ten minutes before
+  its figure is taken for a chip that serves. At 90% load a prefill of 512 rows lost nothing in ten minutes.
+* At the limit `double_row` does 1.9 times the products of BF16 rows for the same power.
+* `/sys/devices/virtual/neuron_device/neuronN/stats/hardware/power/utilization`: least, most and mean of the last minute in
+  percent of the limit. Idle 4 to 11, a prefill 102 to 110 until the chip is held at 98 to 100.
+* `neuron_coreM/stats/hardware/ham_throttle/throttle` beside it is the speed of a core, and 255 is full speed: a product's
+  time times this value stays the same. An idle core reads 128, with the cause `activity_1`; at the limit the cause is
+  `power_3` or `power_4`.
 
 ## 10. Decision checklist
 
