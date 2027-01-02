@@ -131,10 +131,18 @@ struct NeuronPrograms {
     launches: u64,
 }
 
-/// The cores the packet in `dir` runs on.
+/// The cores the packet in `dir` runs on, for a server.
 pub fn packet_cores(dir: &Path) -> Result<u32> {
-    match read_packet(dir)?.cores {
+    served_cores(&read_packet(dir)?)
+}
+
+fn served_cores(packet: &NeuronPacket) -> Result<u32> {
+    let prefill = |p: &plow_asset::neuron_packet::Program| matches!(p.role, Role::Prefill { .. });
+    match packet.cores {
         0 => device("a packet for 0 cores"),
+        _ if !packet.programs.iter().any(prefill) => {
+            device("the packet has no prefill program: a server could take no prompt")
+        }
         cores => Ok(cores),
     }
 }
@@ -314,7 +322,7 @@ impl NeuronPrograms {
     fn warm_up(&mut self) -> Result<()> {
         self.clear_state()?;
         for p in &mut self.programs {
-            let rows: Vec<_> = (0..p.rows).map(|slot| Place::row(slot, 0)).collect();
+            let rows = warm_rows(p.rows, p.slots);
             p.write_inputs(&self.memory, 0, &rows)?;
             p.write_tiles(&self.tensors, &self.memory, 0, &rows, &[])?;
             p.write_draws(&self.memory, 0, &vec![Draw::GREEDY; rows.len()])?;
@@ -501,6 +509,17 @@ impl Loaded {
 }
 
 /// A cache skips a write past its end without an error.
+/// Rows to run a program with before there is a sequence. A prefill can have more tiles than slots.
+fn warm_rows(rows: u32, slots: u32) -> Vec<Place> {
+    (0..rows).map(|row| Place::row(row % slots, 0)).collect()
+}
+
+/// The first token of `slot`'s prompt. The others stay for who asks for them.
+fn take_first(firsts: &mut Vec<(usize, First)>, slot: usize) -> Option<First> {
+    let at = firsts.iter().position(|f| f.0 == slot)?;
+    Some(firsts.remove(at).1)
+}
+
 fn misplaced(rows: &[Place], slots: u32, last: u32) -> Option<&Place> {
     let fits = |r: &&Place| r.slot < slots && r.first <= r.last && r.last <= last;
     rows.iter().find(|r| !fits(r))
@@ -1214,6 +1233,15 @@ impl NeuronEngine {
         Ok(())
     }
 
+    /// Wait for every prefill that ends a prompt.
+    fn read_firsts(&mut self) -> Result<()> {
+        let ends = |p: &Prefilled| p.tiles.iter().any(|(_, t)| ends_prompt(t));
+        while self.prefilled.iter().any(ends) {
+            self.read_prefilled()?;
+        }
+        Ok(())
+    }
+
     /// The narrowest rung for `live` slots.
     fn rung(&self, live: usize) -> usize {
         let covers = |r: &Rung| r.rows as usize >= live;
@@ -1372,9 +1400,9 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             let clen = rows.min(prompt.len() as u32 - c0);
             self.prefill_slot_chunk(slot, prompt, Chunk { prog, c0, clen })?;
         }
-        let firsts = self.first_tokens()?;
-        match firsts.into_iter().find(|f| f.0 == slot) {
-            Some((_, First::Token(id))) => Ok(id),
+        self.read_firsts()?;
+        match take_first(&mut self.firsts, slot) {
+            Some(First::Token(id)) => Ok(id),
             _ => device("the prompt dropped rows"),
         }
     }
@@ -1404,10 +1432,7 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
         self.latch(queued)
     }
     fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
-        let ends = |p: &Prefilled| p.tiles.iter().any(|(_, t)| ends_prompt(t));
-        while self.prefilled.iter().any(ends) {
-            self.read_prefilled()?;
-        }
+        self.read_firsts()?;
         Ok(std::mem::take(&mut self.firsts))
     }
     fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], ch: Chunk) -> Result<()> {
@@ -1628,6 +1653,45 @@ mod tests {
             fed(&step),
             [old, Some(NextId::Known(50)), Some(known), None]
         );
+    }
+
+    #[test]
+    fn a_server_needs_a_packet_with_a_prefill() {
+        let program = |role| plow_asset::neuron_packet::Program {
+            role,
+            rows: 1,
+            slots: 1,
+            context: 128,
+            limit: None,
+            stages: Vec::new(),
+        };
+        let mut packet = NeuronPacket {
+            version: plow_asset::neuron_packet::VERSION,
+            target: "trn2".into(),
+            cores: 8,
+            tensors: Vec::new(),
+            programs: vec![program(Role::Decode)],
+        };
+        let refused = served_cores(&packet).unwrap_err().to_string();
+        assert!(refused.contains("no prefill program"), "{refused}");
+        packet.programs.push(program(Role::Prefill { block: 128 }));
+        assert_eq!(served_cores(&packet).unwrap(), 8);
+    }
+
+    #[test]
+    fn a_warm_up_names_only_slots_that_exist() {
+        assert!(misplaced(&warm_rows(8, 4), 4, 4096).is_none());
+        let slots = |rows| -> Vec<u32> { warm_rows(rows, 4).iter().map(|r| r.slot).collect() };
+        assert_eq!(slots(4), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn one_prompts_first_token_leaves_the_others() {
+        let mut firsts = vec![(3, First::Token(30)), (1, First::Token(10))];
+        assert_eq!(take_first(&mut firsts, 1), Some(First::Token(10)));
+        assert_eq!(firsts, [(3, First::Token(30))]);
+        assert_eq!(take_first(&mut firsts, 1), None);
+        assert_eq!(firsts.len(), 1);
     }
 
     #[test]
