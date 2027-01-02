@@ -665,6 +665,13 @@ Write these down before code. They are what reviewers and the next agent check.
   kernel for trn2 as well.
 * Declare a working tile in the innermost loop that uses it, not as one big array outside: the large
   form can spill [vendor documented: perf guide].
+* **A tile made anew in every turn of a Python loop can be given away too early** [plow measured]. neuronx-cc 2.29 gave the
+  place of such tiles, PSUM and SBUF, to later turns without a wait for their last reader: 156 pairs of accesses a layer
+  in the sums of the experts' outputs. The results were right each time, and only the trace check below finds it. It can
+  come with a change elsewhere: the code of that loop was the same in builds without it.
+  - Cure: make one set before the loop and take its tiles in turns. 0 pairs, the same bytes; four tiles cost no time, two
+    about 1%.
+  - No cure: `address_rotation`, `non_ssa_legalization` and `Allocation.LINEAR`. Without `nl.no_reorder` 32 pairs stay.
 
 **Runtime addressing**
 * Treat a runtime offset as **not bounds-checked**. The scalar page says `scalar_offset` reads other
