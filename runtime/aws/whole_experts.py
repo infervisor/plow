@@ -402,8 +402,12 @@ class WholeExperts(ExpertPieces):
         # Down of the pass before, between the groups of gate and up.
         beside = [firsts[len(firsts) * (g - 1) // 3:len(firsts) * g // 3] if g else () for g in range(GROUPS)]
         with nl.no_reorder():
-            for tile in self.down + self.turned:
-                nisa.memset(tile, 0.0)
+            # The last hidden features fill half of the partitions. What the other half multiplies must be zero.
+            rest, last = SHARE % P, SHARE // P
+            for tile in self.down:
+                nisa.memset(tile[rest:, last * self.narrow:], 0.0)
+            for tile in self.turned[2::3]:
+                nisa.memset(tile[rest:, P:], 0.0)
             for i in range(LANES):
                 for group in range(GROUPS):
                     self._load_gate_up(i, group)
