@@ -182,6 +182,17 @@ run follows the one before, a few seconds in all:
 - **No loss against 512-row runs.** 63,583 rows of 70 prompts up to about 3,500 tokens, next-token distribution against FP32, paired:
   a second order of today's form differs by 0.000 (-0.013 to 0.013) in KL and 0.19 points in top-1, the wide form by -0.004 and -0.015
   in two orders, and +0.28 and +0.45 points. So the KL in the table above is the scatter of 1,175 positions.
+- **Rejected: dense products at the double rate.** Their rows are then rounded to FP8 too. It saves time and costs accuracy. Limit set
+  before the runs, for the 63,583 paired rows against today's wide form: top-1 down by 0.5 points at most, KL up by 0.03 at most.
+
+  | dense products at the double rate | 4,096 reach | 16,384 reach | top-1, two orders | KL, two orders |
+  |---|---|---|---|---|
+  | none (same job) | 73.9 ms | 85.4 ms | | |
+  | MLP | 72.7 | 84.1 | -2.98, -2.63 points | +0.119, +0.110 |
+  | MLP, queries, keys and values | 70.8 | 82.7 | -3.75, -3.61 | +0.184, +0.186 |
+
+  The FP32 gate passes both in three orders and does not see the loss. It is plain rounding: in three layers the MLP adds 1.05% in
+  quadrature on the chip and 1.03% in ideal arithmetic.
 - **Not safe to serve yet.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
   programs with layers; in the traced runs every pair came in the right order. They came from tiles made anew in the loop over the
   experts' outputs. With one set of tiles a sliding and a global layer have none. The whole packet is not checked yet.
