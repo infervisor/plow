@@ -885,7 +885,9 @@ impl CpuServe {
     }
 
     /// The rows of `slot` that the next launch of `widest` rows takes: whole blocks, the prompt that was
-    /// prepared first before the others. `None`: no room, or nothing to take.
+    /// prepared first before the others. If that one needs more than this launch, a later one whose rest fits
+    /// passes it, but leaves it a block: first in line, `n` blocks are in after at most `n` launches.
+    /// `None`: no room, or nothing to take.
     fn block_share(&self, slot: usize, block: u32, widest: u32) -> Option<u32> {
         let left = |s: usize| match self.live[s] {
             true => 0,
@@ -904,10 +906,25 @@ impl CpuServe {
                 blocks => (blocks, room - blocks),
             }
         };
-        let earlier = |s: &usize| left(*s) > 0 && self.pend_seq[*s] < self.pend_seq[slot];
-        let mut before: Vec<_> = (0..self.batch).filter(earlier).collect();
-        before.sort_unstable_by_key(|&s| self.pend_seq[s]);
-        let room = before.into_iter().fold(run, |room, s| take(room, s).1);
+        let mut waiting: Vec<_> = (0..self.batch).filter(|&s| left(s) > 0).collect();
+        waiting.sort_unstable_by_key(|&s| self.pend_seq[s]);
+        let rest = |s: usize| (self.pend[s] - self.pf_pos[s]).div_ceil(block);
+        let shares = |s: usize| !self.alone[s] && self.before_lone(s, block) > 0;
+        let (mut room, mut passed) = (run, Vec::new());
+        let first = waiting.first().filter(|&&s| rest(s) > run && shares(s));
+        for &s in first.iter().flat_map(|_| &waiting[1..]) {
+            let whole = left(s).div_ceil(block) == rest(s) && self.before_lone(s, block) >= rest(s);
+            if shares(s) && whole && rest(s) < room {
+                if s == slot {
+                    return Some(left(s));
+                }
+                room -= rest(s);
+                passed.push(s);
+            }
+        }
+        let before = waiting.into_iter().take_while(|&s| s != slot);
+        let before = before.filter(|s| !passed.contains(s));
+        let room = before.fold(room, |room, s| take(room, s).1);
         Some(left(slot).min(take(room, slot).0 * block)).filter(|&rows| rows > 0)
     }
 
@@ -1876,6 +1893,77 @@ pub(crate) mod tests {
                 .unwrap();
         }
         (serve, log)
+    }
+
+    /// Slot 0 has a prompt of 10 blocks, in runs of 4.
+    fn beside_a_long_one(later: &[(usize, usize)]) -> (CpuServe, Vec<(usize, Vec<u32>)>) {
+        let engine = Queue {
+            block: Some(16),
+            ..Queue::default()
+        };
+        let mut serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+        serve.max_ctx = 4096;
+        let prompts = [&[(0, 160)], later].concat();
+        let prompts: Vec<_> = prompts.iter().map(|&(s, n)| (s, vec![1; n])).collect();
+        for (slot, prompt) in &prompts {
+            (serve.prepare_packed_prefill_slot(*slot, prompt, 64)).unwrap();
+        }
+        (serve, prompts)
+    }
+
+    #[test]
+    fn a_prompt_that_fits_passes_one_of_many_runs() {
+        let (mut serve, prompts) = beside_a_long_one(&[(1, 20), (2, 40), (3, 16)]);
+        let rows = |serve: &CpuServe| {
+            let span = |slot| serve.packable_prefill_span(slot, 64).map(|s| s.n_rows);
+            [0, 1, 2, 3].map(|slot| span(slot).unwrap_or(0))
+        };
+        // Two blocks and one pass it. The three of slot 2 do not fit beside them.
+        assert_eq!(rows(&serve), [16, 20, 0, 16]);
+        run(&mut serve, &prompts);
+        assert_eq!(rows(&serve), [16, 0, 40, 0]);
+        run(&mut serve, &prompts);
+        for left in [64, 64, 0] {
+            assert_eq!(rows(&serve), [left, 0, 0, 0]);
+            run(&mut serve, &prompts[..usize::from(left > 0)]);
+        }
+    }
+
+    #[test]
+    fn two_long_prompts_run_one_after_the_other() {
+        let (mut serve, prompts) = beside_a_long_one(&[(1, 160), (2, 64)]);
+        let mut runs = Vec::new();
+        for _ in 0..6 {
+            let span = |slot| serve.packable_prefill_span(slot, 64).map(|s| s.n_rows);
+            runs.push([0, 1, 2].map(|slot| span(slot).unwrap_or(0)));
+            run(&mut serve, &prompts);
+        }
+        let first = [[64, 0, 0], [64, 0, 0], [32, 32, 0]];
+        let then = [[0, 64, 0], [0, 64, 0], [0, 0, 64]];
+        assert_eq!(runs, [first, then].concat());
+    }
+
+    #[test]
+    fn a_long_prompt_ends_under_a_stream_of_short_ones() {
+        // This one would fit alone only.
+        let (serve, _) = beside_a_long_one(&[(1, 64)]);
+        assert_eq!(serve.packable_prefill_span(0, 64).unwrap().n_rows, 64);
+        let (mut serve, mut prompts) = beside_a_long_one(&[]);
+        for slot in [1, 2, 3, 1, 2, 3] {
+            prompts.truncate(1);
+            prompts.push((slot, vec![1; 48]));
+            (serve.prepare_packed_prefill_slot(slot, &prompts[1].1, 64)).unwrap();
+            let before = serve.pf_pos[0];
+            run(&mut serve, &prompts);
+            assert_eq!(serve.pf_pos[0], before + 16);
+            assert_eq!(tokens(&mut serve), [(slot, FIRST)]);
+            SeqEngine::release(&mut serve, slot);
+        }
+        // Its last four blocks fill a run, so nothing passes it: 7 runs for 10 blocks.
+        prompts[1] = (1, vec![1; 48]);
+        (serve.prepare_packed_prefill_slot(1, &prompts[1].1, 64)).unwrap();
+        run(&mut serve, &prompts);
+        assert_eq!(tokens(&mut serve), [(0, FIRST)]);
     }
 
     #[test]

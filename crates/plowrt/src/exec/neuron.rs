@@ -1956,6 +1956,40 @@ mod tests {
         assert_eq!(widths_run(), [4, 2, 2]);
     }
 
+    #[test]
+    fn a_shared_run_is_as_wide_as_all_its_blocks() {
+        use crate::serve::{cpu_serve::CpuServe, engine::SeqEngine};
+        let _alone = fake::ALONE.lock();
+        let engine = Box::new(mock_engine(&[2, 4]));
+        let mut serve = CpuServe::from_engine(engine, Path::new("none")).unwrap();
+        // One of ten blocks is passed by three, then by one, and then it is alone.
+        let mut ran = Vec::new();
+        for short in [300, 100, 0] {
+            let prompts = [(0, vec![5; 1280]), (1, vec![6; short])];
+            let prompts = &prompts[..1 + usize::from(short > 0)];
+            for (slot, prompt) in prompts {
+                (serve.prepare_packed_prefill_slot(*slot, prompt, 512)).unwrap();
+            }
+            let rows =
+                |p: &(usize, Vec<u32>)| serve.packable_prefill_span(p.0, 512).unwrap().n_rows;
+            let rows: Vec<_> = prompts.iter().map(rows).collect();
+            let members: Vec<_> = prompts.iter().map(|p| (p.0, &p.1[..])).collect();
+            widths_run();
+            serve.advance_packed_prefill(&members).unwrap();
+            ran.push((rows, widths_run()));
+            if short > 0 {
+                serve.first_tokens().unwrap();
+                SeqEngine::release(&mut serve, 1);
+            }
+        }
+        let want = [
+            (vec![128, 300], vec![4]),
+            (vec![384, 100], vec![4]),
+            (vec![512], vec![4]),
+        ];
+        assert_eq!(ran, want);
+    }
+
     fn prefills(tiles: &[u32]) -> Vec<Prefill> {
         let of = |(program, &tiles)| Prefill {
             program,
