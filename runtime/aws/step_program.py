@@ -19,7 +19,7 @@ import neuron_ops as ops
 import tile_program
 from neuron_ops import BF16, FP8, P, UINT32
 
-VERSION = 2
+VERSION = 3
 # Column of `slot_row` with a sequence's row in the global caches.
 SLOT_GLOBAL = 4
 
@@ -379,7 +379,8 @@ class Step:
 
     def next_token(self, op):
         cores = self.plan["cores"]
-        token = self.ops.next_token(*self.best, self.core[:, :cores], self.core[:, cores:])
+        token = self.ops.next_token(*self.best, self.core[:, :cores], self.core[:, cores:],
+                                    ops.load(self.mem["draw"]), op["softcap"], op["top_k"])
         sampled = ops.nl.ndarray(token.shape, dtype=UINT32, buffer=ops.nl.shared_hbm)
         for dst in (self.mem["token"], sampled):
             ops.nisa.dma_copy(dst=dst, src=token)

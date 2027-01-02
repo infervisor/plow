@@ -31,6 +31,8 @@ const LOAD_TILES: u32 = 144;
 const BLOCK: u32 = PARTITIONS;
 /// Ids of a vocabulary chunk: one PSUM bank.
 const CHUNK: u32 = 512;
+/// The most ids a sampled row keeps.
+const TOP_K: u32 = 64;
 const ACT: &str = "gelu_tanh";
 /// Above about this many, neuronx-cc 2.29 builds a coarse dependency graph and the 32-row step takes
 /// half as long again.
@@ -623,7 +625,14 @@ fn decode(
         }
     }
     plan.push(None, Op::Head { x: "normed".into() }, &[])?;
-    plan.push(None, Op::NextToken, &[])?;
+    if cfg.softcap <= 0.0 {
+        return Err("a head without a final softcap".into());
+    }
+    let token = Op::NextToken {
+        softcap: cfg.softcap,
+        top_k: TOP_K,
+    };
+    plan.push(None, token, &[])?;
     Ok(plan.stages)
 }
 

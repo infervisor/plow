@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tile_program::dtype_name;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -270,8 +270,12 @@ pub enum Op {
     Head {
         x: String,
     },
-    /// The best id over all cores, for the host and for the next step.
-    NextToken,
+    /// An id per row over all cores, for the host and for the next step, by the row's draw
+    /// (`neuron_packet::Kind::Draw`) from the softmax of `softcap * tanh(score / softcap)`.
+    NextToken {
+        softcap: f32,
+        top_k: u32,
+    },
     /// Quantize a sequence's full open block of keys and zero the scale of the block the ring opens next.
     SealSliding {
         slot: u32,

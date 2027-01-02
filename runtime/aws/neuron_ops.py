@@ -22,6 +22,8 @@ P = 128
 FP8_MAX = 240.0
 # FP32 columns of a PSUM bank. A matmul result must not cross banks.
 BANK = 512
+# What a score is replaced by once it is taken.
+LOWEST = -3e38
 ACTIVATIONS = {"gelu_tanh": nl.gelu_apprx_tanh}
 
 
@@ -48,6 +50,35 @@ def copied(src, dtype=FP32):
 def binary(a, b, op=nl.multiply, dst=None, dtype=FP32):
     dst = sbuf(*a.shape, dtype=dtype) if dst is None else dst
     nisa.tensor_tensor(dst=dst, data1=a, data2=b, op=op)
+    return dst
+
+
+def scaled(x, op, operand, then=None, by=None, dtype=FP32):
+    """`x op operand`, then `then by`; an operand is a number or one value per row."""
+    second = dict(op1=then, operand1=by) if then else {}
+    dst = sbuf(*x.shape, dtype=dtype)
+    nisa.tensor_scalar(dst=dst, data=x, op0=op, operand0=operand, **second)
+    return dst
+
+
+def reduced(x, op, axis=1):
+    dst = sbuf(*x.shape[:axis], *((1,) if len(x.shape) == 2 else ()))
+    nisa.tensor_reduce(dst=dst, op=op, data=x, axis=axis)
+    return dst
+
+
+def running(x):
+    """The running sum of every row."""
+    dst = sbuf(*x.shape)
+    nisa.tensor_scalar_cumulative(dst=dst, src=x, op0=nl.multiply, op1=nl.add, imm0=1.0)
+    return dst
+
+
+def shifted(x):
+    """Every row moved on by one column, from a zero."""
+    dst = sbuf(*x.shape)
+    nisa.memset(dst[:, :1], 0.0)
+    nisa.tensor_copy(dst=dst[:, 1:], src=x[:, :x.shape[1] - 1])
     return dst
 
 
@@ -622,6 +653,19 @@ class Ops:
             nisa.nc_find_index8(dst=where[:, c], data=logits, vals=best[:, c])
         return best, where
 
+    def largest(self, values, count):
+        """The `count` largest of every row, descending. Of equal values on both sides of a multiple of eight,
+        one may be missing."""
+        out = sbuf(self.rows, count)
+        for at in range(0, count, 8):
+            nisa.max8(dst=out[:, at:at + 8], src=values)
+            if at + 8 < count:
+                smaller, rest = sbuf(*values.shape, dtype=nl.uint8), sbuf(*values.shape)
+                nisa.tensor_scalar(dst=smaller, data=values, op0=nl.less, operand0=out[:, at + 7:at + 8])
+                nisa.select_reduce(dst=rest, predicate=smaller, on_true=values, on_false=LOWEST)
+                values = rest
+        return out
+
     def argmax(self, scores, ids):
         """Row-wise largest score and its id."""
         rows = self.rows
@@ -631,19 +675,95 @@ class Ops:
         nisa.tensor_reduce(dst=out, op=nl.maximum, data=binary(chosen, ids), axis=1)
         return top, out
 
-    def next_token(self, best, where, one_hot, first_ids):
-        """Every core puts its best token in its own slot of a zeroed row; the sum gathers them."""
-        rows, n, cores = self.rows, self.shape["vocab_chunks"], one_hot.shape[1]
-        every_eighth = [[n * 8, rows], [8, n]]
-        scores = copied(best.ap(every_eighth))
-        ids = copied(where.ap(every_eighth))
-        top, token = self.argmax(scores, binary(ids, first_ids[:rows], nl.add))
-        slots = sbuf(rows, 2 * cores)
-        for i, value in enumerate((top, token)):
-            nisa.tensor_scalar(dst=slots[:, i * cores:(i + 1) * cores], data=one_hot[:rows],
+    def next_token(self, best, where, one_hot, first_ids, draw, softcap, most):
+        """A token per row, `draw [rows, 4]`: 1 / temperature, u, top_p, top_k. The probabilities are the
+        softmax of `softcap * tanh(score / softcap) / temperature`. A row keeps its `top_k` most likely ids, of
+        those the fewest that reach `top_p`, and takes the id at `u` of their mass from the most likely one
+        down. Past `most` ids a row without either limit goes on chunk by chunk.
+        1 / temperature = 0: the most likely id."""
+        rows, cores = self.rows, one_hot.shape[1]
+        n = self.shape["vocab_chunks"] * 8
+        one_hot = one_hot[:rows]
+        scores, ids = best.reshape((rows, n)), copied(where.reshape((rows, n)))
+        first = copied(first_ids[:rows])
+        for k in range(8):
+            column = ids.ap([[n, rows], [8, n // 8]], offset=k)
+            binary(column, first, nl.add, dst=column)
+        every_eighth = [[n, rows], [8, n // 8]]
+        top, top_id = self.argmax(copied(scores.ap(every_eighth)), copied(ids.ap(every_eighth)))
+
+        per_degree, u, top_p, top_k = (draw[:, k:k + 1] for k in range(4))
+        sharpness = scaled(per_degree, nl.multiply, softcap)
+
+        def squash(x):
+            out = sbuf(*x.shape)
+            nisa.activation(dst=out, op=nl.tanh, data=x, scale=1 / softcap)
+            return out
+
+        def weigh(x, highest):
+            out = sbuf(*x.shape)
+            nisa.activation(dst=out, op=nl.exp, data=scaled(x, nl.subtract, highest, nl.multiply, sharpness))
+            return out
+
+        # Every core fills its own slot of a zeroed row: its largest scores, then its mass, best score and id.
+        squashed = squash(scores)
+        mass = reduced(weigh(squashed, reduced(squashed, nl.maximum)), nl.add)
+        own, slots = self.largest(scores, most), sbuf(rows, cores * (most + 3))
+        for c in range(cores):
+            nisa.tensor_scalar(dst=slots[:, c * most:(c + 1) * most], data=own, op0=nl.multiply,
+                               operand0=one_hot[:, c:c + 1])
+        for i, value in enumerate((mass, top, top_id)):
+            nisa.tensor_scalar(dst=slots[:, cores * (most + i):cores * (most + i + 1)], data=one_hot,
                                op0=nl.multiply, operand0=value)
         slots = self.exchange(slots, self.chip, FP32)
-        return copied(self.argmax(slots[:, :cores], slots[:, cores:])[1], UINT32)
+        all_own = slots[:, :cores * most]
+        masses, tops, top_ids = (slots[:, cores * (most + i):cores * (most + i + 1)] for i in range(3))
+        greedy = self.argmax(tops, top_ids)[1]
+
+        # The most likely ids of all cores, their running mass, and the ones the row keeps.
+        likely = self.largest(all_own, most)
+        squashed_likely = squash(likely)
+        highest = copied(squashed_likely[:, :1])
+        up_to = running(weigh(squashed_likely, highest))
+        before = shifted(up_to)
+        masses = binary(masses, weigh(squash(tops), highest))
+        total = reduced(masses, nl.add)
+        ones = sbuf(rows, most)
+        nisa.memset(ones, 1.0)
+        kept = binary(scaled(before, nl.less, binary(top_p, total)),
+                      scaled(running(ones), nl.less_equal, top_k))
+        unlimited = binary(scaled(top_k, nl.greater, float(most)), scaled(top_p, nl.greater_equal, 1.0))
+        target = binary(u, binary(reduced(binary(up_to, kept), nl.maximum), binary(unlimited, total),
+                                  nl.maximum))
+        reached = binary(scaled(up_to, nl.greater_equal, target), kept)
+        among_likely = reduced(reached, nl.maximum)
+        score, unused = sbuf(rows, 1), sbuf(rows, most)
+        nisa.select_reduce(dst=unused, predicate=scaled(reached, nl.greater, 0.0, dtype=nl.uint8),
+                           on_true=likely, on_false=LOWEST, reduce_res=score,
+                           reduce_cmd=nisa.reduce_cmd.reset_reduce)
+        likely_id = reduced(binary(scaled(scores, nl.equal, score), ids), nl.maximum)
+
+        # Past them: the core whose remaining mass holds the target, then its own ids chunk by chunk.
+        least = likely[:, most - 1:]
+        taken = binary(weigh(squash(all_own), highest), scaled(all_own, nl.greater_equal, least))
+        taken = reduced(taken.reshape((rows, cores, most)), nl.add, axis=2)
+        up_to_core = running(scaled(binary(masses, taken, nl.subtract), nl.maximum, 0.0))
+        left = binary(binary(target, up_to[:, most - 1:], nl.subtract), up_to_core[:, cores - 1:], nl.minimum)
+        before_core = shifted(up_to_core)
+        here = binary(scaled(before_core, nl.less, left), scaled(up_to_core, nl.greater_equal, left))
+        here = reduced(binary(here, one_hot), nl.maximum)
+        left = binary(left, reduced(binary(before_core, one_hot), nl.add), nl.subtract)
+        up_to_id = running(binary(weigh(squashed, highest), scaled(scores, nl.less, least)))
+        passed = scaled(up_to_id, nl.greater_equal, binary(left, up_to_id[:, n - 1:], nl.minimum))
+        other_id = reduced(binary(binary(passed, shifted(passed), nl.subtract), ids), nl.add)
+
+        found = self.either(among_likely, likely_id, binary(other_id, here))
+        sampled = reduced(self.exchange(scaled(one_hot, nl.multiply, found), self.chip, FP32), nl.maximum)
+        return copied(self.either(scaled(per_degree, nl.greater, 0.0), sampled, greedy), UINT32)
+
+    def either(self, condition, a, b):
+        """`a` where `condition` is one, `b` where it is zero."""
+        return binary(binary(a, condition), binary(b, scaled(condition, nl.multiply, -1.0, nl.add, 1.0)), nl.add)
 
     # Cache upkeep for one sequence. A `row` is a register with the sequence's row in the tensor.
 

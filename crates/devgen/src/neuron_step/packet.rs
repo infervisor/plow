@@ -14,7 +14,7 @@ use plow_asset::tile_program::{bytes_of, Io};
 
 use super::tables::{self, SlotColumn, SEAL_COLUMNS, SLOT_COLUMNS};
 use super::weights::{halved, le_bytes, Files, Packer, Packing, EXPERT_LAYERS};
-use super::{step_plan, Chip, BLOCK, CHUNK};
+use super::{step_plan, Chip, BLOCK, CHUNK, TOP_K};
 use crate::checkpoint::TensorReader;
 use crate::config::Cfg;
 
@@ -119,7 +119,7 @@ fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
             });
             return (reads, vec![]);
         }
-        Op::NextToken => (vec![], vec!["token"]),
+        Op::NextToken { .. } => (vec!["draw"], vec!["token"]),
         Op::SealSliding { .. } => (
             vec!["sliding_open", "seal_row"],
             vec!["sliding_kv", "sliding_k_scale"],
@@ -338,6 +338,11 @@ impl Builder<'_> {
             used(&format!("{name}.r{n}"), dtype, &shape, Share::Core, kind)
         };
         let found = match name {
+            "draw" => {
+                let kind = Box::new(|_| Kind::Draw { top_k: TOP_K });
+                let tensor = format!("draw.{}", spec.name);
+                Some(used(&tensor, Fp32, &[n, 4], Share::Core, kind))
+            }
             "hidden" => Some(scratch(Fp32)),
             "normed" => Some(scratch(Bf16)),
             _ => match name.strip_prefix(FROM) {
@@ -429,7 +434,7 @@ impl Builder<'_> {
                     in_place,
                 });
             }
-            if ops.iter().any(|o| o.op == Op::NextToken) {
+            if ops.iter().any(|o| matches!(o.op, Op::NextToken { .. })) {
                 let out = format!("sampled.r{}", chip.rows);
                 let kind = Box::new(|_| Kind::Sampled);
                 let u = used(&out, Uint32, &[chip.rows, 1], Share::Core, kind);
@@ -443,7 +448,8 @@ impl Builder<'_> {
                     });
                 }
             }
-            let collective = |o: &StepOp| matches!(o.op, Op::Exchange { .. } | Op::NextToken);
+            let collective =
+                |o: &StepOp| matches!(o.op, Op::Exchange { .. } | Op::NextToken { .. });
             stages.push(Stage {
                 neff: format!("{name}.neff"),
                 collective: ops.iter().any(collective),

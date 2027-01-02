@@ -23,7 +23,7 @@ if HAS_NKI:
     # Two sums fill their PSUM tiles in turns, which the simulator takes for a missing first matmul.
     warnings.filterwarnings("ignore", r"nc_matmul\(accumulate=True\) without")
 
-P, EPS = 128, 1e-6
+P, EPS, SOFTCAP = 128, 1e-6, 30.0
 SHAPE = {"hidden": 3, "eps": EPS, "heads": 2, "sliding_head": 2, "ring_blocks": 3, "global_head": 4,
          "global_blocks": 2, "experts": 128, "routed": 2, "expert_hidden": 176, "vocab_chunks": 2,
          "group": 1, "open_rows": 1}
@@ -59,6 +59,23 @@ def features(x):
 
 def tiles_of(y):
     return y.reshape(-1, P, y.shape[1]).transpose(1, 0, 2)
+
+
+def sampled(logits, per_degree, u, top_p, top_k):
+    """`text::sample` of plowrt over the best eight ids of each chunk, and whether it went past the 64 most
+    likely ids, where it takes them chunk by chunk."""
+    flat = logits.reshape(-1)
+    chunks = np.argsort(-flat.reshape(-1, 512), 1)[:, :8] + np.arange(flat.size // 512)[:, None] * 512
+    order = np.argsort(-flat[chunks.ravel()])
+    ids = chunks.ravel()[np.concatenate([order[:64], np.sort(order[64:])])]
+    squashed = SOFTCAP * np.tanh(np.float64(flat[ids]) / SOFTCAP)
+    weight = np.exp((squashed - squashed[0]) * per_degree)
+    up_to = np.cumsum(weight)
+    if top_k <= 64 or top_p < 1:
+        kept = min(int(top_k), 64, 1 + np.searchsorted(up_to, top_p * up_to[-1]))
+        up_to = up_to[:kept]
+    at = np.searchsorted(up_to, u * up_to[-1])
+    return ids[at], at >= 64
 
 
 @unittest.skipUnless(HAS_NKI, "needs the Neuron SDK")
@@ -429,20 +446,20 @@ class Ops(unittest.TestCase):
         got, = self.caches(cut, [scales], keep, np.int32([[n * blocks]]), rows=rows)
         np.testing.assert_array_equal(got, want.reshape(-1, 1))
 
-    def test_next_token_is_the_best_over_all_cores(self):
-        cores, chunks = 4, SHAPE["vocab_chunks"]
-        logits = random(cores, chunks, 512)
+    def next_tokens(self, logits, draws):
+        """The ids `[rows]` for `logits [cores, chunks, 512]`, the same for every row of `draws`."""
+        (cores, chunks, _), rows = logits.shape, len(draws)
 
-        def kernel(chunk, x, core):
-            o = ops.Ops(SHAPE, cores, 1)
+        def kernel(chunk, x, core, draw):
+            o = ops.Ops(shape(rows) | {"vocab_chunks": chunks}, cores, rows)
             core = ops.load(core)
             best, where = o.head(ops.load(x), iter([ops.load(chunk[c]) for c in range(chunks)]))
-            token = o.next_token(best, where, core[:, :cores], core[:, cores:])
-            out = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
+            token = o.next_token(best, where, core[:, :cores], core[:, cores:], ops.load(draw), SOFTCAP, 64)
+            out = nl.ndarray((rows, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
             ops.nisa.dma_copy(dst=out, src=token)
             return out
 
-        x = np.zeros((P, 3, 1), np.float32)
+        x = np.zeros((P, 3, rows), np.float32)
         x[0] = 1 / 3
         args = []
         for c in range(cores):
@@ -450,9 +467,28 @@ class Ops(unittest.TestCase):
             chunk[:, 0] = logits[c][:, None]
             first = [(c * chunks + k) * 512 for k in range(chunks)]
             core = np.tile(np.float32([float(i == c) for i in range(cores)] + first), (P, 1))
-            args.append((chunk, x, core))
+            args.append((chunk, x, core, np.float32(draws)))
         got = simulate_kernel_multi_rank(nki.jit(kernel), args, [{}] * cores, cores)
-        self.assertEqual({int(np.asarray(g).ravel()[0]) for g in got}, {int(logits.argmax())})
+        got = np.stack([np.asarray(g).ravel() for g in got])
+        self.assertTrue((got == got[0]).all())
+        return got[0]
+
+    def test_next_token_is_the_best_over_all_cores(self):
+        logits = random(4, 8, 512)
+        # Whatever else a greedy row draws.
+        got = self.next_tokens(logits, [[0, 0, 1, 1e9], [0, 0.99, 0.5, 3]])
+        self.assertEqual(got.tolist(), [logits.argmax()] * 2)
+
+    def test_next_token_samples_like_the_host(self):
+        logits = 2 * random(4, 8, 512)
+        limits = [(1, 1e9), (1, 64), (0.95, 64), (0.5, 1e9), (1, 5), (0.9, 1)]
+        u = np.random.default_rng(5).random(64)
+        # The most likely id, and ids past the 64 most likely ones.
+        u[0], u[6:24:6] = 0, [0.9, 0.97, 0.9999]
+        draws = [(1 / (0.5 + i % 4 / 2), u[i], *limits[i % 6]) for i in range(64)]
+        want = [sampled(logits, *draw) for draw in draws]
+        self.assertGreater(sum(past for _, past in want), 3)
+        self.assertEqual(self.next_tokens(logits, draws).tolist(), [token for token, _ in want])
 
 
 if __name__ == "__main__":
