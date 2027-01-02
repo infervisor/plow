@@ -798,10 +798,11 @@ class Ops:
         return out
 
     def routed_experts(self, logits, best, rank):
-        """Which of its best experts a one-row step runs on this core, as registers."""
+        """Which of its best experts a one-row step runs on this core, as registers. A logit that is NaN has no
+        place; it gives some expert of the table."""
         ids = sbuf(1, 8, dtype=UINT32)
         nisa.nc_find_index8(dst=ids, data=logits, vals=best)
-        ids = copied(ids, INT32)
+        ids = scaled(ids, nl.minimum, self.shape["experts"] - 1, dtype=INT32)
         places = (register(rank, self.first_routed + q) for q in range(self.shape["routed"]))
         return [register(copied(ids.ap([[8, 1], [1, 1]], scalar_offset=p, indirect_dim=1), INT32), 0)
                 for p in places]
