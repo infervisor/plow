@@ -561,11 +561,17 @@ Write these down before code. They are what reviewers and the next agent check.
   - Signs: NaN or wrong values that come and go with unrelated changes or the length of the program, or that
     differ between repeats. Foreign bytes times weight 0 stay hidden until one of them is NaN.
   - Check in a trace: each buffer keeps one address, and nothing else writes there between its first load and
-    its last read.
-  - Cure: make the buffer 64 bytes wider than any load fills, clear it once, and read those bytes at the very
-    end of the program into an output. Tested with 22 buffers in two layers, 80 repeats.
-  - No cure: `disable_address_rotation()`. One tile for all buffers gave right results but ran 3.5 times
-    slower, because every load then blocks all of them.
+    its last read. Right results and equal repeats are not enough: a program of four layers gave both while
+    its buffers moved.
+  - Cure: give the buffer a fixed address, `nl.ndarray(..., address=(0, offset))`. The compiler then holds it
+    from its first write to its last read. Use new buffers in every layer and never skip the first load into
+    one, so that nothing has to survive between layers. The compiler adds 16 KB to the offset. Checked in
+    traces of four layers.
+  - Or do not skip: let an absent entry read a row of zeros. For loads with a vector of indices that is the
+    only way.
+  - No cure: spare bytes that no load fills, read at the end of the program (holds in short programs, fails in
+    longer ones), and `disable_address_rotation()`. One tile for all buffers gives right results but runs 3.5
+    times slower, because every load then blocks all of them.
 * Offsets past 4 GiB are disputed. The scalar page supports them (int32 offsets count elements times
   stride; int64 works on HBM). AWS's GLM-5.3 kernel keeps every KV tensor under 4 GiB, citing the DMA's
   byte offset. Split KV pools at 4 GiB until plow tests it.
