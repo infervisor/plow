@@ -29,6 +29,11 @@ pub enum SlotStep {
 /// tick body cover them.
 pub trait SlotEngine: Send {
     fn prefill_buckets(&self) -> Vec<(usize, u32)>;
+    /// The rows of a prompt that a prefill takes together: a chunk starts at a multiple of it, ends at one
+    /// or with the prompt, and a part of a block costs a whole one. `None`: rows are independent.
+    fn prefill_block(&self) -> Option<u32> {
+        None
+    }
     fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> Result<u32>;
     fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], ch: Chunk) -> Result<()>;
     fn last_token(&self) -> Result<u32>;
@@ -189,6 +194,8 @@ pub struct CpuServe {
     /// Packed prefill (`PLOW_CPU_PACK_PREFILL`): the widest bucket `(program, rows)` a pack runs
     /// on, which a pack is offered against; `None` = off.
     pack: Option<(usize, u32)>,
+    /// [`SlotEngine::prefill_block`]: a packed launch may then also carry a part of a prompt.
+    block: Option<u32>,
     /// Prompt length a slot was prepared for packing with (0 = none). Its rows are not yet the
     /// prompt's, so it is never a prefix-share donor.
     pend: Vec<u32>,
@@ -250,9 +257,13 @@ impl CpuServe {
         }
         // No manifest: only an exact continuation resumes.
         let ring_slack = eng.ring_slack();
+        let block = eng.prefill_block();
         let pack = eng
             .pack_rows()
-            .filter(|_| crate::config::RuntimeConfig::get().cpu.pack_prefill && batch > 1)
+            .filter(|_| {
+                let on = || crate::config::RuntimeConfig::get().cpu.pack_prefill;
+                batch > 1 && (block.is_some() || on())
+            })
             .and_then(|rows| buckets.iter().copied().find(|&(_, t)| t == rows));
         let (share_kv, share_rows) = match eng.host_model() {
             Some(model) if crate::config::RuntimeConfig::get().cpu.prefix_share && batch > 1 => {
@@ -265,7 +276,7 @@ impl CpuServe {
             batch,
             prefix_share_tensors = share_kv.len(),
             packed_prefill = pack.is_some(),
-            token_batch = pack.is_some(),
+            token_batch = pack.is_some() && block.is_none(),
             rungs = ?decode_rungs,
             prefill_buckets = ?buckets,
             engine = %eng.describe(),
@@ -294,8 +305,9 @@ impl CpuServe {
             share_kv,
             share_rows,
             hist: vec![Vec::new(); batch],
-            token_batch: pack.is_some(),
+            token_batch: pack.is_some() && block.is_none(),
             pack,
+            block,
             pend: vec![0; batch],
             packed_tokens: Vec::new(),
             pend_seq: vec![0; batch],
@@ -582,6 +594,19 @@ impl CpuServe {
         }
     }
 
+    /// The rows of `slot` that the next launch of `widest` rows takes: whole blocks, the prompt that was
+    /// prepared first before the others. `None`: no room, or nothing to take.
+    fn block_share(&self, slot: usize, block: u32, widest: u32) -> Option<u32> {
+        let left = |s: usize| match self.live[s] {
+            true => 0,
+            false => self.pend[s].saturating_sub(self.pf_pos[s]),
+        };
+        let before = (0..self.batch).filter(|&s| self.pend_seq[s] < self.pend_seq[slot]);
+        let taken: u32 = before.map(|s| left(s).div_ceil(block)).sum();
+        let room = (widest / block).checked_sub(taken)?;
+        Some(left(slot).min(room * block)).filter(|&rows| rows > 0)
+    }
+
     /// Rows `[0, n)` of `slot` that hold its `hist`, that a prefill wrote, and that no ring has
     /// overwritten.
     fn intact_rows(&self, slot: usize) -> usize {
@@ -783,13 +808,18 @@ impl SeqEngine for CpuServe {
         Ok(())
     }
 
-    /// The slot's whole remaining prompt, offered against the widest packed bucket when it fits
+    /// With [`Self::block`] the slot's share of the next launch. Otherwise
+    /// the slot's whole remaining prompt, offered against the widest packed bucket when it fits
     /// one: then prefilling it alone would be a single chunk too, which the pack reproduces bit
     /// for bit. [`Self::advance_packed_prefill`] runs the narrowest bucket holding the pack.
     fn packable_prefill_span(&self, slot: usize, max_rows: u32) -> Option<PrefillSpan> {
         let (prog, widest) = self.pack?;
         let (n, c0) = (*self.pend.get(slot)?, self.pf_pos[slot]);
-        let rows = n.checked_sub(c0).filter(|&r| r > 0 && r <= widest)?;
+        let rows = match self.block {
+            Some(block) => self.block_share(slot, block, widest),
+            None => n.checked_sub(c0),
+        };
+        let rows = rows.filter(|&r| r > 0 && r <= widest)?;
         (!self.live[slot] && rows <= max_rows).then_some(PrefillSpan {
             row0: 0,
             n_rows: rows,
@@ -808,6 +838,7 @@ impl SeqEngine for CpuServe {
         }
         self.packed_tokens.clear();
         let mut pm = Vec::with_capacity(members.len());
+        let widest = self.pack.map_or(0, |(_, rows)| rows);
         for &(slot, prompt) in members {
             self.check_prompt(slot, prompt)?;
             if self.live[slot] || self.pend[slot] as usize != prompt.len() {
@@ -816,11 +847,16 @@ impl SeqEngine for CpuServe {
                 )));
             }
             let c0 = self.pf_pos[slot] as usize;
+            let rest = &prompt[c0..];
+            let rows = match self.block {
+                Some(block) => self.block_share(slot, block, widest).unwrap_or(0) as usize,
+                None => rest.len(),
+            };
             pm.push(PackMember {
                 slot,
                 c0: c0 as u32,
-                rows: &prompt[c0..],
-                sample: true,
+                rows: &rest[..rows],
+                sample: rows == rest.len(),
             });
         }
         if !self.share_kv.is_empty() {
@@ -1110,6 +1146,8 @@ mod tests {
         steps: VecDeque<[u32; 4]>,
         /// `+` per submitted step, `-` per completed one.
         log: Arc<std::sync::Mutex<String>>,
+        /// Prefills take whole blocks of this many rows.
+        block: Option<u32>,
     }
 
     fn token(pos: u32, id: u32) -> u32 {
@@ -1119,6 +1157,21 @@ mod tests {
     impl SlotEngine for Queue {
         fn prefill_buckets(&self) -> Vec<(usize, u32)> {
             vec![(0, 64)]
+        }
+        fn prefill_block(&self) -> Option<u32> {
+            self.block
+        }
+        fn pack_rows(&self) -> Option<u32> {
+            self.block.map(|_| 64)
+        }
+        fn prefill_packed(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
+            let mut log = self.log.lock().unwrap();
+            for m in members {
+                let end = if m.sample { "." } else { "" };
+                *log += &format!("{}:{}+{}{end} ", m.slot, m.c0, m.rows.len());
+            }
+            let ends = members.iter().filter(|m| m.sample);
+            Ok(ends.map(|m| m.slot as u32).collect())
         }
         fn prefill_slot(&mut self, _: usize, _: &[u32]) -> Result<u32> {
             unreachable!("prefill runs in chunks")
@@ -1183,6 +1236,33 @@ mod tests {
         let log = engine.log.clone();
         let serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
         (serve, log)
+    }
+
+    #[test]
+    fn prompts_fill_a_run_in_whole_blocks_oldest_first() {
+        let engine = Queue {
+            block: Some(16),
+            ..Queue::default()
+        };
+        let log = engine.log.clone();
+        let mut serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+        let prompts = [(2, 40), (0, 20), (1, 16)].map(|(slot, n)| (slot, vec![1; n]));
+        for (slot, prompt) in &prompts {
+            serve
+                .prepare_packed_prefill_slot(*slot, prompt, 64)
+                .unwrap();
+        }
+        let mut done = Vec::new();
+        for _ in 0..2 {
+            let fits = |p: &&(usize, Vec<u32>)| serve.packable_prefill_span(p.0, 64).is_some();
+            let run: Vec<_> = prompts.iter().filter(fits).collect();
+            let run: Vec<_> = run.iter().map(|p| (p.0, &p.1[..])).collect();
+            serve.advance_packed_prefill(&run).unwrap();
+            done.push(serve.take_packed_tokens());
+        }
+        assert_eq!(*log.lock().unwrap(), "2:0+40. 0:0+16 0:16+4. 1:0+16. ");
+        assert_eq!(done, [vec![(2, 2)], vec![(0, 0), (1, 1)]]);
+        assert!((0..4).all(|slot| serve.packable_prefill_span(slot, 64).is_none()));
     }
 
     /// `n` tokens of a prompt of `len` tokens decoded alone.
