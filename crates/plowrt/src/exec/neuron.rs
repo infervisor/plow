@@ -793,6 +793,16 @@ struct Prefilled {
     tiles: Vec<(usize, Place)>,
 }
 
+/// The runs up to `number` that may not have been waited for: those of the steps, and those that no step has
+/// taken over.
+fn queued_until(steps: &VecDeque<Step>, pending: &[Launch], number: u64) -> Vec<Launch> {
+    let taken = steps
+        .iter()
+        .flat_map(|s| s.before.iter().chain([&s.decode]));
+    let all = taken.chain(pending);
+    all.filter(|r| r.number <= number).copied().collect()
+}
+
 /// The slots of one chip.
 pub struct NeuronEngine {
     set: NeuronPrograms,
@@ -1178,6 +1188,11 @@ impl NeuronEngine {
         };
         let block = self.prefill.expect("it ran").block;
         let ends = tiles.iter().any(|(_, t)| ends_prompt(t));
+        // A first token is only as good as every run up to it, and a queued step may have taken them over.
+        let mut earlier = queued_until(&self.steps, &self.pending, run.number).into_iter();
+        let finished = earlier.try_for_each(|run| self.set.finish(run));
+        self.latch(finished)?;
+        self.pending.retain(|r| r.number > run.number);
         let read = self.set.prefilled(run, ends);
         let (ids, dropped) = self.latch(read)?;
         for (row, tile) in tiles {
@@ -1196,12 +1211,7 @@ impl NeuronEngine {
             };
             self.firsts.push((slot, first));
         }
-        // No step took them over, so nobody else will ask whether they failed.
-        let done = self.pending.iter().position(|r| r.number == run.number);
-        let mut before = self.pending.drain(..done.map_or(0, |i| i + 1));
-        let finished = before.try_for_each(|run| self.set.finish(run));
-        drop(before);
-        self.latch(finished)
+        Ok(())
     }
 
     /// The narrowest rung for `live` slots.
@@ -1618,6 +1628,32 @@ mod tests {
             fed(&step),
             [old, Some(NextId::Known(50)), Some(known), None]
         );
+    }
+
+    #[test]
+    fn a_first_token_waits_for_the_runs_that_a_step_took_over() {
+        let run = |number| Launch {
+            program: 0,
+            copy: 0,
+            number,
+        };
+        // A prompt's truncate and first prefill, a step that took them over, and its last prefill behind it.
+        let step = Step {
+            number: 0,
+            decode: run(3),
+            before: vec![run(1), run(2)],
+            rows: Vec::new(),
+            ids: None,
+        };
+        let steps = VecDeque::from([step]);
+        let of = |pending: &[Launch], number| -> Vec<u64> {
+            let runs = queued_until(&steps, pending, number);
+            runs.iter().map(|r| r.number).collect()
+        };
+        assert_eq!(of(&[run(4)], 4), [1, 2, 3, 4]);
+        // Not for what was queued behind it.
+        assert_eq!(of(&[run(4), run(5), run(6)], 5), [1, 2, 3, 4, 5]);
+        assert_eq!(of(&[], 2), [1, 2]);
     }
 
     #[test]
