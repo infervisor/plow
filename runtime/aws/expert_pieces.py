@@ -38,8 +38,8 @@ PIECE, CHOICES = 64, 8
 SPAN, CHOSEN = 2048.0, 2.0 ** 19
 # A slot holds `2^(SPREAD (choice - 4)) x input scale x (1 + row / 128)`. The input scale is a power of two from
 # `2^-LOWEST_SCALE` to `2^(SPREAD - LOWEST_SCALE - 1)`, or the slot is read wrongly. It is `2^ceil(log2(rms / 4.5))`
-# of a row behind a norm: a row of zeros has 1e-3 for its rms, and no row has more than the norm's largest weight,
-# which must not exceed 9,216. In Gemma 4 26B it is 322.
+# of a row behind a norm: a row of zeros has 1e-3 for its rms, and no row has more than the norm's largest weight.
+# plowc refuses a checkpoint where that is too large: `LARGEST_EXPERT_GAIN` of `devgen::neuron_step::tables`.
 SPREAD, LOWEST_SCALE = 24, 12
 EXPONENT = -(1 << 23)
 # Adding and subtracting it rounds an FP32 to the nearest whole number.

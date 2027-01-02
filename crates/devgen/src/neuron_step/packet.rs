@@ -749,6 +749,11 @@ pub struct Reach {
 /// An address counts up to here, then it wraps (docs/bringup/isa/trn2.md, section 8).
 const ADDRESSES: u64 = 1 << 32;
 
+pub(super) fn check_expert_norms(packer: &Packer) -> Result<(), String> {
+    let norm = "pre_feedforward_layernorm_2.weight";
+    packer.at_most(norm, tables::LARGEST_EXPERT_GAIN)
+}
+
 /// The rows that tell a copy of a tensor to do nothing, as the tables hold them.
 fn skipped(chip: &Chip, run: Option<&Run>) -> Vec<(&'static str, u64)> {
     let idle = tables::cache_row(chip, 0, 0, None);
@@ -1071,6 +1076,7 @@ impl NeuronStep {
             layout: &layout,
             halved: halved(),
         };
+        check_expert_norms(&packer)?;
         packer.write(&self.pack, &files)?;
         let plan = PackedWeights {
             version: PackedWeights::VERSION,

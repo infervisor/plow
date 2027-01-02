@@ -500,6 +500,22 @@ fn a_constant_that_no_program_can_use_is_refused() {
     assert!(gain(2817).unwrap_err().contains("2817 values, not 2816"));
 }
 
+#[test]
+fn a_norm_that_lifts_rows_out_of_the_plan_s_range_is_refused() {
+    let check = |value: u16| {
+        let norm = "layers.0.pre_feedforward_layernorm_2.weight";
+        let tensor = (norm, "BF16", &[2816][..]);
+        Shard::new("most", &[tensor], &value.to_le_bytes(), Value::Null)
+            .packed(packet::check_expert_norms)
+    };
+    // 9,216 and the next BF16, and its negative; infinite, and no number.
+    check(0x4610).unwrap();
+    check(0xc610).unwrap();
+    for value in [0x4611, 0xc611, 0x7f80, 0x7fc0] {
+        assert!(check(value).unwrap_err().contains("9216 is the most"));
+    }
+}
+
 /// Old executables and an old packet would load beside new weights of the same size.
 #[test]
 fn an_emission_that_fails_leaves_nothing_that_loads() {
@@ -516,6 +532,9 @@ fn an_emission_that_fails_leaves_nothing_that_loads() {
     };
     let norm: (&str, &str, &[usize]) = ("model.language_model.norm.weight", "BF16", &[2816]);
     assert!(fails(&[norm], &ONE, Value::Null).contains("checkpoint has no"));
+    let gain = "model.language_model.layers.0.pre_feedforward_layernorm_2.weight";
+    let (gain, large) = ((gain, "BF16", &[2816][..]), 0x4611u16.to_le_bytes());
+    assert!(fails(&[norm, gain], &large, Value::Null).contains("is the most"));
     assert!(!old("packet.json").exists() && !old(neff).exists());
     // Checkpoints it does not cover touch nothing.
     let head: (&str, &str, &[usize]) = ("lm_head.weight", "BF16", &[2, 2]);

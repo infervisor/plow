@@ -441,6 +441,17 @@ impl Packer<'_> {
         format!("{}layers.{l}.{name}", self.layout.prefix)
     }
 
+    /// No value of `name` is larger than `most`, in any layer.
+    pub fn at_most(&self, name: &str, most: f32) -> Packed<()> {
+        for tensor in (0..self.layout.layers).map(|l| self.layer(l, name)) {
+            let values = self.float(&tensor)?;
+            if let Some(v) = values.iter().find(|v| v.is_nan() || v.abs() > most) {
+                return Err(format!("{tensor}: {v}, and {most} is the most"));
+            }
+        }
+        Ok(())
+    }
+
     /// `[layers, 128, hidden tiles, experts]` BF16: the router matrix, hidden features on partitions.
     pub fn router(&self, out: &mut dyn Write) -> Packed<()> {
         let s = &self.layout.shape;

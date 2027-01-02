@@ -14,6 +14,10 @@ pub(super) const MASKED: f32 = -1e9;
 pub(super) const MASKED_BLOCK: f32 = -200.0;
 /// A row behind those of any expert tensor, so it is not loaded. Exact in FP32.
 pub(super) const PAST: u32 = 1 << 18;
+/// The largest weight of the norm before the experts. No row behind it has a larger rms, and the experts' plan reads
+/// a slot wrongly if the row's input scale, `2^ceil(log2(rms / 4.5))`, exceeds `2^11`: `LOWEST_SCALE` of
+/// `runtime/aws/expert_pieces.py`.
+pub(super) const LARGEST_EXPERT_GAIN: f32 = 4.5 * 2048.0;
 
 /// Columns of `position` in the program: cos and sin of sliding and of global layers per row, each row's
 /// ring mask, which of its ring blocks is open, the open block's mask of this core's open rows, and one for
