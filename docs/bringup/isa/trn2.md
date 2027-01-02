@@ -434,26 +434,66 @@ ids: at worst 0.07% of the probability at temperature 1.0, 2.5% at 1.5 and 29% a
 - An op whose fusion egglog did not approve fails the emit with the node and the weight. Add a fusion as a
   rule in `crates/rewrite` first, then a kernel.
 - `near_bytes` must be 0 for every core: expert and embedding weights have one copy or share per HBM stack.
-- Rungs share the weights and the position table. A rung of more than one row runs half of a stack's experts
-  per core, a slice of the tensors the 1-row rung reads by routed id. Each rung keeps its own caches, with
-  programs that seal a block, truncate a sequence and move one between rungs.
+- Rungs share the weights and the position table. Each keeps its own caches, with programs that seal a
+  block, truncate a sequence and move one between rungs.
+- A row at position `--max-ctx` is parked: it runs for no sequence, writes nothing, keeps its next token and
+  takes no part in the other rows' results. Each table has an entry for it.
 - A step is cut at layer boundaries into NEFFs below `max_instructions`. devgen estimates from the products
   an op issues; `step_program.py` counts and refuses a longer program. A cut hands on the residual and the
-  next layer's normed input, so the norm stays fused with the op before it.
+  next layer's normed input, so the norm stays fused with the op before it. The limit is 250,000: two
+  prefill programs of about 300,000 gave NaN from their 11th layer on with neuronx-cc 2.29, and were right in
+  shorter parts.
+- A row whose values are NaN returns an id of 2^30 or more, because comparing scores with a NaN finds none of
+  them the best and reads as token 0. plowrt refuses a packet whose programs do so while it loads, and fails
+  a step that does. plowc has no chip to run what it emits on, so it cannot check this itself.
 - A new op takes a variant in `plow_asset::step_plan::Op`, its arguments in `touches`
   (`devgen::neuron_step::packet`), a method in `neuron_ops.py` with its check in `test_neuron_ops.py`, and a
   method of the same name in `step_program.py`, which owns the loads. Replacing a kernel touches
   `neuron_ops.py` alone.
 
-Decode of 32 rows, 96 queued steps on one chip [plow measured]:
+**Listed experts.** A rung of more than one row lists the distinct experts of the batch on the chip, and the
+two cores of a stack load and run only those, each half of them, from fixed SBUF slots.
 
-| context | HBM per stack, both rungs | instructions per NEFF | ms per step |
-|---|---|---|---|
-| 2048 | 9.47 GB | 176,856 and 178,499 | 17.72 |
-| 16384 | 10.70 GB | 194,874 and 205,526 | 21.00 |
+- A program has a fixed number of slots, and an expert without one is left out: the result is wrong. With a
+  slot per expert, 64 a core, or 32 at 8 rows, that cannot happen.
+- 16 and 32 rows get a second, faster program with fewer slots, `decode_listed_...`. It returns the most
+  that any layer needed, and its `limit` names the exact program. Both run the experts they share in one
+  order, so a batch that fits gives the same bits on either. plowrt checks the count of every step and fails
+  one that is over.
+- A slot that stays empty still costs its products. Spread between full ones, empty slots give the next load
+  time: 8 rows take 0.25 ms less so than with the empty ones last.
+- The order of a sum depends on the whole batch, so a prompt's tokens can change with its neighbours, in
+  near ties.
+- Choose slots from prompts of many languages and topics. 64 prompts of one kind never needed more than 99
+  slots of a stack at 32 rows. Of 64 in 35 languages, code and tables, some needed 119.
 
-The prompts were the same short ones: a global layer reads every block it can hold, so the longer context
-costs its 3.3 ms whatever is cached.
+Distinct experts of a stack's batch, the most of any layer, per generated step [plow measured]:
+
+| rows | steps | median | p99 | most | slots per stack | steps that need more |
+|---|---|---|---|---|---|---|
+| 8 | 8,163 | 54 | 59 | 62 | 64 | cannot |
+| 16 | 6,034 | 80 | 89 | 94 | 92 | 4 |
+| 32 | 6,840 | 107 | 114 | 119 | 116 | 5 |
+
+Queued steps on one chip, 96 in a row [plow measured]:
+
+| rows | slots per core | instructions per NEFF at 2048 | ms per step at 2048 | at 16384 |
+|---|---|---|---|---|
+| 1 | | 41,666 | 3.29 | 3.43 |
+| 8 | 32 | 172,523 | 8.58 | 9.03 |
+| 16 | 46 | 243,957 | 11.31 | 12.61 |
+| 16, exact | 64 | 159,660 and 161,563 | 13.41 | 14.34 |
+| 32 | 58 | 159,873 and 161,782 | 15.78 | 18.93 |
+| 32, exact | 64 | 172,922 and 174,826 | 16.38 | 19.71 |
+
+The prompts are the same short ones at both contexts: a global layer reads every block it can hold. In
+plowrt, one step ahead and with the seals, 1, 8, 16 and 32 rows take 3.25, 8.89, 11.30 and 15.75 ms at 2048
+positions, and 3.38, 8.97, 12.55 and 18.89 ms at 16384. Two NEFFs cost about 0.6 ms more than one: a 32-row
+step of 295,000 instructions took 13.8 ms whole and 14.4 ms in two parts.
+
+`--neuron-keep-hidden` adds one op that stores each row's final hidden state, normed, in the scratch tensors
+`final.r<rows>.c<core>`, BF16 `[feature % 128, feature / 128, row]`. Score a packet's logits from it. The
+tokens are the same with it and without.
 
 ## 7. What a kernel plan must name
 
