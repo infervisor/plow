@@ -329,6 +329,23 @@ and chip for ten minutes, now with a store of 96 whole-slot copies in HBM (7 GB 
 - FP32 gate with reuse, on the prefill of 51.3 ms: PASS, top-1 97.1% with and 97.6% without, trimmed KL 0.080 and 0.088; 87% of its
   prompt tokens were reused.
 - Made-up conversations with four shared system prompts. Real traffic may share less.
+- The same gate with the 1, 8, 16 and 32 row decode, run through the engine and not over HTTP, 41 of 46 cases with reuse, 87% of the
+  prompt tokens reused. Why the new expert block is lower in both columns is not known:
+
+  | prefill | top-1, without / with reuse | trimmed KL, without / with | verdict |
+  |---|---|---|---|
+  | q6a | 97.9% / 97.7% | 0.082 / 0.084 | pass / pass |
+  | new expert block | 96.7% / 96.5% | 0.113 / 0.121 | pass / pass |
+  | vLLM on an H100 (peer) | 96.6% | 0.124 | |
+
+- More load on one chip, the same decode with the new expert block's prefill, one run each, no errors:
+
+  | new conversations per second | first token p50 / p90 / p99 ms | within 600 ms | between tokens p50 / p90 ms |
+  |---|---|---|---|
+  | 0.5 | 55 / 172 / 375 | 100% | 3.4 / 10.5 |
+  | 0.9 | 59 / 150 / 349 | 99.8% | 10.3 / 16.2 |
+
+- Room for 96 copies takes 6.95 GB of each HBM stack. It changes neither the start-up time nor the host memory.
 
 ### How full plowrt keeps the chip
 
