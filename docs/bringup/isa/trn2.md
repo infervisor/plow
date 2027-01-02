@@ -449,8 +449,8 @@ keeps the best 8 of every 512 ids, and `top_k` goes up to 64. A request with `to
 unlikely ids. The most seen on the texts tried, no bound: 0.07% of the probability at temperature 1.0, 2.5% at 1.5 and 29%
 at 2.0. Of level scores the most likely token is always the lower id, as in plowrt's own sampler, and so is every draw of
 a prefill. A decode's draw gives the turns of level scores to one of them: the exact order would cost a step 0.066 ms
-(3.37 ms at one row) [plow measured]. `plowrt` refuses `min_p`, penalties, `logit_bias`, `logprobs` and grammars, which
-need the logits on the host.
+(3.37 ms at one row), that of the most likely token costs nothing [plow measured]. `plowrt` refuses `min_p`, penalties,
+`logit_bias`, `logprobs` and grammars, which need the logits on the host.
 
 | file | written by | holds |
 |---|---|---|
@@ -661,7 +661,9 @@ Write these down before code. They are what reviewers and the next agent check.
 * **An index can wrap into the tensor again** [plow measured]. The chip counts the address of a row in bytes
   modulo 2^32, and NKI's simulator does not. Row 1e7 of 7,744 bytes is 77.4 GB past the start and 130 MB after the
   wrap, so the load is not skipped: it brings foreign rows. Keep an index that is to be skipped behind the
-  tensor and, with all that is added to it, below 4 GiB.
+  tensor and, with all that is added to it, below 4 GiB. It is a matter of safety, not of speed: a decode that
+  loaded foreign experts into its empty slots took 3.37, 9.25, 13.5 and 19.0 ms at 1, 8, 16 and 32 rows, and takes
+  the same without them.
 * **A `dma_transpose` with a skipped index hangs the core** [plow measured], in `oob_mode=skip` too. Let an absent
   entry read row 0 and give it the weight zero.
 * **A skipped plain write can let the copy before it be overwritten** [plow measured]. A copy with a
