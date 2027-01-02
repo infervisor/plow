@@ -3424,6 +3424,7 @@ fn prefill_test_slot() -> (Option<Slot>, crate::serve::stream::ChunkReceiver) {
             prompt_ids: vec![1, 2, 3],
             out_ids: Vec::new(),
             draw_history: Default::default(),
+            first_due: false,
             dev_pen_counted: usize::MAX,
             gen: GenParams::default(),
             respond: respond.into(),

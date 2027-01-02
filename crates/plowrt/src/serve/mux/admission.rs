@@ -899,6 +899,7 @@ pub(super) fn admit_session(
         prompt_ids: job.prompt_ids,
         out_ids: Vec::new(),
         draw_history: Default::default(),
+        first_due: false,
         dev_pen_counted: usize::MAX,
         gen: job.gen,
         arrived: job.arrived,

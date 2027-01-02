@@ -88,6 +88,12 @@ pub trait SlotEngine: Send {
     }
     /// The draw for the first token of the prompt that `slot` prefills next.
     fn first_draw(&mut self, _slot: usize, _draw: Draw) {}
+    /// With a [`Self::lookahead`] a prefill is only queued too, and its tokens are left out of
+    /// what it returns. This waits for them: the first token of each prompt that ended since the last
+    /// call. A step queued before it may feed them already, as the token of the step before.
+    fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
+        Ok(Vec::new())
+    }
     /// Row `row` of the last program's softcapped logits as f32; `false` = not available.
     fn logits_row(&self, _row: usize, _out: &mut Vec<f32>) -> bool {
         false
@@ -218,6 +224,10 @@ pub struct CpuServe {
     prefill_turn: usize,
     /// Steps the engine has queued ([`SlotEngine::submit_step`]), oldest first: what each fed.
     queued: VecDeque<Box<[Option<Fed>]>>,
+    /// The slots whose prompts are in, but not yet read: [`SlotEngine::first_tokens`].
+    unread: Vec<usize>,
+    /// For the token after a prompt's first, by slot.
+    second_draw: Vec<Draw>,
     /// Counts each slot's sequences, so a queued step's token cannot reach the slot's next one.
     sequence: Vec<u64>,
 }
@@ -322,6 +332,8 @@ impl CpuServe {
             next_seq: 0,
             prefill_turn: 0,
             queued: VecDeque::new(),
+            unread: Vec::new(),
+            second_draw: vec![Draw::GREEDY; batch],
             sequence: vec![0; batch],
         })
     }
@@ -419,9 +431,19 @@ impl CpuServe {
         if self.pf_pos[slot] < n {
             return Ok(None);
         }
+        if self.eng.lookahead() > 0 {
+            self.admit_unread(slot, prompt);
+            return Ok(None);
+        }
         let tok = self.eng.last_token()?;
         self.admit_prefilled(slot, prompt, tok);
         Ok(Some(tok))
+    }
+
+    /// The prompt's last run is queued; [`SeqEngine::first_tokens`] gives its token.
+    fn admit_unread(&mut self, slot: usize, prompt: &[u32]) {
+        self.admit_prefilled(slot, prompt, 0);
+        self.unread.push(slot);
     }
 
     /// Embed `id` at the slot's position and return the greedy next token
@@ -519,7 +541,8 @@ impl CpuServe {
             self.queued.pop_front();
             self.eng.complete_step(&mut out)?;
         }
-        if self.queued.is_empty() {
+        let overtaken = self.queued.is_empty();
+        if overtaken {
             let first = |f: &Ahead| SlotStep::Feed {
                 pos: self.pos[f.slot],
                 id: Some(f.token),
@@ -543,6 +566,21 @@ impl CpuServe {
                     false => SlotStep::Park { pos },
                 };
                 next.push((f.slot, step));
+            }
+            // The device has the first token of an ended prompt only until a step parks its slot, as the
+            // one above did.
+            for &slot in self.unread.iter().filter(|_| !overtaken) {
+                let (pos, draw) = (self.pos[slot], self.second_draw[slot]);
+                if (pos as usize) < self.max_ctx {
+                    next.push((
+                        slot,
+                        SlotStep::Feed {
+                            pos,
+                            id: None,
+                            draw,
+                        },
+                    ));
+                }
             }
             if next.iter().any(|(_, n)| matches!(n, SlotStep::Feed { .. })) {
                 self.submit(next)?;
@@ -591,6 +629,7 @@ impl CpuServe {
                 self.pf_pos[slot]
             };
             self.live[slot] = false;
+            self.unread.retain(|&s| s != slot);
             self.sequence[slot] += 1;
             self.pos[slot] = 0;
             self.pf_pos[slot] = 0;
@@ -762,8 +801,22 @@ impl SeqEngine for CpuServe {
         matches!(self.eng.sampling_limit(), Some(SamplingLimit::TopK(_)))
     }
 
-    fn first_draw(&mut self, slot: usize, draw: Draw) {
-        self.eng.first_draw(slot, draw)
+    fn first_draws(&mut self, slot: usize, draws: [Draw; 2]) {
+        self.eng.first_draw(slot, draws[0]);
+        self.second_draw[slot] = draws[1];
+    }
+
+    fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
+        let unread = std::mem::take(&mut self.unread);
+        if unread.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tokens = self.eng.first_tokens()?;
+        tokens.retain(|(slot, _)| unread.contains(slot));
+        for &(slot, token) in &tokens {
+            self.next_id[slot] = token;
+        }
+        Ok(tokens)
     }
 
     fn batch(&self) -> usize {
@@ -888,9 +941,12 @@ impl SeqEngine for CpuServe {
             }
         };
         let mut toks = toks.into_iter().enumerate();
+        let later = self.eng.lookahead() > 0;
         for (mb, &(_, prompt)) in pm.iter().zip(members) {
             self.pf_pos[mb.slot] += mb.rows.len() as u32;
-            if mb.sample {
+            if mb.sample && later {
+                self.admit_unread(mb.slot, prompt);
+            } else if mb.sample {
                 let (row, tok) = toks.next().expect("one token per sampled member");
                 self.admit_prefilled(mb.slot, prompt, tok);
                 self.lp_row[mb.slot] = row;
@@ -1029,7 +1085,11 @@ impl SeqEngine for CpuServe {
     }
 
     fn prefill_frontier(&self, slot: usize) -> Option<usize> {
-        (slot < self.batch).then(|| self.pf_pos[slot] as usize)
+        let at = match self.unread.contains(&slot) {
+            true => &self.pos,
+            false => &self.pf_pos,
+        };
+        at.get(slot).map(|&rows| rows as usize)
     }
 
     fn resume_slot(&mut self, slot: usize, rows: usize) -> usize {
@@ -1159,11 +1219,20 @@ mod tests {
     struct Queue {
         next: [u32; 4],
         steps: VecDeque<[u32; 4]>,
-        /// `+` per submitted step, `-` per completed one.
+        /// `+` per submitted step, `-` per completed one, `p` per prefill and `f` per wait for first
+        /// tokens.
         log: Arc<std::sync::Mutex<String>>,
         /// Prefills take whole blocks of this many rows.
         block: Option<u32>,
+        /// Prompts that ended and were not asked for.
+        ended: Vec<usize>,
     }
+
+    /// The token every prompt ends with.
+    const FIRST: u32 = 5;
+
+    /// The entry of a slot that a step has parked.
+    const LOST: u32 = 9999;
 
     fn token(pos: u32, id: u32) -> u32 {
         (pos * 31 + id * 7) % 1009
@@ -1206,16 +1275,29 @@ mod tests {
                 *log += &format!("{}:{}+{}{end} ", m.slot, m.c0, m.rows.len());
             }
             let ends = members.iter().filter(|m| m.sample);
-            Ok(ends.map(|m| m.slot as u32).collect())
+            for m in ends {
+                self.next[m.slot] = FIRST;
+                self.ended.push(m.slot);
+            }
+            Ok(Vec::new())
         }
         fn prefill_slot(&mut self, _: usize, _: &[u32]) -> Result<u32> {
             unreachable!("prefill runs in chunks")
         }
-        fn prefill_slot_chunk(&mut self, _: usize, _: &[u32], _: Chunk) -> Result<()> {
+        fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], ch: Chunk) -> Result<()> {
+            self.log.lock().unwrap().push('p');
+            if (ch.c0 + ch.clen) as usize == prompt.len() {
+                self.next[slot] = FIRST;
+                self.ended.push(slot);
+            }
             Ok(())
         }
         fn last_token(&self) -> Result<u32> {
-            Ok(5)
+            unreachable!("its prefills are queued")
+        }
+        fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
+            self.log.lock().unwrap().push('f');
+            Ok(self.ended.drain(..).map(|slot| (slot, FIRST)).collect())
         }
         fn decode_step_batched_at(
             &mut self,
@@ -1235,9 +1317,10 @@ mod tests {
                 *next = match *slot {
                     SlotStep::Feed { pos, id, draw: d } => {
                         assert!(d == draw(pos) || d == Draw::GREEDY);
+                        assert!(id.is_some() || *next != LOST);
                         token(pos, id.unwrap_or(*next))
                     }
-                    SlotStep::Park { .. } => 9999,
+                    SlotStep::Park { .. } => LOST,
                 };
             }
             self.steps.push_back(self.next);
@@ -1296,16 +1379,26 @@ mod tests {
             let run: Vec<_> = prompts.iter().filter(fits).collect();
             let run: Vec<_> = run.iter().map(|p| (p.0, &p.1[..])).collect();
             serve.advance_packed_prefill(&run).unwrap();
-            done.push(serve.take_packed_tokens());
+            assert!(serve.take_packed_tokens().is_empty());
+            done.push(serve.first_tokens().unwrap());
         }
-        assert_eq!(*log.lock().unwrap(), "2:0+40. 0:0+16 0:16+4. 1:0+16. ");
-        assert_eq!(done, [vec![(2, 2)], vec![(0, 0), (1, 1)]]);
+        assert_eq!(*log.lock().unwrap(), "2:0+40. 0:0+16 f0:16+4. 1:0+16. f");
+        assert_eq!(done, [vec![(2, FIRST)], vec![(0, FIRST), (1, FIRST)]]);
         assert!((0..4).all(|slot| serve.packable_prefill_span(slot, 64).is_none()));
+    }
+
+    /// The first token of a prompt of `len` tokens.
+    fn first(serve: &mut CpuServe, slot: usize, len: usize) -> u32 {
+        assert_eq!(serve.prefill_chunk(slot, &vec![1; len], 64).unwrap(), None);
+        let firsts = serve.first_tokens().unwrap();
+        assert_eq!(firsts.len(), 1);
+        assert_eq!(firsts[0].0, slot);
+        firsts[0].1
     }
 
     /// `n` tokens of a prompt of `len` tokens decoded alone.
     fn alone(len: u32, n: usize) -> Vec<u32> {
-        let steps = (len..).scan(5, |id, pos| {
+        let steps = (len..).scan(FIRST, |id, pos| {
             *id = token(pos, *id);
             Some(*id)
         });
@@ -1329,12 +1422,7 @@ mod tests {
             for step in 0..40 {
                 for (i, &(slot, len, from, _)) in turns.iter().enumerate() {
                     if from == step {
-                        feed[i] = Some(
-                            serve
-                                .prefill_chunk(slot, &vec![1; len], 64)
-                                .unwrap()
-                                .unwrap(),
-                        );
+                        feed[i] = Some(first(&mut serve, slot, len));
                     }
                 }
                 let live: Vec<_> = (0..turns.len()).filter(|&i| feed[i].is_some()).collect();
@@ -1366,26 +1454,82 @@ mod tests {
     #[test]
     fn the_next_step_is_queued_before_the_host_waits() {
         let (mut serve, log) = queue();
-        let mut id = serve.prefill_chunk(0, &[1; 8], 64).unwrap().unwrap();
+        let mut id = first(&mut serve, 0, 8);
         for left in (0..4).rev() {
             let feed = ahead(&serve, 0, id, left > 0);
             id = serve.step_batch_ahead(&[feed]).unwrap()[0].1;
         }
-        assert_eq!(*log.lock().unwrap(), "++-+-+--");
+        assert_eq!(*log.lock().unwrap(), "pf++-+-+--");
         // Without leave to look ahead, each step is waited for.
         serve.step_batch(&[(0, id)]).unwrap();
         assert!(log.lock().unwrap().ends_with("--+-"));
     }
 
     #[test]
+    fn a_finished_step_is_handed_out_before_the_wait_for_a_first_token() {
+        let (mut serve, log) = queue();
+        let mut ids = vec![first(&mut serve, 0, 8)];
+        let feed = ahead(&serve, 0, ids[0], true);
+        ids.push(serve.step_batch_ahead(&[feed]).unwrap()[0].1);
+        assert_eq!(*log.lock().unwrap(), "pf++-");
+
+        // Slot 1's prompt ends behind the step in flight, which is the one that answers.
+        assert_eq!(serve.prefill_chunk(1, &[1; 9], 64).unwrap(), None);
+        let feed = ahead(&serve, 0, ids[1], true);
+        let got = serve.step_batch_ahead(&[feed]).unwrap();
+        assert_eq!(got.len(), 1);
+        ids.push(got[0].1);
+        assert_eq!(serve.first_tokens().unwrap(), [(1, FIRST)]);
+        assert_eq!(*log.lock().unwrap(), "pf++-p+-f");
+
+        // The step queued in between has fed slot 1 already.
+        let feeds = [
+            ahead(&serve, 0, ids[2], true),
+            ahead(&serve, 1, FIRST, true),
+        ];
+        let got = serve.step_batch_ahead(&feeds).unwrap();
+        ids.push(got[0].1);
+        assert_eq!(ids[1..], alone(8, 3));
+        assert_eq!(got[1..], [(1, alone(9, 1)[0])]);
+
+        // Nobody waits for a slot that was given up meanwhile.
+        serve.prefill_chunk(2, &[1; 9], 64).unwrap();
+        serve.release(2);
+        assert!(serve.first_tokens().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_prompt_that_ends_while_no_step_is_queued_starts_after_the_host_read_its_token() {
+        let (mut serve, log) = queue();
+        let mut ids = vec![first(&mut serve, 0, 8)];
+        assert_eq!(serve.prefill_chunk(1, &[1; 9], 64).unwrap(), None);
+        let feed = ahead(&serve, 0, ids[0], true);
+        ids.push(serve.step_batch_ahead(&[feed]).unwrap()[0].1);
+        assert_eq!(serve.first_tokens().unwrap(), [(1, FIRST)]);
+        assert_eq!(*log.lock().unwrap(), "pfp++-f");
+        let mut late = vec![FIRST];
+        while late.len() < 4 {
+            let feeds = [
+                ahead(&serve, 0, *ids.last().unwrap(), true),
+                ahead(&serve, 1, *late.last().unwrap(), true),
+            ];
+            for (slot, id) in serve.step_batch_ahead(&feeds).unwrap() {
+                [&mut ids, &mut late][slot].push(id);
+            }
+        }
+        assert_eq!(ids[1..], alone(8, ids.len() - 1));
+        assert_eq!(late[1..], alone(9, 3));
+    }
+
+    #[test]
     fn no_step_is_queued_past_the_context() {
         let (mut serve, log) = queue();
-        let mut id = serve.prefill_chunk(0, &[1; 62], 64).unwrap().unwrap();
+        let mut id = first(&mut serve, 0, 62);
         for _ in 62..64 {
             let feed = ahead(&serve, 0, id, true);
             id = serve.step_batch_ahead(&[feed]).unwrap()[0].1;
         }
-        assert_eq!(*log.lock().unwrap(), "++--");
+        assert_eq!(*log.lock().unwrap(), "pf++--");
         let feed = ahead(&serve, 0, id, true);
         assert!(serve.step_batch_ahead(&[feed]).is_err());
     }

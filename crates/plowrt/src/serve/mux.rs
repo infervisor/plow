@@ -1197,6 +1197,8 @@ struct Slot {
         allow(dead_code)
     )]
     draw_history: crate::serve::SeededHistory,
+    /// Its prompt is in, and the engine still owes the first token: `SeqEngine::first_tokens`.
+    first_due: bool,
     /// GPU-path prefill frontier: prompt tokens consumed so far by
     /// `prefill_chunk`. `step == 0 && pf_pos < prompt_ids.len()` = mid-prefill.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1274,8 +1276,15 @@ struct Slot {
 }
 
 impl Slot {
+    /// The engine has the first `rows` of the prompt. `queues`: of the whole prompt without its first
+    /// token.
+    fn prefilled_to(&mut self, rows: usize, queues: bool) {
+        self.pf_pos = rows;
+        self.first_due = queues && rows >= self.prompt_ids.len();
+    }
+
     fn needs_prefill(&self) -> bool {
-        self.step == 0 && self.import.is_none()
+        self.step == 0 && self.import.is_none() && !self.first_due
     }
 
     fn waiting_import(&self, can_prepare: bool) -> bool {

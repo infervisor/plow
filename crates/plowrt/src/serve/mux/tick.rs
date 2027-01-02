@@ -1442,7 +1442,7 @@ pub(super) fn run_one_tick(
                 let waiting = slots.iter_mut().enumerate().take(b);
                 for (i, slot) in waiting.filter_map(|(i, s)| Some((i, s.as_mut()?))) {
                     if slot.needs_prefill() && slot.pf_pos == 0 {
-                        e.first_draw(i, slot_draws_ahead(slot)[0]);
+                        e.first_draws(i, slot_draws_ahead(slot));
                     }
                 }
             } else if !e.host_sampling()
@@ -2383,7 +2383,7 @@ pub(super) fn run_one_tick(
                                         slots[i]
                                             .as_mut()
                                             .expect("packed member still occupies its slot")
-                                            .pf_pos = frontier;
+                                            .prefilled_to(frontier, e.lookahead() > 0);
                                     }
                                 }
                                 Err(i) => {
@@ -2593,7 +2593,7 @@ pub(super) fn run_one_tick(
                         match pf {
                             Ok(None) => {
                                 if let Some(slot) = slots[i].as_mut() {
-                                    slot.pf_pos = frontier;
+                                    slot.prefilled_to(frontier, e.lookahead() > 0);
                                 }
                             }
                             Ok(Some(token)) => {
@@ -2657,6 +2657,16 @@ pub(super) fn run_one_tick(
                     .any(|s| s.as_ref().is_some_and(|s| s.needs_prefill()));
                 if amd_defer_decode(rt.pf_defer_decode, prefill_remains) {
                     tracing::debug!("amd: decode deferred while prefill remains");
+                    seq_first_tokens(
+                        e,
+                        &mut slots,
+                        &arena,
+                        bundle,
+                        &stop,
+                        &mut tokens_this_tick,
+                        &mut pd_exports,
+                        &mut tick_fault,
+                    );
                     return (slots, bufs, obs, tokens_this_tick, true, tick_fault, None);
                 }
             }
@@ -2680,6 +2690,16 @@ pub(super) fn run_one_tick(
                 .collect();
             let mut decode_progress = None;
             if feeds.is_empty() {
+                seq_first_tokens(
+                    e,
+                    &mut slots,
+                    &arena,
+                    bundle,
+                    &stop,
+                    &mut tokens_this_tick,
+                    &mut pd_exports,
+                    &mut tick_fault,
+                );
                 return (
                     slots,
                     bufs,
@@ -2851,6 +2871,17 @@ pub(super) fn run_one_tick(
             if let Some(t) = pk_t {
                 packlog::record(0, t.elapsed().as_nanos() as u64, false, true, pk_rows);
             }
+            // Only now: the step's tokens do not wait for a prompt's first one.
+            seq_first_tokens(
+                e,
+                &mut slots,
+                &arena,
+                bundle,
+                &stop,
+                &mut tokens_this_tick,
+                &mut pd_exports,
+                &mut tick_fault,
+            );
             return (
                 slots,
                 bufs,

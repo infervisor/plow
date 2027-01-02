@@ -395,6 +395,58 @@ pub(super) fn seq_release_slot(
     e.release(slot);
 }
 
+/// Hand out the first tokens of the prompts whose last prefill was only queued.
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seq_first_tokens(
+    e: &mut dyn crate::serve::engine::SeqEngine,
+    slots: &mut [Option<Slot>],
+    arena: &Option<SharedKvState>,
+    bundle: &ModelBundle,
+    stop: &[u32],
+    tokens_this_tick: &mut usize,
+    exports: &mut [Option<(Arc<crate::serve::pd::KvExport>, u32)>],
+    tick_fault: &mut Option<crate::DeviceErrorInfo>,
+) {
+    let due = |s: &Option<Slot>| s.as_ref().is_some_and(|s| s.first_due);
+    if !slots.iter().any(due) {
+        return;
+    }
+    match e.first_tokens() {
+        Ok(tokens) => {
+            for (i, token) in tokens {
+                if let Some(s) = slots[i].as_mut() {
+                    s.first_due = false;
+                }
+                let stop = Some(stop);
+                handle_produced_token(
+                    &mut slots[i],
+                    arena,
+                    bundle,
+                    token,
+                    1,
+                    tokens_this_tick,
+                    stop,
+                );
+                if slots[i].is_none() {
+                    seq_release_slot(e, i, exports, tick_fault);
+                }
+            }
+        }
+        Err(err) => {
+            note_fault(tick_fault, &err);
+            let msg = err.to_string();
+            for i in (0..slots.len())
+                .filter(|&i| due(&slots[i]))
+                .collect::<Vec<_>>()
+            {
+                fail_slot(&mut slots[i], arena, fanout_err(&err, &msg));
+                seq_release_slot(e, i, exports, tick_fault);
+            }
+        }
+    }
+}
+
 #[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
 pub(super) fn seq_seat_imports(
     e: &mut dyn crate::serve::engine::SeqEngine,

@@ -525,6 +525,8 @@ enum NextId {
     Known(u32),
     /// What queued step number `.0` samples for it.
     Of(u64),
+    /// What prefill launch number `.0` samples for it.
+    First(u64),
 }
 
 impl Slot {
@@ -647,8 +649,10 @@ pub struct NeuronEngine {
     slots: Vec<Slot>,
     /// Queued since the last step.
     pending: Vec<Launch>,
-    /// What the last prefill of a whole chunk sampled.
-    first: Option<u32>,
+    /// Prefills that end prompts, not yet read, with the row and the slot of each end.
+    ending: VecDeque<(Launch, Vec<(usize, usize)>)>,
+    /// What was read of them early, as a later prefill took the place of their result.
+    firsts: Vec<(usize, u32)>,
     /// By slot, for the first token of its prompt.
     first_draws: Vec<Draw>,
     steps: VecDeque<Step>,
@@ -729,7 +733,8 @@ impl NeuronEngine {
             prefill,
             slots: vec![Slot::EMPTY; slots as usize],
             pending: Vec::new(),
-            first: None,
+            ending: VecDeque::new(),
+            firsts: Vec::new(),
             first_draws: vec![Draw::GREEDY; slots as usize],
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
@@ -822,9 +827,8 @@ impl NeuronEngine {
         also.try_for_each(|run| self.set.finish(*run))
     }
 
-    /// Queue a run with a part of each member's prompt. Waits only if one ends with it, for its first
-    /// token.
-    fn prefill(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
+    /// Queue a run with a part of each member's prompt.
+    fn prefill(&mut self, members: &[PackMember<'_>]) -> Result<()> {
         let Some(p) = self.prefill else {
             return no_prefill();
         };
@@ -848,7 +852,11 @@ impl NeuronEngine {
         members: &[PackMember<'_>],
         p: Prefill,
         tiles: &[(Place, &[u32])],
-    ) -> Result<Vec<u32>> {
+    ) -> Result<()> {
+        let next = self.set.programs[p.program].turn;
+        while self.ending.front().is_some_and(|e| e.0.copy == next) {
+            self.read_first()?;
+        }
         let mut plan = Plan::default();
         for m in members {
             let guest = self.solo.as_mut().filter(|s| s.guest == Some(m.slot));
@@ -862,6 +870,11 @@ impl NeuronEngine {
                 solo.guest = None;
             }
             self.truncate(m.slot, 0, &mut plan)?;
+            // Nobody reads the last prompt's first token any more.
+            self.firsts.retain(|f| f.0 != m.slot);
+            for (_, ended) in &mut self.ending {
+                ended.retain(|e| e.1 != m.slot);
+            }
         }
         let mut rows: Vec<_> = tiles.iter().map(|t| t.0).collect();
         fill_up(&mut rows, p.tiles);
@@ -879,22 +892,41 @@ impl NeuronEngine {
             let end = m.c0 + m.rows.len() as u32;
             self.slots[m.slot] = Slot {
                 sealed: end / p.block,
-                next: NextId::Unknown,
+                next: match m.sample {
+                    true => NextId::First(run.number),
+                    false => NextId::Unknown,
+                },
             };
         }
-        if !members.iter().any(|m| m.sample) {
-            return Ok(Vec::new());
+        let ended = rows.iter().enumerate().filter(|(_, t)| ends(t));
+        let ended: Vec<_> = ended.map(|(row, t)| (row, t.slot as usize)).collect();
+        if !ended.is_empty() {
+            self.ending.push_back((run, ended));
         }
-        let ids = self.set.sampled(run)?;
-        for before in std::mem::take(&mut self.pending) {
+        Ok(())
+    }
+
+    /// Wait for the oldest prefill that ended prompts.
+    fn read_first(&mut self) -> Result<()> {
+        let Some((run, ended)) = self.ending.pop_front() else {
+            return Ok(());
+        };
+        let ids = self.set.sampled(run);
+        self.failed |= ids.is_err();
+        let ids = ids?;
+        for (row, slot) in ended {
+            if self.slots[slot].next == NextId::First(run.number) {
+                self.slots[slot].next = NextId::Known(ids[row]);
+            }
+            self.learn(slot, ids[row]);
+            self.firsts.push((slot, ids[row]));
+        }
+        // No step took them over, so nobody else will ask whether they failed.
+        let done = self.pending.iter().position(|r| r.number == run.number);
+        for before in self.pending.drain(..done.map_or(0, |i| i + 1)) {
             self.set.finish(before)?;
         }
-        let ended = rows.iter().zip(&ids).filter(|(t, _)| ends(t));
-        let ends: Vec<_> = ended.map(|(t, id)| (t.slot as usize, *id)).collect();
-        for &(slot, id) in &ends {
-            self.slots[slot].next = NextId::Known(id);
-        }
-        Ok(ends.into_iter().map(|(_, id)| id).collect())
+        Ok(())
     }
 
     /// The narrowest rung for `live` slots.
@@ -1063,13 +1095,20 @@ impl NeuronEngine {
             if self.slots[row.slot].next == NextId::Of(step.number) {
                 self.slots[row.slot].next = NextId::Known(id);
             }
-            let after = self.steps.iter_mut().flat_map(|s| &mut s.rows);
-            let mut fed = after.filter_map(|r| r.fed.as_mut().filter(|_| r.slot == row.slot));
-            if let Some(Fed { id: to @ None, .. }) = fed.next() {
-                *to = Some(id);
+            if row.fed.is_some() {
+                self.learn(row.slot, id);
             }
         }
         Ok(())
+    }
+
+    /// `slot`'s next queued step feeds `id`, which the device had before the host.
+    fn learn(&mut self, slot: usize, id: u32) {
+        let rows = self.steps.iter_mut().flat_map(|s| &mut s.rows);
+        let mut fed = rows.filter_map(|r| r.fed.as_mut().filter(|_| r.slot == slot));
+        if let Some(Fed { id: to @ None, .. }) = fed.next() {
+            *to = Some(id);
+        }
     }
 
     fn tokens(&mut self, step: &Step) -> Result<Vec<u32>> {
@@ -1096,7 +1135,15 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             let clen = rows.min(prompt.len() as u32 - c0);
             self.prefill_slot_chunk(slot, prompt, Chunk { prog, c0, clen })?;
         }
-        self.last_token()
+        let firsts = self.first_tokens()?;
+        let first = firsts.iter().find(|f| f.0 == slot);
+        Ok(first.expect("its prompt ended").1)
+    }
+    fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
+        while !self.ending.is_empty() {
+            self.read_first()?;
+        }
+        Ok(std::mem::take(&mut self.firsts))
     }
     fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], ch: Chunk) -> Result<()> {
         let rows = &prompt[ch.c0 as usize..][..ch.clen as usize];
@@ -1108,20 +1155,17 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             rows,
             sample,
         };
-        self.first = self.prefill(&[member])?.first().copied();
-        Ok(())
+        self.prefill(&[member])
     }
     fn last_token(&self) -> Result<u32> {
-        match self.first {
-            Some(id) => Ok(id),
-            None => rejected("the last chunk did not end its prompt"),
-        }
+        rejected("a queued prefill's token comes from first_tokens")
     }
     fn pack_rows(&self) -> Option<u32> {
         self.prefill.map(|p| p.tiles * p.block)
     }
     fn prefill_packed(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
-        self.prefill(members)
+        self.prefill(members)?;
+        Ok(Vec::new())
     }
     fn decode_step_batched_at(
         &mut self,

@@ -275,8 +275,13 @@ pub trait SeqEngine {
     fn samples(&self) -> bool {
         false
     }
-    /// The draw for the first token of the prompt that `slot` prefills next.
-    fn first_draw(&mut self, _slot: usize, _draw: crate::text::sample::Draw) {}
+    /// The draws for the first token of the prompt that `slot` prefills next, and for the one after.
+    fn first_draws(&mut self, _slot: usize, _draws: [crate::text::sample::Draw; 2]) {}
+    /// The first tokens of the prompts whose prefill was queued since the last call, where the prefill
+    /// did not return them. Waits for them, so what is already finished should be sent out before.
+    fn first_tokens(&mut self) -> crate::Result<Vec<(usize, u32)>> {
+        Ok(Vec::new())
+    }
     /// The softcapped logits behind `slot`'s most recent token (host logprobs); `false` = the
     /// engine keeps them on device.
     fn logits_row(&self, _slot: usize, _out: &mut Vec<f32>) -> bool {
