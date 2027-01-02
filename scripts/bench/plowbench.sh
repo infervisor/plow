@@ -83,6 +83,10 @@ pb_detect_arch() {
             return 0
         fi
     fi
+    if [ -n "$assets" ] && [ -f "$assets/neuron/packet.json" ]; then
+        python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target"])' "$assets/neuron/packet.json"
+        return
+    fi
     local obj="${3:-}"
     if [ -n "$obj" ] && [ -d "$obj" ]; then
         if compgen -G "$obj/*gfx942*" >/dev/null 2>&1; then
@@ -123,6 +127,10 @@ pb_detect_arch() {
         echo "gfx942"
         return 0
     fi
+    if [ -e /dev/neuron0 ]; then
+        echo "trn2"
+        return 0
+    fi
     echo "ERROR: could not detect target architecture from hint, assets, objdir, or hardware probe" >&2
     return 1
 }
@@ -147,6 +155,13 @@ pb_is_amd() {
 pb_is_cpu() {
     case "${1:-}" in
         amx|avx512|cpu) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+pb_is_neuron() {
+    case "${1:-}" in
+        trn*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -197,6 +212,11 @@ pb_check_plowrt() {
         if ! grep -aq 'dec_inflight_enq' "$rt"; then
             pb_warn "$rt has no TICK instrument — probably an old or feature-less build (--features hsa)"
         fi
+    elif pb_is_neuron "$arch"; then
+        if ! grep -aq 'nrt_init' "$rt"; then
+            pb_bad "$rt cannot drive Trainium — build plowrt with --features neuron"
+            return 1
+        fi
     fi
 
     case "$rt" in
@@ -204,6 +224,8 @@ pb_check_plowrt() {
             pb_warn "using the SHARED target/release/plowrt — a concurrent 'cargo build -p plowrt'"
             if pb_is_nvidia "$arch"; then
                 pb_info "can replace it mid-run with a non-cuda binary that falls back to CPU."
+            elif pb_is_neuron "$arch"; then
+                pb_info "can replace it mid-run with a binary that cannot load a Trainium packet."
             else
                 pb_info "can replace it mid-run with a no-hsa binary that serves fluent garbage."
             fi
@@ -224,6 +246,32 @@ pb_check_assets() {
     fi
     [ -e "$assets/build.json" ] || pb_warn "no build.json beside the packet (compile not reproducible)"
     pb_ok "packet $packet sha=$got"
+}
+
+# A Trainium packet names its programs, weights and tables; all of them lie beside it.
+pb_check_neuron_files() {
+    local packet="${1:?packet}" out
+    if out=$(python3 - "$packet" 2>&1 <<'PYEOF'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+packet = json.loads(path.read_text())
+programs = {stage["neff"] for p in packet["programs"] for stage in p["stages"]}
+data = {k["file"] for t in packet["tensors"] if isinstance(t["kind"], dict)
+        for k in t["kind"].values() if "file" in k}
+missing = sorted(f for f in programs | data if not (path.parent / f).is_file())
+if missing:
+    sys.exit(f"{len(missing)} file(s) of the packet are missing: {', '.join(missing[:3])}")
+if not programs:
+    sys.exit("the packet has no programs")
+print(f"{len(programs)} NEFF(s) and {len(data)} data file(s)")
+PYEOF
+    ); then
+        pb_ok "$out beside $packet"
+    else
+        pb_bad "$(tail -1 <<< "$out")"
+        return 1
+    fi
 }
 
 # Checks objects for target architecture (NVIDIA .cubin vs AMD .co/.elf).
@@ -346,9 +394,10 @@ pb_check_vllm() {
     [ -n "$arch" ] || arch=$(pb_detect_arch) || return 1
     local v; v=$(pb_vllm_client)
 
-    if pb_is_nvidia "$arch" || pb_is_cpu "$arch"; then
+    if pb_is_nvidia "$arch" || pb_is_cpu "$arch" || pb_is_neuron "$arch"; then
         local kind=CUDA
         pb_is_cpu "$arch" && kind=CPU
+        pb_is_neuron "$arch" && kind=Trainium
         if [ -z "$v" ] || [ ! -x "$v" ]; then
             # Test python module
             if python3 -c 'import vllm' >/dev/null 2>&1; then

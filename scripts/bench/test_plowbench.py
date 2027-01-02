@@ -120,6 +120,52 @@ class ObjectTests(unittest.TestCase):
             self.assertEqual(self.check_objects(root, "gfx950", root).returncode, 0)
 
 
+class TrainiumTests(unittest.TestCase):
+    def sh(self, call, *args):
+        return subprocess.run(["bash", "-c", f'source "$1"; shift; {call}', "test", str(HELPERS), *map(str, args)],
+                              capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+
+    def bundle(self, root):
+        (root / "neuron").mkdir()
+        packet = root / "neuron/packet.json"
+        packet.write_text(json.dumps(dict(
+            target="trn2",
+            programs=[dict(stages=[dict(neff="step.neff")])],
+            tensors=[dict(kind="state"), dict(kind=dict(weight=dict(file="w.bin"))),
+                     dict(kind=dict(by_position=dict(file="pos.bin"))),
+                     dict(kind=dict(tile_pairs=dict(seen=0.0, hidden=-1.0)))],
+        )))
+        for name in ("step.neff", "w.bin", "pos.bin"):
+            (packet.parent / name).touch()
+        return packet
+
+    def test_the_packet_names_the_architecture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.bundle(Path(directory))
+            self.assertEqual(self.sh('pb_detect_arch "" "$1"', directory).stdout.strip(), "trn2")
+
+    def test_every_file_of_the_packet_must_be_there(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packet = self.bundle(Path(directory))
+            whole = self.sh('pb_check_neuron_files "$1"', packet)
+            self.assertEqual(whole.returncode, 0, whole.stdout)
+            self.assertIn("1 NEFF(s) and 2 data file(s)", whole.stdout)
+            for name in ("step.neff", "w.bin", "pos.bin"):
+                (packet.parent / name).unlink()
+                result = self.sh('pb_check_neuron_files "$1"', packet)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stdout)
+                (packet.parent / name).touch()
+
+    def test_plowrt_must_be_built_for_trainium(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plowrt = Path(directory) / "plowrt"
+            for text, code in (("cuInit", 1), ("nrt_init", 0)):
+                plowrt.write_text(text)
+                plowrt.chmod(0o755)
+                self.assertEqual(self.sh('pb_check_plowrt "$1" trn2', plowrt).returncode, code)
+
+
 class BenchClientTests(unittest.TestCase):
     def test_console_script_and_python_launcher(self):
         for name, prefix in (("vllm", ["bench", "serve"]),
