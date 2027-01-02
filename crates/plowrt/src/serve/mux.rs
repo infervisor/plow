@@ -1278,7 +1278,16 @@ struct Slot {
 impl Slot {
     /// The engine has the first `rows` of the prompt. `queues`: of the whole prompt without its first
     /// token.
-    fn prefilled_to(&mut self, rows: usize, queues: bool) {
+    fn prefilled_to(&mut self, rows: usize, queues: bool, metrics: &crate::obs::Metrics) {
+        if rows < self.pf_pos {
+            crate::obs::Metrics::inc(&metrics.prefill_restarts);
+            let (tokens, done) = (self.prompt_ids.len(), self.pf_pos);
+            tracing::warn!(
+                tokens,
+                done,
+                "a prefill run dropped rows or computed NaN: the prompt starts over"
+            );
+        }
         self.pf_pos = rows;
         self.first_due = queues && rows >= self.prompt_ids.len();
     }

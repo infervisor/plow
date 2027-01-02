@@ -2390,7 +2390,11 @@ pub(super) fn run_one_tick(
                                         slots[i]
                                             .as_mut()
                                             .expect("packed member still occupies its slot")
-                                            .prefilled_to(frontier, e.lookahead() > 0);
+                                            .prefilled_to(
+                                                frontier,
+                                                e.lookahead() > 0,
+                                                &model_metrics,
+                                            );
                                     }
                                 }
                                 Err(i) => {
@@ -2600,7 +2604,7 @@ pub(super) fn run_one_tick(
                         match pf {
                             Ok(None) => {
                                 if let Some(slot) = slots[i].as_mut() {
-                                    slot.prefilled_to(frontier, e.lookahead() > 0);
+                                    slot.prefilled_to(frontier, e.lookahead() > 0, &model_metrics);
                                 }
                             }
                             Ok(Some(token)) => {

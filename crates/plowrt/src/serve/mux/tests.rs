@@ -4902,7 +4902,7 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
 mod queued_ahead {
     use super::*;
     use crate::serve::cpu_serve::tests::{
-        breaking, limited, queue, sampling_and_keeping, splitting, stepping, POISON,
+        breaking, limited, queue, refusing, sampling_and_keeping, splitting, stepping, POISON,
     };
 
     const SLUG: &str = "queue";
@@ -5148,6 +5148,16 @@ mod queued_ahead {
         assert!(state.refuse_sampling(SLUG, &warm).is_some());
         install(None);
         assert!(state.refuse_sampling(SLUG, &warm).is_none());
+    }
+
+    #[test]
+    fn a_prompt_that_starts_over_before_its_end_is_counted() {
+        let (state, mut slots) = (state(), empty());
+        let engine = crate::serve::engine::ServeEngine::Cpu(refusing(0, 1));
+        state.install_gpu_engine(SLUG.into(), engine);
+        assert_eq!(answer(&state, &mut slots, 224).len(), 4);
+        let metrics = state.model_metrics(SLUG);
+        assert_eq!(metrics.prefill_restarts.load(Ordering::Relaxed), 1);
     }
 
     #[test]

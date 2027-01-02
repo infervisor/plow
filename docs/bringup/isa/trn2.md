@@ -553,7 +553,8 @@ other.
   as they share its scratch tensors. `neuron_decode DIR --split N` checks on a chip that the caches and tokens stay the same.
 - **A run cannot be repeated in place.** It overwrites up to 3 blocks of the ring of 9 that its own first blocks need,
   and a repeat would read later blocks for them without any error. So the prompt starts over, from its first block or a
-  copy.
+  copy. plowrt reads the result of a run at the latest before it queues the second run of that width after it, so at most
+  one more run is lost.
 - The number of places decides which core of a stack runs what the other has no room for, so it changes the order in
   which a row's experts are added, and the last bits. A program with other places needs its own FP32 gate.
 - 768 rows a run fit in SBUF and save 8% per token, measured on 4 layers; 1,024 do not fit [plow measured]. The input of the

@@ -454,14 +454,7 @@ pub(super) fn seq_first_tokens(
                 let Some(s) = slot.as_mut().filter(missing) else {
                     continue;
                 };
-                s.prefilled_to(e.prefill_frontier(i).unwrap_or(0), true);
-                crate::obs::Metrics::inc(&metrics.prefill_restarts);
-                let tokens = s.prompt_ids.len();
-                tracing::warn!(
-                    slot = i,
-                    tokens,
-                    "a prefill run dropped rows or computed NaN: the prompt starts over"
-                );
+                s.prefilled_to(e.prefill_frontier(i).unwrap_or(0), true, metrics);
             }
         }
         Err(err) => {

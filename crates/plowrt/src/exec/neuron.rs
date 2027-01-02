@@ -1419,18 +1419,23 @@ impl NeuronEngine {
         also.try_for_each(|run| self.set.finish(*run))
     }
 
+    /// The prefill for a run of `members`.
+    fn form(&self, members: &[PackMember<'_>]) -> Option<Prefill> {
+        let widest = *self.prefills.last()?;
+        let blocks = |m: &PackMember<'_>| m.rows.len().div_ceil(widest.block as usize);
+        let tiles = members.iter().map(blocks).sum();
+        match members.iter().any(|m| self.again[m.slot]) {
+            true if widest.never_drops || tiles == 1 => Some(widest),
+            _ => narrowest(&self.prefills, tiles),
+        }
+    }
+
     /// Queue a run with a part of each member's prompt.
     fn prefill(&mut self, members: &[PackMember<'_>]) -> Result<()> {
-        let Some(&widest) = self.prefills.last() else {
+        let Some(p) = self.form(members) else {
             return no_prefill();
         };
         self.alive()?;
-        let blocks = |m: &PackMember<'_>| m.rows.len().div_ceil(widest.block as usize);
-        let tiles = members.iter().map(blocks).sum();
-        let p = match members.iter().any(|m| self.again[m.slot]) {
-            true if widest.never_drops || tiles == 1 => widest,
-            _ => narrowest(&self.prefills, tiles).unwrap_or(widest),
-        };
         let tiles = tiles_of(members, p)?;
         for m in members {
             let (sealed, end) = (m.c0 / p.block, m.c0 + m.rows.len() as u32);
@@ -1442,21 +1447,27 @@ impl NeuronEngine {
         self.latch(queued)
     }
 
-    fn queue_prefill(
-        &mut self,
-        members: &[PackMember<'_>],
-        p: Prefill,
-        tiles: &[(Place, &[u32])],
-    ) -> Result<()> {
+    /// Wait for what the next run of `p` cannot be queued before.
+    fn make_way(&mut self, p: Prefill) -> Result<()> {
         // A run's stages hand each other what every run of the program writes to the same place.
-        let widest = self.prefills.last().map(|w| w.program) == Some(p.program);
-        if widest {
+        if self.prefills.last().map(|w| w.program) == Some(p.program) {
             self.queue_stages(usize::MAX)?;
         }
         let next = self.set.programs[p.program].turn;
         for _ in 0..read_first(&self.prefilled, p.program, next) {
             self.read_prefilled()?;
         }
+        Ok(())
+    }
+
+    fn queue_prefill(
+        &mut self,
+        members: &[PackMember<'_>],
+        p: Prefill,
+        tiles: &[(Place, &[u32])],
+    ) -> Result<()> {
+        self.make_way(p)?;
+        let widest = self.prefills.last().map(|w| w.program) == Some(p.program);
         let mut before = Vec::new();
         for m in members {
             self.verify(m.slot)?;
@@ -1896,6 +1907,20 @@ impl SlotEngine for NeuronEngine {
     fn has_room(&self) -> bool {
         self.prefills.last().is_some_and(|p| p.never_drops)
     }
+    fn dropped_before(&mut self, members: &[PackMember<'_>]) -> Result<Vec<(usize, Dropped)>> {
+        self.alive()?;
+        if let Some(p) = self.form(members) {
+            let waited = self.make_way(p);
+            self.latch(waited)?;
+        }
+        let begun = members.iter().filter(|m| m.c0 > 0).map(|m| m.slot);
+        let dropped = begun.map(|slot| (slot, self.dropped[slot].clone()));
+        let dropped: Vec<_> = dropped.filter(|d| d.1 != Dropped::default()).collect();
+        for (slot, _) in &dropped {
+            self.again[*slot] = true;
+        }
+        Ok(dropped)
+    }
     fn prefill_packed(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
         self.prefill(members)?;
         Ok(Vec::new())
@@ -2262,7 +2287,7 @@ mod tests {
     /// A tile that starts with this token drops a row in every prefill.
     const ALWAYS_CROWDED: u32 = 79;
 
-    /// A tile that starts with this token drops a row in the prefill of [`WIDE`] tiles.
+    /// A tile that starts with this token and `n` more drops a row in the prefill of `n` tiles.
     const REFUSED: u32 = 80;
 
     /// The token after a tile is the one it starts with plus 1,000.
@@ -2281,7 +2306,7 @@ mod tests {
             let count = |s| match s {
                 CROWDED => u32::from(neff == "layers2"),
                 ALWAYS_CROWDED => 1,
-                REFUSED => u32::from(neff == "layers16"),
+                80..100 => u32::from(neff == format!("layers{}", s - REFUSED)),
                 _ => 0,
             };
             io.write("dropped", &starts.map(count).collect::<Vec<_>>());
@@ -2614,22 +2639,31 @@ mod tests {
     #[test]
     fn the_blocks_of_a_refused_wide_run_take_narrow_ones() {
         let _alone = fake::ALONE.lock();
-        let mut engine = mock_engine(&[2, 4, WIDE]);
-        engine.prefills.last_mut().unwrap().never_drops = false;
-        let mut serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
-        let mut prompt = vec![7; 30 * 128];
-        prompt[3 * 128] = REFUSED;
-        let mut ran = Vec::new();
-        let first = loop {
-            serve.prefill_chunk(4, &prompt, u32::MAX).unwrap();
-            ran.extend(widths_run());
-            if let Some(first) = SeqEngine::first_tokens(&mut serve).unwrap().pop() {
-                break first;
-            }
-        };
-        assert!(matches!(first, (4, Ok(1007))));
-        assert_eq!(ran, [WIDE, WIDE, 4, 4, 4, 4, WIDE]);
-        assert_eq!(SeqEngine::take_refused(&mut serve), 1);
+        // The result of a run is read as the second one after it begins, so the prompt starts over there or at its end.
+        let early = [vec![4, 4, 2, 2], vec![4; 7]].concat();
+        for (widths, want) in [
+            (&[2, 4, WIDE][..], vec![WIDE, WIDE, 4, 4, 4, 4, WIDE]),
+            (&[2, 4], early),
+        ] {
+            let mut engine = mock_engine(widths);
+            let widest = engine.prefills.last_mut().unwrap();
+            widest.never_drops = false;
+            let refused = REFUSED + widest.tiles;
+            let mut serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+            let mut prompt = vec![7; 32 * 128 - 1];
+            prompt[3 * 128] = refused;
+            let mut ran = Vec::new();
+            let first = loop {
+                serve.prefill_chunk(4, &prompt, u32::MAX).unwrap();
+                ran.extend(widths_run());
+                if let Some(first) = SeqEngine::first_tokens(&mut serve).unwrap().pop() {
+                    break first;
+                }
+            };
+            assert!(matches!(first, (4, Ok(1007))));
+            assert_eq!(ran, want);
+            assert_eq!(SeqEngine::take_refused(&mut serve), 1);
+        }
     }
 
     /// What ran since the last call.

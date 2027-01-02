@@ -46,7 +46,7 @@ pub enum First {
 }
 
 /// How a prompt starts over on an engine without [`SlotEngine::has_room`].
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dropped {
     /// The blocks that take a run of their own.
     pub lone: Vec<u32>,
@@ -195,6 +195,11 @@ pub trait SlotEngine: Send {
     /// The blocks of its next narrower launch.
     fn narrower_blocks(&self) -> u32 {
         u32::MAX
+    }
+    /// Which of `members` dropped rows in earlier launches, as far as the next one waits for those anyway. They
+    /// start over at once or go on, and [`First::Dropped`] has it again.
+    fn dropped_before(&mut self, _members: &[PackMember<'_>]) -> Result<Vec<(usize, Dropped)>> {
+        Ok(Vec::new())
     }
     /// [`CpuEngine::prefill_packed`].
     fn prefill_packed(&mut self, _members: &[PackMember<'_>]) -> Result<Vec<u32>> {
@@ -568,6 +573,15 @@ impl CpuServe {
             let blocks = blocks.min(self.run_blocks(&[slot], rows.div_ceil(block)));
             ch.clen = ch.clen.min(blocks.saturating_mul(block)).min(rows);
         }
+        let member = PackMember {
+            slot,
+            c0: ch.c0,
+            rows: &prompt[ch.c0 as usize..][..ch.clen as usize],
+            sample: ch.c0 + ch.clen == n,
+        };
+        if self.start_over_early(&[member])? {
+            return Ok(None);
+        }
         self.short_last = self.only_short();
         if let Err(e) = self.eng.prefill_slot_chunk(slot, prompt, ch) {
             self.pf_pos[slot] = 0;
@@ -666,19 +680,36 @@ impl CpuServe {
     /// Prefill `slot` again from where it started, now with room for what was `dropped`. What a queued step samples
     /// for it is dropped.
     fn start_over(&mut self, slot: usize, dropped: Dropped) -> Result<()> {
-        let (narrow, lone) = (&mut self.narrow[slot], &mut self.lone[slot]);
-        let all_had = self.has_room && !lone.is_empty();
-        let mut had_room = dropped.lone.iter().filter(|b| all_had || lone.contains(b));
-        let mut again = dropped.narrow.iter().filter(|b| narrow.contains(b));
-        if let Some(block) = had_room.next().or_else(|| again.next()) {
+        if let Some(block) = self.had_room(slot, &dropped) {
             return Err(RuntimeError::Device(format!(
                 "block {block} of the prompt dropped rows in a run with room for it"
             )));
         }
-        narrow.extend(dropped.narrow);
-        lone.extend(dropped.lone);
+        self.narrow[slot].extend(dropped.narrow);
+        self.lone[slot].extend(dropped.lone);
         let from = self.store.as_mut().and_then(|s| s.reject(slot));
         self.restart(slot, from)
+    }
+
+    /// One of the `dropped` blocks for which there is no more room than it had.
+    fn had_room(&self, slot: usize, dropped: &Dropped) -> Option<u32> {
+        let (narrow, lone) = (&self.narrow[slot], &self.lone[slot]);
+        let all = self.has_room && !lone.is_empty();
+        let mut had = dropped.lone.iter().filter(|b| all || lone.contains(b));
+        let mut again = dropped.narrow.iter().filter(|b| narrow.contains(b));
+        had.next().or_else(|| again.next()).copied()
+    }
+
+    /// The launch of `members` is off if some of them start over, as what they would add is lost.
+    fn start_over_early(&mut self, members: &[PackMember<'_>]) -> Result<bool> {
+        let mut dropped = self.eng.dropped_before(members)?;
+        // One that fails does so at its end, without the others.
+        dropped.retain(|(slot, dropped)| self.had_room(*slot, dropped).is_none());
+        let some = !dropped.is_empty();
+        for (slot, dropped) in dropped {
+            self.start_over(slot, dropped)?;
+        }
+        Ok(some)
     }
 
     /// Prefill `slot` again from its first row, without another prompt in its runs. The NaN may have come from
@@ -694,8 +725,9 @@ impl CpuServe {
 
     fn restart(&mut self, slot: usize, from: Option<(usize, u32)>) -> Result<()> {
         self.sequence[slot] += 1;
-        self.live[slot] = false;
-        self.pend[slot] = self.pos[slot];
+        if std::mem::take(&mut self.live[slot]) {
+            self.pend[slot] = self.pos[slot];
+        }
         (self.pos[slot], self.pf_pos[slot]) = (0, 0);
         // The rings have moved on, so the last sequence's rows are no beginning either.
         (self.kept[slot], self.resumed[slot]) = (0, 0);
@@ -1429,6 +1461,9 @@ impl SeqEngine for CpuServe {
                 sample: rows == rest.len(),
             });
         }
+        if self.start_over_early(&pm)? {
+            return Ok(());
+        }
         if !self.share_kv.is_empty() {
             for &(slot, prompt) in members {
                 self.hist[slot].clear();
@@ -1750,6 +1785,8 @@ pub(crate) mod tests {
         /// Those that drop rows in a run of more than [`NARROW`], and what their prompts had in such runs.
         refused: Vec<(usize, u32)>,
         narrow: Vec<(usize, u32)>,
+        /// It knows before a launch what the last ones dropped.
+        early: bool,
         places: usize,
         copies: Vec<Vec<u32>>,
         /// The tokens behind each slot's caches, and whether a step has moved its rings since.
@@ -1810,6 +1847,17 @@ pub(crate) mod tests {
                 self.part();
             }
             self.ended.retain(|s| *s != slot);
+        }
+        fn lost(&self, slot: usize) -> Dropped {
+            let [lone, narrow] = [&self.dropped, &self.narrow].map(|all| {
+                let of = all.iter().filter(|t| t.0 == slot);
+                of.map(|t| t.1).collect()
+            });
+            Dropped { lone, narrow }
+        }
+        fn forget(&mut self, slot: usize) {
+            self.dropped.retain(|t| t.0 != slot);
+            self.narrow.retain(|t| t.0 != slot);
         }
         fn run_blocks(&mut self, members: &[PackMember<'_>], block: u32) {
             let tiles = members.iter().flat_map(|m| {
@@ -1872,6 +1920,8 @@ pub(crate) mod tests {
             self.block.map(|_| 64)
         }
         fn prefill_packed(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
+            let begin = members.iter().filter(|m| m.c0 == 0);
+            begin.for_each(|m| self.forget(m.slot));
             let mut log = self.log.lock().unwrap();
             for m in members {
                 let end = if m.sample { "." } else { "" };
@@ -1903,6 +1953,7 @@ pub(crate) mod tests {
             self.log.lock().unwrap().push('p');
             if ch.c0 == 0 {
                 self.stale[slot] |= std::mem::take(&mut self.nan[slot]);
+                self.forget(slot);
             }
             let rows = &prompt[ch.c0 as usize..][..ch.clen as usize];
             self.held[slot].truncate(ch.c0 as usize);
@@ -1911,10 +1962,23 @@ pub(crate) mod tests {
             self.nan[slot] |= rows.contains(&POISON);
             let ends = (ch.c0 + ch.clen) as usize == prompt.len();
             self.begin(ch.clen.div_ceil(16), std::iter::once((slot, ends)));
+            let (c0, sample) = (ch.c0, ends);
+            let member = PackMember {
+                slot,
+                c0,
+                rows,
+                sample,
+            };
+            self.run_blocks(&[member], 16);
             Ok(())
         }
         fn narrower_blocks(&self) -> u32 {
             NARROW
+        }
+        fn dropped_before(&mut self, members: &[PackMember<'_>]) -> Result<Vec<(usize, Dropped)>> {
+            let begun = members.iter().filter(|m| self.early && m.c0 > 0);
+            let lost = begun.map(|m| (m.slot, self.lost(m.slot)));
+            Ok(lost.filter(|l| l.1 != Dropped::default()).collect())
         }
         fn under_way(&self) -> bool {
             self.left > 0
@@ -1940,16 +2004,14 @@ pub(crate) mod tests {
             self.log.lock().unwrap().push('f');
             let mut firsts = Vec::new();
             for slot in std::mem::take(&mut self.ended) {
-                let [lone, narrow] = [&mut self.dropped, &mut self.narrow].map(|all| {
-                    let of = all.extract_if(.., |t| t.0 == slot);
-                    of.map(|t| t.1).collect::<Vec<_>>()
-                });
+                let lost = self.lost(slot);
+                self.forget(slot);
                 firsts.push((
                     slot,
-                    match lone.is_empty() && narrow.is_empty() {
+                    match lost == Dropped::default() {
                         _ if self.nan[slot] => First::NotFinite,
                         true => First::Token(FIRST),
-                        false => First::Dropped(Dropped { lone, narrow }),
+                        false => First::Dropped(lost),
                     },
                 ));
             }
@@ -2105,6 +2167,19 @@ pub(crate) mod tests {
             ..keeping(4)
         };
         CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap()
+    }
+
+    /// Its widest run has no room for a run with `block` of `slot`, and it knows before the next one.
+    pub(crate) fn refusing(slot: usize, block: u32) -> CpuServe {
+        let engine = Queue {
+            block: Some(16),
+            refused: vec![(slot, block)],
+            early: true,
+            ..Queue::default()
+        };
+        let mut serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+        serve.max_ctx = 256;
+        serve
     }
 
     pub(crate) fn breaking(slot: usize, position: u32) -> CpuServe {
@@ -2449,6 +2524,32 @@ pub(crate) mod tests {
         let before = "0:0+64 0:64+32. 1:0+32 0:0+16 1:32+48. ";
         assert_eq!(log, [before, "0:16+48 0:64+32. 1:0+32 1:32+48. "].concat());
         assert!(matches!(firsts[..], [(0, Ok(FIRST)), (1, Ok(FIRST))]));
+    }
+
+    #[test]
+    fn a_prompt_known_to_have_lost_rows_starts_over_before_its_end() {
+        let engine = Queue {
+            block: Some(16),
+            refused: vec![(0, 1)],
+            early: true,
+            ..Queue::default()
+        };
+        let prompts = [(0, vec![1; 224]), (1, vec![1; 32])];
+        let (mut serve, log) = crowd(engine, &[]);
+        serve.max_ctx = 256;
+        prepare(&mut serve, &prompts[..1]);
+        run(&mut serve, &prompts[..1]);
+        assert_eq!(serve.prefill_frontier(0), Some(64));
+        // The other one waits for the next launch.
+        prepare(&mut serve, &prompts[1..]);
+        run(&mut serve, &prompts);
+        assert_eq!(serve.prefill_frontier(0), Some(0));
+        for _ in 0..6 {
+            run(&mut serve, &prompts);
+        }
+        let want = "0:0+64 0:0+32 0:32+32 0:64+32 1:0+32. 0:96+64 0:160+64. ";
+        assert_eq!(*log.lock().unwrap(), want);
+        assert_eq!(tokens(&mut serve), [(1, FIRST), (0, FIRST)]);
     }
 
     #[test]
