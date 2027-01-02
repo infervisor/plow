@@ -144,6 +144,18 @@ class TileOps(unittest.TestCase):
             self.assertGreater(np.abs(np.float32(codes)).max((0, 1)).min(), 2)
             self.close(other / after[:, :, None] * before[:, :, None], x)
 
+    def test_held_tiles_change_no_count(self):
+        counts, codes, late = random(P, TILES, seed=1), random(P, 4, P, seed=2), random(P, 6, seed=3)
+
+        def body(o, counts, codes, late):
+            out, late, codes = ops.load(counts), ops.load(late), ops.load(codes)
+            o.hold(late, [ops.copied(codes, ops.FP8), ops.copied(codes, ops.BF16), late[:, 0:1]])
+            o.let_go(out)
+            return out,
+
+        for got, in self.run_cores(body, [(counts, codes, late)] * CORES):
+            np.testing.assert_array_equal(got, counts)
+
     def test_the_rows_of_a_run(self):
         table = bf16(random(40, HIDDEN * P))
         tokens = np.random.default_rng(1).integers(0, 40, ROWS).astype(np.int32)

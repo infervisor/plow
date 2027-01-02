@@ -81,6 +81,11 @@ def clear(tile, mask):
     nisa.tensor_tensor(dst=bits, data1=bits, data2=mask, op=nl.bitwise_and)
 
 
+def words(tile):
+    """The bits of `tile [128, ..]` as INT32 `[128, n]`."""
+    return tile.reshape((P, math.prod(tile.shape[1:]))).view(INT32)
+
+
 def one_over_power(x):
     """`1 / x` of powers of two, exactly."""
     out = sbuf(*x.shape)
@@ -105,6 +110,8 @@ class TileOps(ops.Ops):
         # Sign and exponent of an FP32.
         self.power = sbuf(P, self.own, dtype=INT32)
         nisa.memset(self.power, -(1 << 23))
+        self.held = sbuf(P, 1, dtype=INT32)
+        nisa.memset(self.held, 0)
 
     def used_rows(self, valid, index):
         """`valid [own rows, 1]`: one up to a block's last token. Zero for all rows of a block that is not in use:
@@ -289,8 +296,8 @@ class TileOps(ops.Ops):
     def keep_sliding(self, slot, blocks, full, places, kv, open_keys, k_scale, v_scale):
         """A block's codes and scales, its keys once more for the decode, which goes on in it, and no scale for the
         block behind it: what that one held is out of reach. `full [128, tiles]`: zero for a block that the
-        decode goes on in, whose keys in the ring then count for nothing."""
-        ring, first = self.shape["ring_blocks"], slot * P * self.slots
+        decode goes on in, whose keys in the ring then count for nothing. Returns what the copies read."""
+        ring, first, sources = self.shape["ring_blocks"], slot * P * self.slots, []
 
         def put(tensor, row, i, column, tile):
             self.write_rows(tensor, row, places[column][:, i:i + 1], tile)
@@ -301,6 +308,7 @@ class TileOps(ops.Ops):
             zero = sbuf(P, 1)
             nisa.memset(zero, 0.0)
             put(k_scale, first * ring, i, HIDE_SCALE, zero)
+            sources.append(zero)
         for i, block in enumerate(blocks):
             half = block.keys.shape[1]
             codes, scale = block.codes.reshape((P, 2 * half)), binary(block.k_scale, full[:, i:i + 1])
@@ -309,10 +317,13 @@ class TileOps(ops.Ops):
             put(open_keys, first, i, WRITE_OPEN, block.keys)
             put(v_scale, first * ring, i, WRITE_SCALE, block.v_scale)
             put(k_scale, first * ring, i, WRITE_SCALE, scale)
+            sources += [block.codes, block.keys, block.v_scale, scale]
+        return sources
 
     def keep_global(self, slot, blocks, places, kv, open_blocks, scales):
-        """Every block as the open one, and a full one sealed on the core that holds it."""
-        sealed, first = self.shape["global_blocks"], slot * P * self.slots
+        """Every block as the open one, and a full one sealed on the core that holds it. Returns what the copies
+        read."""
+        sealed, first, sources = self.shape["global_blocks"], slot * P * self.slots, []
         for i, block in enumerate(blocks):
             half = block.keys.shape[1]
 
@@ -326,6 +337,22 @@ class TileOps(ops.Ops):
             nisa.reciprocal(dst=over_v_scale, data=block.v_scale)
             for plane, tile in enumerate((block.k_scale, block.ln_v_scale, over_v_scale)):
                 put(scales, (first * 3 + plane * self.slots) * sealed, "scale", tile)
+            sources += [block.keys, block.values, block.codes, block.k_scale, block.ln_v_scale, over_v_scale]
+        return sources
+
+    def hold(self, late, tiles):
+        """Reads a word of each of `tiles` once `late` is there. The compiler lends the source of an indexed write
+        to the next value without waiting for the write, so a source that must last needs a later reader."""
+        for tile in [late, *tiles]:
+            before, self.held = self.held, sbuf(P, 1, dtype=INT32)
+            nisa.tensor_tensor(dst=self.held, data1=words(tile)[:, 0:1], data2=before, op=nl.bitwise_or)
+
+    def let_go(self, counts):
+        """Gives what `hold` read a use, or the compiler drops it: into `counts [128, n]` with every bit cleared."""
+        none, out = sbuf(P, 1, dtype=INT32), words(counts)[:, 0:1]
+        nisa.memset(none, 0)
+        nisa.tensor_tensor(dst=none, data1=self.held, data2=none, op=nl.bitwise_and)
+        nisa.tensor_tensor(dst=out, data1=out, data2=none, op=nl.bitwise_or)
 
     # Attention. A block of the run sees the cached blocks of its prompt, then those before it in the run and
     # itself. The score of a block takes its key scale and `ln(value scale)`, so its weights hold the value scale and

@@ -691,7 +691,7 @@ class TileStep(Step):
         self.values[op["out"]] = out
 
     def keep_tiles_sliding(self, op):
-        self.ops.keep_sliding(op["slot"], self.blocks, self.full, self.writes, *(
+        self.sources = self.ops.keep_sliding(op["slot"], self.blocks, self.full, self.writes, *(
             self.mem[k] for k in ("sliding_kv", "sliding_open", "sliding_k_scale", "sliding_v_scale")))
 
     def norm_rope_global(self, op):
@@ -709,8 +709,8 @@ class TileStep(Step):
         self.values[op["out"]] = self.ops.attention_joined(*sums, *run)
 
     def keep_tiles_global(self, op):
-        self.ops.keep_global(op["slot"], self.blocks, self.writes,
-                             *(self.mem[k] for k in ("global_kv", "global_open", "global_scale")))
+        self.sources = self.ops.keep_global(op["slot"], self.blocks, self.writes,
+                                            *(self.mem[k] for k in ("global_kv", "global_open", "global_scale")))
 
     def gather(self, op):
         gathered = self.ops.gather([self.value(v) for v in op["values"]])
@@ -720,6 +720,9 @@ class TileStep(Step):
 
     def scatter(self, op):
         """The sum stays in HBM until an op reads it."""
+        if op["x"] == "branches.mlp":
+            # Late enough for the layer's cache writes, and the experts need the room.
+            self.ops.hold(self.value(op["x"]), self.sources)
         self.values[op["out"]] = self.ops.scatter(self.value(op["x"]))
 
     def linear(self, op):
@@ -790,7 +793,13 @@ class TileStep(Step):
         self.values["hidden"], self.values[op["reader"]["out"]] = self.ops.norm_residual_scale_norm(
             self.value(op["x"]), self.values["hidden"], *before, self.column(op["reader"]["gain"]))
 
+    def send(self, op):
+        if "refused" in op["values"]:
+            self.ops.let_go(self.values["refused"])
+        super().send(op)
+
     def count_refused(self, op):
+        self.ops.let_go(self.values["refused"])
         refused = ops.nl.ndarray((self.plan["rows"], 1), dtype=UINT32, buffer=ops.nl.shared_hbm)
         ops.nisa.dma_copy(dst=refused.reshape((1, self.plan["rows"])),
                           src=self.ops.count_refused(self.values["refused"]))
