@@ -380,6 +380,12 @@ The same with a prompt of 119 to 212 tokens every 120 ms:
   today's 0.15.
 - Without a longer queue plowrt refuses requests (429) from 64 at a time on, at 1,024 and at 4,096 tokens in: twice its 32 slots. At 56 at a
   time and 4,096 tokens none is refused, but the first token takes 19 to 20 s at p50 with runs up to 512 rows.
+- **Only what was refused runs again.** So far a prompt with a refused run started over at its end, now as soon as plowrt knows, and only the
+  blocks of that run take narrow ones. The packet with runs up to 512 rows, random ids, 4,096 tokens in, 32 at a time, six repeats each in
+  turns: 10,198 to 10,739 tokens/s, first token 7.1 to 6.5 s at p50, 50 and 58 restarts in 576 prompts.
+- **A restart loses nothing.** 64 prompts of about 3,670 random ids with a code in every 512 tokens, 8 at a time: all eight codes of all 64
+  come back in order, with 83 restarts before and 199 after, and the same answers. With so many the new rule is about 10% slower, one run
+  each, as the rest of a prompt goes wide again and is refused again.
 - Prompts alone from 24 clients for five minutes: a chip slows down after about three minutes, by 1.3. With decode between, by at most 1.05.
 
 ### Conversations, before prefix reuse
