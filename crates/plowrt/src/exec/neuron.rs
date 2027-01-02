@@ -395,6 +395,13 @@ impl Loaded {
     }
 }
 
+/// An unused tile writes nothing, but it computes on its slot's cache, and that can change the last bits
+/// of the others. On a slot of the same run it makes no prompt depend on one outside the run.
+fn fill_up(tiles: &mut Vec<Place>, run: u32) {
+    let slot = tiles.last().map_or(0, |t| t.slot);
+    tiles.resize(run as usize, Place::row(slot, 0));
+}
+
 /// Of each tile, in order, which ones hold an earlier block of its prompt.
 fn tile_pairs(tiles: &[Place]) -> impl Iterator<Item = bool> + '_ {
     let used = |t: &Place| t.state != TileState::Unused;
@@ -817,9 +824,8 @@ impl NeuronEngine {
             }
             self.truncate(m.slot, 0, &mut plan)?;
         }
-        let unused = Place::row(0, 0);
         let mut rows: Vec<_> = tiles.iter().map(|t| t.0).collect();
-        rows.resize(p.tiles as usize, unused);
+        fill_up(&mut rows, p.tiles);
         let tokens: Vec<_> = tiles.iter().map(|t| t.1).enumerate().collect();
         let run = self.set.launch(p.program, &rows, &tokens)?;
         self.pending.append(&mut plan.before);
@@ -1151,8 +1157,10 @@ mod tests {
         let seen: Vec<_> = all.filter(|&(i, j)| sees(i, j)).collect();
         assert_eq!(seen, [(1, 0), (3, 2)]);
 
-        let unused = [Place::row(0, 0); 2];
-        assert!(tile_pairs(&unused).all(|sees| !sees));
+        let mut one = places[..1].to_vec();
+        fill_up(&mut one, 3);
+        assert_eq!(one[1..], [Place::row(3, 0); 2]);
+        assert!(tile_pairs(&one).all(|sees| !sees));
         for bad in [
             vec![member(0, 64, 128, false)],
             vec![member(0, 0, 130, false)],
