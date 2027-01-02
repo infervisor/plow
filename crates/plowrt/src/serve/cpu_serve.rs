@@ -103,6 +103,10 @@ pub trait SlotEngine: Send {
     fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
         Ok(Vec::new())
     }
+    /// Steps since the last call that needed more than their program has, and ran again.
+    fn take_reruns(&mut self) -> u64 {
+        0
+    }
     /// Row `row` of the last program's softcapped logits as f32; `false` = not available.
     fn logits_row(&self, _row: usize, _out: &mut Vec<f32>) -> bool {
         false
@@ -858,6 +862,10 @@ impl SeqEngine for CpuServe {
     fn first_draws(&mut self, slot: usize, draws: [Draw; 2]) {
         self.eng.first_draw(slot, draws[0]);
         self.second_draw[slot] = draws[1];
+    }
+
+    fn take_reruns(&mut self) -> u64 {
+        self.eng.take_reruns()
     }
 
     fn first_tokens(&mut self) -> Result<Vec<(usize, Result<u32>)>> {

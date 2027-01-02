@@ -321,6 +321,10 @@ impl NeuronPrograms {
         draws: &[Draw],
     ) -> Result<Launch> {
         let p = &mut self.programs[program];
+        if let Some(row) = misplaced(rows, p.slots, p.context) {
+            let (slots, context) = (p.slots, p.context);
+            return device(format!("{row:?} on {slots} slots of {context}"));
+        }
         let copy = p.turn;
         p.turn = (copy + 1) % p.bound.len();
         wait(&mut p.running[copy].1)?;
@@ -450,6 +454,12 @@ impl Loaded {
         let mut tensors = self.draws.iter();
         tensors.try_for_each(|&t| memory[t][copy].write(0, &bytes))
     }
+}
+
+/// A cache skips a write past its end without an error.
+fn misplaced(rows: &[Place], slots: u32, context: u32) -> Option<&Place> {
+    let fits = |r: &&Place| r.slot < slots && r.first <= r.last && r.last <= context;
+    rows.iter().find(|r| !fits(r))
 }
 
 fn ends_prompt(t: &Place) -> bool {
@@ -1316,6 +1326,9 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             _ => device("the prompt dropped rows"),
         }
     }
+    fn take_reruns(&mut self) -> u64 {
+        std::mem::take(&mut self.reruns)
+    }
     fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
         let ends = |p: &Prefilled| p.tiles.iter().any(|(_, t)| ends_prompt(t));
         while self.prefilled.iter().any(ends) {
@@ -1419,6 +1432,23 @@ mod tests {
         tiles: 4,
         block: 128,
     };
+
+    #[test]
+    fn a_row_past_the_caches_is_refused() {
+        let wrong = |r: Place| misplaced(&[Place::row(0, 0), r], 32, 16_384).is_some();
+        // A parked row is at the context.
+        assert!(!wrong(Place::row(31, 16_384)));
+        assert!(wrong(Place::row(0, 16_385)));
+        assert!(wrong(Place::row(32, 0)));
+        let tile = |first, last| Place {
+            slot: 3,
+            first,
+            last,
+            state: TileState::Open,
+        };
+        assert!(!wrong(tile(16_256, 16_383)));
+        assert!(wrong(tile(16_384, 16_511)) && wrong(tile(128, 127)));
+    }
 
     #[test]
     fn a_failed_run_is_fatal_and_keeps_its_status() {

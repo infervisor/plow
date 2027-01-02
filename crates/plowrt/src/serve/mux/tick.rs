@@ -2873,6 +2873,8 @@ pub(super) fn run_one_tick(
             if let Some(t) = pk_t {
                 packlog::record(0, t.elapsed().as_nanos() as u64, false, true, pk_rows);
             }
+            let reruns = e.take_reruns();
+            (model_metrics.decode_reruns).fetch_add(reruns, Ordering::Relaxed);
             // Only now: the step's tokens do not wait for a prompt's first one.
             seq_first_tokens(
                 e,

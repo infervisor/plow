@@ -284,6 +284,10 @@ pub trait SeqEngine {
     fn first_tokens(&mut self) -> crate::Result<Vec<(usize, crate::Result<u32>)>> {
         Ok(Vec::new())
     }
+    /// Decode steps since the last call that ran again on a larger program.
+    fn take_reruns(&mut self) -> u64 {
+        0
+    }
     /// The softcapped logits behind `slot`'s most recent token (host logprobs); `false` = the
     /// engine keeps them on device.
     fn logits_row(&self, _slot: usize, _out: &mut Vec<f32>) -> bool {
