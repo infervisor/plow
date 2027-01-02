@@ -452,12 +452,15 @@ a prefill. A decode's draw gives the turns of level scores to one of them: the e
 (3.37 ms at one row), that of the most likely token costs nothing [plow measured]. `plowrt` refuses `min_p`, penalties,
 `logit_bias`, `logprobs` and grammars, which need the logits on the host.
 
+`DIR` is an asset directory: `plowrt serve --assets DIR` serves it. The packet is in `DIR/neuron/`:
+
 | file | written by | holds |
 |---|---|---|
 | `decode_r32_c2048_0.plan.json`, `_1`, `seal_...` | `devgen::neuron_step` | every op with its weight tiles, constants and the rewrite sites it relies on |
 | the same names, `.neff` | `runtime/aws/step_program.py` | the plan traced through `neuron_ops.py`, one function per op |
 | `packet.json` | `devgen::neuron_step` | the programs, the home core of every tensor, and what each core binds |
 | `*.bin` | `devgen::neuron_step` | packed weights, and the host's tables per position |
+| `packed-weights.json` | `devgen::neuron_step` | how the weights were packed, and the sha256 of each, for a host that packs them again (`docs/DISTRIBUTION.md`) |
 
 - devgen decides and the Python only spells: a shape, offset or constant missing from the plan is an error
   there, not a default.

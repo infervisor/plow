@@ -1260,11 +1260,13 @@ fn run_neuron_step(
     }
     let slug = plowc::hf_config::dir_slug(checkpoint);
     let out = cli.out.clone();
+    let out = out.unwrap_or_else(|| PathBuf::from("plow-out").join(&slug));
+    let packet = out.join(plow_asset::neuron_packet::BUNDLE_PATH);
     neuron_step::run(
         level,
         &neuron_step::Request {
             checkpoint,
-            out: out.unwrap_or_else(|| PathBuf::from("plow-out").join(slug)),
+            out: packet.with_file_name(""),
             batch: &cli.batch,
             context: cli.max_ctx,
             keep_hidden: cli.neuron_keep_hidden,
@@ -1276,7 +1278,77 @@ fn run_neuron_step(
             rewrite: cli.emit_cfg.emit_rewrite,
             neuron_python: cli.neuron_python.as_deref().filter(|_| compile),
         },
-    )
+    )?;
+    let ckpt = std::fs::canonicalize(checkpoint)?;
+    let tokenizer = Some(ckpt.join("tokenizer.json")).filter(|p| p.exists());
+    write_servable(cli, &slug, checkpoint, &ckpt, tokenizer.as_deref(), &out)?;
+    Ok(out)
+}
+
+/// `weights.json`, the checkpoint link and the tokenizer: what makes `out_dir` a directory that `plowrt serve
+/// --assets` takes. `dir` is the checkpoint as it was named, `ckpt` where it is.
+fn write_servable(
+    cli: &Cli,
+    slug: &str,
+    dir: &Path,
+    ckpt: &Path,
+    tokenizer: Option<&Path>,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The GPU program lives in the device blob, so the bucket list is empty
+    // — the runtime's model manager keys off the PLOWDEV blob, and the
+    // manifest supplies the network slug + target for the registry. Mirrors
+    // the hand-written stub the build scripts used to emit.
+    let manifest = plow_asset::Manifest {
+        network: slug.to_string(),
+        served_name: cli
+            .served_name
+            .clone()
+            .or_else(|| plowc::hf_config::hub_repo_id(dir)),
+        gpu: cli.gpu.clone(),
+        num_gpus: cli.num_gpus,
+        parallel: format!("{:?}", cli.parallel).to_lowercase(),
+        weight_shared: false,
+        weight: None,
+        kv: None,
+        fusion: None,
+        buckets: Vec::new(),
+        static_tensors: Vec::new(),
+        static_tensors_file_emitted: false,
+        weight_tiling: None,
+    };
+    std::fs::write(
+        out_dir.join("weights.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+
+    // A bundle is only servable if the runtime can find the checkpoint and a
+    // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
+    // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
+    // copied so the bundle carries it (a symlink broke when the checkpoint
+    // moved, and the byte fallback then served garbage).
+    symlink_force(ckpt, &out_dir.join("checkpoint"))?;
+    if let Some(tok) = tokenizer {
+        copy_force(tok, &out_dir.join("tokenizer.json"))?;
+    } else if !(ckpt.join("vocab.json").is_file()
+        && ckpt.join("merges.txt").is_file()
+        && std::fs::read(ckpt.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|v| {
+                matches!(
+                    v["tokenizer_class"].as_str(),
+                    Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
+                )
+            }))
+    {
+        warn!(
+            checkpoint = %ckpt.display(),
+            "no tokenizer.json in the checkpoint; the bundle will fall back \
+             to the byte tokenizer until one is provided"
+        );
+    }
+    Ok(())
 }
 
 fn fusion_coverage_hook(
@@ -2400,59 +2472,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 std::fs::write(out_dir.join("tokenizer.json"), json_bytes)?;
             }
         } else {
-            // The GPU program lives in the device blob, so the bucket list is empty
-            // — the runtime's model manager keys off the PLOWDEV blob, and the
-            // manifest supplies the network slug + target for the registry. Mirrors
-            // the hand-written stub the build scripts used to emit.
-            let manifest = plow_asset::Manifest {
-                network: slug.clone(),
-                served_name: cli
-                    .served_name
-                    .clone()
-                    .or_else(|| plowc::hf_config::hub_repo_id(&dir)),
-                gpu: cli.gpu.clone(),
-                num_gpus: cli.num_gpus,
-                parallel: format!("{:?}", cli.parallel).to_lowercase(),
-                weight_shared: false,
-                weight: None,
-                kv: None,
-                fusion: None,
-                buckets: Vec::new(),
-                static_tensors: Vec::new(),
-                static_tensors_file_emitted: false,
-                weight_tiling: None,
-            };
-            std::fs::write(
-                out_dir.join("weights.json"),
-                serde_json::to_vec_pretty(&manifest)?,
-            )?;
-
-            // A bundle is only servable if the runtime can find the checkpoint and a
-            // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
-            // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
-            // copied so the bundle carries it (a symlink broke when the checkpoint
-            // moved, and the byte fallback then served garbage).
-            symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
-            if let Some(tok) = tok {
-                copy_force(&tok, &out_dir.join("tokenizer.json"))?;
-            } else if !(ckpt.join("vocab.json").is_file()
-                && ckpt.join("merges.txt").is_file()
-                && std::fs::read(ckpt.join("tokenizer_config.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|v| {
-                        matches!(
-                            v["tokenizer_class"].as_str(),
-                            Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
-                        )
-                    }))
-            {
-                warn!(
-                    checkpoint = %ckpt.display(),
-                    "no tokenizer.json in the checkpoint; the bundle will fall back \
-                     to the byte tokenizer until one is provided"
-                );
-            }
+            write_servable(cli, &slug, &dir, &ckpt, tok.as_deref(), &out_dir)?;
         }
     }
 
