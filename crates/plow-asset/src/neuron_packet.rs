@@ -757,7 +757,8 @@ impl Part {
     }
 }
 
-fn plain_name(file: &str) -> bool {
+/// A file of the packet's own directory.
+pub(crate) fn plain_name(file: &str) -> bool {
     !file.is_empty() && !file.starts_with('.') && !file.contains(['/', '\\'])
 }
 
@@ -1051,7 +1052,7 @@ mod tests {
 
     #[test]
     fn files_stay_in_the_packet() {
-        for file in ["../w.bin", "/w.bin", ""] {
+        for file in ["../w.bin", "/w.bin", "a/w.bin", ""] {
             let edit =
                 |p: &mut NeuronPacket| p.tensors[0].kind = Kind::Weight { file: file.into() };
             assert!(refused(edit).contains("not in the packet"));

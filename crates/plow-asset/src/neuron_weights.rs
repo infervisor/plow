@@ -11,6 +11,7 @@ use hwspec::aws::isa::PARTITIONS;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::neuron_packet::plain_name;
 use crate::step_plan::{Columns, LayerExperts, ModelShape, Tiles};
 
 /// Ids of a vocabulary chunk: one PSUM bank.
@@ -59,9 +60,14 @@ impl PackedWeights {
 
     pub fn parse(json: &[u8]) -> Packed<Self> {
         let plan: Self = serde_json::from_slice(json).map_err(|e| e.to_string())?;
-        match plan.version {
-            Self::VERSION => Ok(plan),
-            v => Err(format!("version {v}, this plowrt reads {}", Self::VERSION)),
+        if plan.version != Self::VERSION {
+            let (v, own) = (plan.version, Self::VERSION);
+            return Err(format!("version {v}, this plowrt reads {own}"));
+        }
+        let mut names = plan.files.keys().chain(&plan.made);
+        match names.find(|n| !plain_name(n)) {
+            Some(name) => Err(format!("{name:?} is not in the packet")),
+            None => Ok(plan),
         }
     }
 
@@ -1004,6 +1010,16 @@ mod tests {
         newer["version"] = 2.into();
         let e = PackedWeights::parse(newer.to_string().as_bytes()).unwrap_err();
         assert!(e.contains("version 2"), "{e}");
+        for name in ["../w.bin", "/w.bin", "a/w.bin", ".."] {
+            let (mut packed, mut made) = (plan.clone(), plan.clone());
+            let file = packed.files.pop_first().unwrap().1;
+            packed.files.insert(name.into(), file);
+            made.made.insert(name.into());
+            for plan in [packed, made] {
+                let e = PackedWeights::parse(&serde_json::to_vec(&plan).unwrap()).unwrap_err();
+                assert!(e.contains(&format!("{name:?} is not in the packet")), "{e}");
+            }
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

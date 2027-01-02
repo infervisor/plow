@@ -15,6 +15,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -39,7 +40,12 @@ def name_sources_without_path():
 @contextlib.contextmanager
 def work_directory(name):
     """The directory to compile `name` in, empty, for one process at a time."""
-    WORK.mkdir(exist_ok=True)
+    WORK.mkdir(mode=0o700, exist_ok=True)
+    found = WORK.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
+        # Whoever owns it could exchange the NEFF, or have the lock file be a link to a file of ours.
+        raise PermissionError(f"{WORK} is not a directory of this user, and programs are compiled nowhere else: "
+                              "have its owner remove it")
     work = WORK / name
     with open(WORK / f"{name}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

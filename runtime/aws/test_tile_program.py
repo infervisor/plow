@@ -68,6 +68,23 @@ class WorkDirectory(unittest.TestCase):
             self.assertEqual(seen, [("second", work, [])])
             self.assertFalse(Path(work).exists())
 
+    def test_a_directory_of_somebody_else_is_refused(self):
+        def refused():
+            with self.assertRaisesRegex(PermissionError, "have its owner remove it"):
+                with tile_program.work_directory("step"):
+                    pass
+
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(tile_program, "WORK", Path(root) / "work"):
+            (Path(root) / "elsewhere").mkdir()
+            tile_program.WORK.symlink_to(Path(root) / "elsewhere")
+            refused()
+            self.assertEqual(os.listdir(Path(root) / "elsewhere"), [])
+            tile_program.WORK.unlink()
+            with tile_program.work_directory("step"):
+                self.assertEqual(tile_program.WORK.stat().st_mode & 0o777, 0o700)
+            with mock.patch.object(tile_program.os, "getuid", return_value=os.getuid() + 1):
+                refused()
+
 
 @unittest.skipUnless(importlib.util.find_spec("nki"), "needs the Neuron SDK")
 class Simulate(unittest.TestCase):
