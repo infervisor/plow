@@ -567,8 +567,8 @@ Write these down before code. They are what reviewers and the next agent check.
     from its first write to its last read. Use new buffers in every layer and never skip the first load into
     one, so that nothing has to survive between layers. The compiler adds 16 KB to the offset. Checked in
     traces of four layers.
-  - Or do not skip: let an absent entry read a row of zeros. For loads with a vector of indices that is the
-    only way.
+  - Or do not skip: let an absent entry read a row of zeros. That is right for loads with a vector of indices
+    too, which were not tested at a fixed address.
   - No cure: spare bytes that no load fills, read at the end of the program (holds in short programs, fails in
     longer ones), and `disable_address_rotation()`. One tile for all buffers gives right results but runs 3.5
     times slower, because every load then blocks all of them.
