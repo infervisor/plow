@@ -235,6 +235,18 @@ Alone, a prompt is always cut into runs at the same positions; packed with other
   | 1 | 83 to 86% | 3.2 | 2%, 53.8 |
   | 2 to 8 | 5 to 7% | 18.1 | 7 to 9%, 68.6 |
 
+**The prefill with the new expert block**, same decode, same load. One run of 512 tokens takes 37.4 ms instead of 51.3. Gate: PASS
+with top-1 96.8%, trimmed KL 0.104 (vLLM 96.6% and 0.124), but with less room: 184 of 200 resamples pass, against 199 before.
+
+| | prefill before | new expert block |
+|---|---|---|
+| First token ms, 950 / 5,950 / 11,950 tokens, one at a time | 106 / 612 / 1,232 | 78 / 445 / 886 |
+| 12 streams while 6 prompts of 5,950 arrive, p50 / p90 / p95 ms | 69.1 / 70.0 / 70.3 | 55.1 / 57.1 / 57.9 |
+| Conversations at 0.25 per second: first token p50 ms | 815 to 962, 10 runs | 559 to 643, 4 runs |
+| the same: good | 14 to 23% | 45 to 56% |
+| Errors | 0 of 857 | 0 of 359 |
+| Repeating text: clearly wrong of 48 | 4 | 6 |
+
 ### How full plowrt keeps the chip
 
 12 streams decode while 6 prompts of 5,950 tokens arrive, same server, `PLOW_TICK_LOG=1`:
