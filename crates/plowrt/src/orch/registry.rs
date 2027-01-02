@@ -49,6 +49,13 @@ impl Registry {
     pub fn load(&self, dir: impl AsRef<Path>, slug: Option<String>) -> Result<String> {
         let bundle = ModelBundle::load(dir)?;
         let slug = slug.unwrap_or_else(|| bundle.manifest.default_slug(&bundle.dir));
+        // A rank of a data-parallel model `m` has the name `m#0`.
+        if slug.contains('#') {
+            return Err(RuntimeError::Msg(format!(
+                "{}: a model name cannot have a '#': {slug:?}; pass slug=NAME",
+                bundle.dir.display()
+            )));
+        }
         let mut models = self.models.write();
         if let Some(first) = models.get(&slug) {
             // A bundle for ANOTHER vendor under a registered name is that model's variant, when

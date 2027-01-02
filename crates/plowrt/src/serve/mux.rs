@@ -1192,6 +1192,13 @@ struct Slot {
     read_offset: usize,
     executed: usize,
     step: usize,
+    #[cfg_attr(
+        not(any(feature = "hsa", feature = "cpu", feature = "cuda")),
+        allow(dead_code)
+    )]
+    draw_history: crate::serve::SeededHistory,
+    /// Its prompt is in, and the engine still owes the first token: `SeqEngine::first_tokens`.
+    first_due: bool,
     /// GPU-path prefill frontier: prompt tokens consumed so far by
     /// `prefill_chunk`. `step == 0 && pf_pos < prompt_ids.len()` = mid-prefill.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1269,8 +1276,24 @@ struct Slot {
 }
 
 impl Slot {
+    /// The engine has the first `rows` of the prompt. `queues`: of the whole prompt without its first
+    /// token.
+    fn prefilled_to(&mut self, rows: usize, queues: bool, metrics: &crate::obs::Metrics) {
+        if rows < self.pf_pos {
+            crate::obs::Metrics::inc(&metrics.prefill_restarts);
+            let (tokens, done) = (self.prompt_ids.len(), self.pf_pos);
+            tracing::warn!(
+                tokens,
+                done,
+                "a prefill run dropped rows or computed NaN: the prompt starts over"
+            );
+        }
+        self.pf_pos = rows;
+        self.first_due = queues && rows >= self.prompt_ids.len();
+    }
+
     fn needs_prefill(&self) -> bool {
-        self.step == 0 && self.import.is_none()
+        self.step == 0 && self.import.is_none() && !self.first_due
     }
 
     fn waiting_import(&self, can_prepare: bool) -> bool {
@@ -1399,8 +1422,12 @@ fn spawn_scoped(
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
     let gpu_shape = state.gpu_engine(&slug).map(|e| {
         let e = e.lock();
-        (e.batch(), e.decode_rungs())
+        (e.batch(), e.decode_rungs(), e.picks_rung())
     });
+    #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+    let picks_rung = gpu_shape.as_ref().is_some_and(|x| x.2);
+    #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
+    let picks_rung = false;
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
     let capacity = gpu_shape.as_ref().map(|x| x.0).unwrap_or(capacity);
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
@@ -1433,6 +1460,16 @@ fn spawn_scoped(
     #[cfg(not(feature = "cuda"))]
     let auto_nominal_rung: Option<u32> = None;
     let nominal_rung = rt_cfg.decode_nominal_rung.or(auto_nominal_rung);
+    let min_rung = match min_rung.or(nominal_rung) {
+        None if picks_rung => {
+            tracing::info!(
+                slots = capacity,
+                "the decode rung does not limit admission: the engine picks it by the live rows"
+            );
+            Some(capacity as u32)
+        }
+        _ => min_rung,
+    };
     let elastic_rung = rt_cfg.decode_max_rung;
     let elastic_wait_ms = cfg.slo_ms.clamp(100.0, 500.0);
     let mut policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
@@ -1621,8 +1658,9 @@ fn spawn_scoped(
     let dispatcher_name = format!("plow-mux-{slug}");
     let dp_cpus = state
         .dp_rank(&slug)
-        .map(|(set, r)| set.ranks[r].cpus.clone())
-        .filter(|cpus| !cpus.is_empty() && crate::config::RuntimeConfig::get().dp_numa_pin);
+        .filter(|_| crate::config::RuntimeConfig::get().dp_numa_pin)
+        .map_or_else(Vec::new, |(set, r)| set.ranks[r].cpus.clone());
+    let engine_cpus = dp_cpus.clone();
     let downstream = state.downstream(&slug);
 
     let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1703,8 +1741,10 @@ fn spawn_scoped(
         // on ONE persistent OS thread (CUDA context bound once, no
         // blocking-pool dispatch). CPU-reference models keep spawn_blocking.
         // An inline dispatcher already is that thread.
-        let engine_thread = (has_gpu && !inline_tick)
-            .then(|| crate::exec::engine_thread::EngineThread::spawn(format!("plow-eng-{slug}")));
+        let engine_thread = (has_gpu && !inline_tick).then(|| {
+            let name = format!("plow-eng-{slug}");
+            crate::exec::engine_thread::EngineThread::spawn_on(name, engine_cpus)
+        });
         let token_group = bundle.decode_token_group();
         #[cfg(feature = "cuda")]
         let (mut kv_refreshed, mut kv_pressure_seen) = (Instant::now(), (0u64, 0u64));
@@ -2730,14 +2770,7 @@ fn spawn_scoped(
             .name(dispatcher_name)
             .spawn(move || {
                 crate::exec::engine_thread::pin_serving();
-                #[cfg(any(feature = "hsa", feature = "cuda"))]
-                if let Some(cpus) = dp_cpus {
-                    if let Err(e) = crate::exec::engine_affinity::pin_current_thread(&cpus) {
-                        tracing::warn!(error = %e, "dp: pinning the rank's dispatcher failed; left unpinned");
-                    }
-                }
-                #[cfg(not(any(feature = "hsa", feature = "cuda")))]
-                let _ = dp_cpus;
+                crate::exec::engine_thread::pin_rank(&dp_cpus);
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

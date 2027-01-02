@@ -147,6 +147,7 @@ pub fn cmd_load(
     if let Some(m) = &v.measured {
         println!("  measured: {:.1} tok/s", m.tok_s);
     }
+    check_host(&v.target)?;
 
     let st = store()?;
     let _lock = st.lock()?;
@@ -993,9 +994,21 @@ pub fn cmd_prepare(model: &str, checkpoint: Option<PathBuf>) -> Result<(), Err> 
         .or_else(|| RuntimeConfig::get().checkpoint.clone().map(PathBuf::from))
         .or(dist_snapshot)
         .ok_or("pass --checkpoint <dir> (or set PLOW_CHECKPOINT)")?;
+    check_host(&bundle.target)?;
     let farm = prepare::build(st.root(), &bundle, &dir, &ckpt)?;
     check_bound(&dir, &bundle)?;
     println!("{}: {} shards at {}", r, farm.shards, farm.dir.display());
+    Ok(())
+}
+
+/// Refuse a host that cannot run a Trainium bundle, before its download and the packing of its weights.
+fn check_host(target: &plow_asset::dist::Target) -> Result<(), Err> {
+    #[cfg(feature = "neuron")]
+    if plow_asset::dist::executables_in_bundle(&target.vendor) {
+        let version = device::neuron::host_version()?;
+        println!("  Neuron runtime: {version}");
+    }
+    let _ = target;
     Ok(())
 }
 
@@ -1006,6 +1019,10 @@ fn check_bound(dir: &std::path::Path, bundle: &plow_asset::dist::Bundle) -> Resu
     let packet_layout = bundle.checkpoint.layout == plow_asset::dist::PACKET_LAYOUT;
     for f in &bundle.files {
         let pkt = dir.join(&f.name);
+        if f.name == plow_asset::neuron_packet::BUNDLE_PATH {
+            dist::neuron::check(&pkt)?;
+            continue;
+        }
         // A codec or sidecar packet binds its own outputs and inter-packet buffers
         // (`out.vc.*`), not checkpoint tensors: only that it is a readable packet is checked.
         if matches!(f.role.as_str(), "codec_packet" | "sidecar_packet") {
@@ -1122,6 +1139,22 @@ pub fn route_packet_models(
     }
     *models = kept;
     Ok(())
+}
+
+/// The Trainium bundles among the pulled `models`: their serve settings are in the manifest and have to reach the
+/// environment before the configuration is read from it. A model that cannot be resolved is left to `serve`.
+pub fn trainium_dirs(models: &[String], cfg: &plowrt::config::RuntimeConfig) -> Vec<PathBuf> {
+    let dir = |model: &String| -> Option<PathBuf> {
+        let mut r = reference::parse(model).ok()?;
+        if r.registry == reference::DEFAULT_REGISTRY {
+            r.registry = cfg.registry.clone();
+        }
+        let st = Store::open_home(cfg.plow_home.as_deref()).ok()?;
+        let dir = resolve_local_in(&st, &r, model).ok()?;
+        let packet = dir.join(plow_asset::neuron_packet::BUNDLE_PATH);
+        packet.is_file().then_some(dir)
+    };
+    models.iter().filter_map(dir).collect()
 }
 
 fn resolve_local_in(st: &Store, r: &Reference, model: &str) -> Result<PathBuf, Err> {

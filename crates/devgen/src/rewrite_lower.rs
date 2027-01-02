@@ -24,6 +24,10 @@ pub(crate) enum Lowering {
     NormRope,
     /// `Residual3Norm`: 3-way residual combine + norm (MoE block boundary).
     Residual3Norm,
+    /// Two branches summed by the pass that computes their post-norms.
+    NormPairAdd,
+    /// The token's embedding row times the model's embedding scale.
+    EmbeddingScale,
     /// `Conv1dF32` / `ConvTranspose1dF32` input activation (codec and vocoder convolutions).
     ConvInputAct,
     /// `Conv1dF32` / `ConvTranspose1dF32` output activation; a linear is a 1x1 conv there.
@@ -54,8 +58,11 @@ impl Lowering {
                 "FusedNormRope",
                 "FusedZeroCenteredNormRope",
                 "FusedNormRopeScale",
+                "FusedNormProportionalRope",
             ],
             Lowering::Residual3Norm => &["FusedResidual3Norm"],
+            Lowering::NormPairAdd => &["FusedNormPairAdd"],
+            Lowering::EmbeddingScale => &["FusedEmbeddingScale"],
             Lowering::ConvInputAct => &[
                 "FusedActConv1d",
                 "FusedParamActConv1d",
@@ -103,8 +110,11 @@ impl Lowering {
                 "rmsnorm-rope-fuse",
                 "zero-centered-rmsnorm-rope-fuse",
                 "rmsnorm-rope-scale-fuse",
+                "rmsnorm-proportional-rope-fuse",
             ],
             Lowering::Residual3Norm => &["residual3-rmsnorm-fuse"],
+            Lowering::NormPairAdd => &["norm-pair-add-fuse"],
+            Lowering::EmbeddingScale => &["embedding-scale-fuse"],
             Lowering::ConvInputAct => &[
                 "act-conv1d-fuse",
                 "param-act-conv1d-fuse",
@@ -265,6 +275,22 @@ pub(crate) fn require_fused_sites(sites: &[(Lowering, &str)]) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// The rewrite node that fuses `weight` under `lowering`. For an emitter without a separate form of the
+/// op: unlike [`require_fused_sites`] it also refuses an emit that has no rewrite at all.
+pub(crate) fn require_site(
+    sites: &RewriteSites,
+    lowering: Lowering,
+    weight: &str,
+) -> Result<&'static str, String> {
+    let node = lowering
+        .kinds()
+        .iter()
+        .find(|kind| sites.get(**kind).is_some_and(|w| w.contains(weight)));
+    node.copied().ok_or_else(|| {
+        format!("PLOW_EMIT_REWRITE: egglog did not approve {lowering:?} at {weight}")
+    })
 }
 
 /// Check if any rewrite sites were installed.

@@ -23,6 +23,8 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod fusion_coverage;
+mod neuron_op;
+mod neuron_step;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -160,6 +162,34 @@ struct Cli {
     /// devblob only: max context tokens the program is compiled for.
     #[arg(long, default_value_t = 131072)]
     max_ctx: u32,
+
+    /// Trainium devblob+cubin only: Python with the Neuron SDK's `nki` and `neuronx-cc`, which
+    /// compiles the step plans to NEFFs.
+    #[arg(long)]
+    neuron_python: Option<PathBuf>,
+
+    /// Trainium devblob only: the decode steps also store each row's final hidden state, for a test that
+    /// scores the packet's logits.
+    #[arg(long)]
+    neuron_keep_hidden: bool,
+
+    /// Trainium devblob only: how many beginnings of prompts the packet has room to keep for prompts that
+    /// go on from them, each a copy of a slot's caches: 72 MB per HBM stack at 16K. 0: none.
+    #[arg(long, default_value_t = 0)]
+    neuron_prefix_entries: u32,
+
+    /// Trainium only: also lower a prefill for each of these numbers of blocks of 128 positions a run, ascending.
+    #[arg(long, value_delimiter = ',')]
+    neuron_prefill_tiles: Vec<u32>,
+
+    /// Faster forms of those prefills for runs that end below these positions, ascending, e.g. 4096,8192.
+    #[arg(long, value_delimiter = ',')]
+    neuron_prefill_reach: Vec<u32>,
+
+    /// Run whole experts in the prefill of 16 blocks: the JSON file with the passes of a core, and by layer and expert
+    /// the HBM stack where it is at home and the one of its second copy.
+    #[arg(long, requires = "neuron_prefill_tiles")]
+    neuron_experts: Option<PathBuf>,
 
     /// devblob only: target executor (SM/CU) count. 0 = use the `--gpu`
     /// spec's `sm_count`.
@@ -524,6 +554,15 @@ enum Cmd {
     /// plowc --hf-dir <ckpt> stage-plan --cores 90 --batch 16 --ctx 16384 --out stage_plan.json
     /// ```
     StagePlan(StagePlanCli),
+
+    /// Lower one projection for Trainium: write its tile program and, with `--neuron-python`,
+    /// compile it. The single-op unit of a Trainium bring-up; it is not a model emit.
+    ///
+    /// ```text
+    /// plowc neuron-op --in-features 2816 --out-features 2112 --rows 512 \
+    ///     --weight fp8 --act bf16 --out <dir> --neuron-python <venv>/bin/python
+    /// ```
+    NeuronOp(neuron_op::NeuronOpCli),
 
     /// Lean receipt qualification of a bundle directory (every `*.pkt`) or one packet: derives
     /// the required obligations from the packet, matches receipts, checks verifier approval and
@@ -1132,6 +1171,19 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Some(Cmd::NeuronOp(op)) = &cli.cmd {
+        return match neuron_op::run(op) {
+            Ok(program) => {
+                info!(program = %program.display(), "tile program written");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                error!(error = %e, "neuron-op failed");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if let Some(Cmd::Qualify(q)) = &cli.cmd {
         return match run_qualify(q) {
             Ok(()) => ExitCode::SUCCESS,
@@ -1152,9 +1204,24 @@ fn main() -> ExitCode {
         };
     }
 
-    if let Err(e) = refuse_target_without_codegen(&cli.gpu, &cli.arch) {
-        error!(error = %e, "compile refused");
-        return ExitCode::FAILURE;
+    let neuron = match neuron_step::target(&cli.gpu, &cli.arch) {
+        Ok(level) => level,
+        Err(e) => {
+            error!(error = %e, "compile refused");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(level) = neuron {
+        return match run_neuron_step(level, &cli) {
+            Ok(out) => {
+                info!(out = %out.display(), "trainium emit completed");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                error!(error = %e, "trainium emit failed");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if matches!(cli.emit(), EmitKind::Devblob | EmitKind::DevblobCubin) {
@@ -1183,17 +1250,109 @@ fn main() -> ExitCode {
     }
 }
 
-/// Trainium is described in `hwspec` but has no code generator. An emit would otherwise take the
-/// NVIDIA opcode arm, which is what devgen selects for any vendor it does not name.
-fn refuse_target_without_codegen(gpu: &str, arch: &str) -> Result<(), String> {
-    let aws = hwspec::registry::lookup(gpu).is_some_and(|s| s.vendor == hwspec::Vendor::Aws)
-        || hwspec::IsaLevel::from_arch_flag(arch)
-            .is_some_and(|l| l.vendor() == hwspec::Vendor::Aws);
-    if aws {
-        return Err(format!(
-            "no Trainium code generator yet (--gpu {gpu} --arch {arch}); only the hardware \
-             description exists"
-        ));
+fn run_neuron_step(
+    level: hwspec::IsaLevel,
+    cli: &Cli,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let checkpoint = cli.hf_dir.as_deref().ok_or("pass --hf-dir <checkpoint>")?;
+    let compile = match cli.emit() {
+        EmitKind::Devblob => false,
+        EmitKind::DevblobCubin => true,
+        EmitKind::Packets => return Err("packet streams have no Trainium form".into()),
+    };
+    if compile && cli.neuron_python.is_none() {
+        return Err("--emit devblob+cubin for Trainium needs --neuron-python".into());
+    }
+    let slug = plowc::hf_config::dir_slug(checkpoint);
+    let out = cli.out.clone();
+    let out = out.unwrap_or_else(|| PathBuf::from("plow-out").join(&slug));
+    let packet = out.join(plow_asset::neuron_packet::BUNDLE_PATH);
+    neuron_step::run(
+        level,
+        &neuron_step::Request {
+            checkpoint,
+            out: packet.with_file_name(""),
+            batch: &cli.batch,
+            context: cli.max_ctx,
+            keep_hidden: cli.neuron_keep_hidden,
+            entries: cli.neuron_prefix_entries,
+            prefill: (!cli.neuron_prefill_tiles.is_empty()).then_some((
+                cli.neuron_prefill_tiles.as_slice(),
+                cli.neuron_prefill_reach.as_slice(),
+            )),
+            whole: cli.neuron_experts.as_deref(),
+            rewrite: cli.emit_cfg.emit_rewrite,
+            neuron_python: cli.neuron_python.as_deref().filter(|_| compile),
+        },
+    )?;
+    let ckpt = std::fs::canonicalize(checkpoint)?;
+    let tokenizer = Some(ckpt.join("tokenizer.json")).filter(|p| p.exists());
+    write_servable(cli, &slug, checkpoint, &ckpt, tokenizer.as_deref(), &out)?;
+    Ok(out)
+}
+
+/// `weights.json`, the checkpoint link and the tokenizer: what makes `out_dir` a directory that `plowrt serve
+/// --assets` takes. `dir` is the checkpoint as it was named, `ckpt` where it is.
+fn write_servable(
+    cli: &Cli,
+    slug: &str,
+    dir: &Path,
+    ckpt: &Path,
+    tokenizer: Option<&Path>,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The GPU program lives in the device blob, so the bucket list is empty
+    // — the runtime's model manager keys off the PLOWDEV blob, and the
+    // manifest supplies the network slug + target for the registry. Mirrors
+    // the hand-written stub the build scripts used to emit.
+    let manifest = plow_asset::Manifest {
+        network: slug.to_string(),
+        served_name: cli
+            .served_name
+            .clone()
+            .or_else(|| plowc::hf_config::hub_repo_id(dir)),
+        gpu: cli.gpu.clone(),
+        num_gpus: cli.num_gpus,
+        parallel: format!("{:?}", cli.parallel).to_lowercase(),
+        weight_shared: false,
+        weight: None,
+        kv: None,
+        fusion: None,
+        buckets: Vec::new(),
+        static_tensors: Vec::new(),
+        static_tensors_file_emitted: false,
+        weight_tiling: None,
+    };
+    std::fs::write(
+        out_dir.join("weights.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+
+    // A bundle is only servable if the runtime can find the checkpoint and a
+    // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
+    // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
+    // copied so the bundle carries it (a symlink broke when the checkpoint
+    // moved, and the byte fallback then served garbage).
+    symlink_force(ckpt, &out_dir.join("checkpoint"))?;
+    if let Some(tok) = tokenizer {
+        copy_force(tok, &out_dir.join("tokenizer.json"))?;
+    } else if !(ckpt.join("vocab.json").is_file()
+        && ckpt.join("merges.txt").is_file()
+        && std::fs::read(ckpt.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|v| {
+                matches!(
+                    v["tokenizer_class"].as_str(),
+                    Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
+                )
+            }))
+    {
+        warn!(
+            checkpoint = %ckpt.display(),
+            "no tokenizer.json in the checkpoint; the bundle will fall back \
+             to the byte tokenizer until one is provided"
+        );
     }
     Ok(())
 }
@@ -1242,8 +1401,20 @@ fn rewrite_sites(
             }
         }
     };
-    let sites = config_json.and_then(|json| rewrite::fused_sites_for_config(&json));
+    let sites = config_json.and_then(|json| match keeps_hand_fusions(&json) {
+        Some(why) => Err(rewrite::SitesError::Unavailable(why.into())),
+        None => rewrite::fused_sites_for_config(&json),
+    });
     resolve_rewrite_sites(sites, explicit)
+}
+
+/// Why a GPU or CPU emit of this config does not take the sites its graph has. Only the Trainium
+/// emitter was measured with Gemma 4's MoE sites; they also change which MLP op MI350X gets.
+fn keeps_hand_fusions(config_json: &str) -> Option<&'static str> {
+    let config: serde_json::Value = serde_json::from_str(config_json).ok()?;
+    let text = config.get("text_config").unwrap_or(&config);
+    let moe = text.get("enable_moe_block").and_then(|v| v.as_bool());
+    (moe == Some(true)).then_some("Gemma 4 MoE sites are lowered for Trainium only")
 }
 
 /// [`rewrite_sites`] for an audio network export directory (`PLOW_TTS_CODEC_DIR`,
@@ -2307,59 +2478,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 std::fs::write(out_dir.join("tokenizer.json"), json_bytes)?;
             }
         } else {
-            // The GPU program lives in the device blob, so the bucket list is empty
-            // — the runtime's model manager keys off the PLOWDEV blob, and the
-            // manifest supplies the network slug + target for the registry. Mirrors
-            // the hand-written stub the build scripts used to emit.
-            let manifest = plow_asset::Manifest {
-                network: slug.clone(),
-                served_name: cli
-                    .served_name
-                    .clone()
-                    .or_else(|| plowc::hf_config::hub_repo_id(&dir)),
-                gpu: cli.gpu.clone(),
-                num_gpus: cli.num_gpus,
-                parallel: format!("{:?}", cli.parallel).to_lowercase(),
-                weight_shared: false,
-                weight: None,
-                kv: None,
-                fusion: None,
-                buckets: Vec::new(),
-                static_tensors: Vec::new(),
-                static_tensors_file_emitted: false,
-                weight_tiling: None,
-            };
-            std::fs::write(
-                out_dir.join("weights.json"),
-                serde_json::to_vec_pretty(&manifest)?,
-            )?;
-
-            // A bundle is only servable if the runtime can find the checkpoint and a
-            // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
-            // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
-            // copied so the bundle carries it (a symlink broke when the checkpoint
-            // moved, and the byte fallback then served garbage).
-            symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
-            if let Some(tok) = tok {
-                copy_force(&tok, &out_dir.join("tokenizer.json"))?;
-            } else if !(ckpt.join("vocab.json").is_file()
-                && ckpt.join("merges.txt").is_file()
-                && std::fs::read(ckpt.join("tokenizer_config.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|v| {
-                        matches!(
-                            v["tokenizer_class"].as_str(),
-                            Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
-                        )
-                    }))
-            {
-                warn!(
-                    checkpoint = %ckpt.display(),
-                    "no tokenizer.json in the checkpoint; the bundle will fall back \
-                     to the byte tokenizer until one is provided"
-                );
-            }
+            write_servable(cli, &slug, &dir, &ckpt, tok.as_deref(), &out_dir)?;
         }
     }
 
@@ -4108,23 +4227,16 @@ mod cli_tests {
     use clap::Parser;
 
     #[test]
-    fn trainium_emits_are_refused_by_gpu_and_by_arch() {
-        for (gpu, arch) in [
-            ("trn2", "sm_120a"),
-            ("Trainium3", "sm_120a"),
-            ("h100", "trn2"),
-        ] {
-            assert!(
-                refuse_target_without_codegen(gpu, arch).is_err(),
-                "{gpu} {arch}"
-            );
-        }
-        for (gpu, arch) in [("h100", "sm_90a"), ("mi350x", "gfx950"), ("xeon6", "amx")] {
-            assert!(
-                refuse_target_without_codegen(gpu, arch).is_ok(),
-                "{gpu} {arch}"
-            );
-        }
+    fn gemma4_moe_keeps_its_hand_fusions_off_trainium() {
+        let dir = std::env::temp_dir().join(format!("plowc-gemma4-moe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = |moe: bool| serde_json::json!({"model_type": "gemma4", "text_config": {"enable_moe_block": moe}});
+        assert_eq!(keeps_hand_fusions(&config(false).to_string()), None);
+        std::fs::write(dir.join("config.json"), config(true).to_string()).unwrap();
+        assert_eq!(rewrite_sites(&dir, false), Ok(None));
+        let refused = rewrite_sites(&dir, true).unwrap_err();
+        assert!(refused.contains("Trainium only"), "{refused}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

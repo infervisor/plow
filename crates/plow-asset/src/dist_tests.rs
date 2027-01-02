@@ -1248,6 +1248,88 @@ fn a_v3_bundle_carries_views_sub_bundles_and_packet_layouts_and_only_v3_does() {
     }
 }
 
+/// The executables of a Trainium packet are files of its bundle, and its index row has an id for them.
+#[test]
+fn a_trainium_bundle_has_its_executables_and_no_objset() {
+    let mut b = bundle();
+    b.target = Target {
+        vendor: "aws".into(),
+        isa: "trn2".into(),
+        sku: "Trainium2".into(),
+        units: 8,
+        mem_bytes: 96 << 30,
+    };
+    b.pairing_hash = None;
+    let executable = |name: &str, sha: &str| FileRef {
+        role: EXECUTABLE.into(),
+        name: name.into(),
+        sha256: sha.repeat(64),
+        bytes: 1,
+    };
+    b.files.push(executable("a.neff", "a"));
+    assert!(b.validate().unwrap_err().contains("not an objset"));
+    b.objset = None;
+    b.validate().unwrap();
+
+    let id = b.objset_id();
+    b.files.push(executable("b.neff", "b"));
+    assert_ne!(b.objset_id(), id);
+    let both = b.objset_id();
+    b.files.reverse();
+    assert_eq!(b.objset_id(), both);
+    b.files.retain(|f| f.role != EXECUTABLE);
+    assert!(b.validate().unwrap_err().contains("not an objset"));
+}
+
+/// A `plowrt` that knows nothing of Trainium reads the same index, and has to find its own variant in it.
+#[test]
+fn a_trainium_variant_leaves_the_index_to_the_others() {
+    let h100 = Target {
+        vendor: "nvidia".into(),
+        ..target("sm_90a", "H100 SXM5", 132, 80 << 30)
+    };
+    let trn2 = Target {
+        vendor: "aws".into(),
+        ..target("trn2", "Trainium2", 8, 96 << 30)
+    };
+    let mut trainium = variant("trn2-dp16-fp8", 1, trn2, "tp", 1);
+    trainium.build.objset_id = "neff-0123456789ab".into();
+    trainium.build.pairing_hash = None;
+    let mut index = ModelIndex {
+        schema: INDEX_SCHEMA.into(),
+        namespace: "infervisor".into(),
+        name: "gemma-4-26b-a4b".into(),
+        hf: "someone/gemma".into(),
+        revision: "r".into(),
+        network: "gemma4".into(),
+        aliases: vec![],
+        checkpoint: CheckpointRef {
+            shards: 2,
+            layout: "hf-safetensors".into(),
+            bytes: 1,
+        },
+        variants: vec![variant("sm90a-h100-tp1-fp8", 1, h100, "tp", 1), trainium],
+    };
+    index.validate().unwrap();
+    let on = |isa: &str, sku: &str, units, mem, vendor: &str| {
+        let host = LiveTarget {
+            vendor: vendor.into(),
+            ..live(isa, sku, units, mem, 1)
+        };
+        let found = select(&index.variants, &host, &Constraints::default());
+        found.map(|v| v.label.clone())
+    };
+    let nvidia = on("sm_90a", "H100 SXM5", 132, 80 << 30, "nvidia");
+    assert_eq!(nvidia.unwrap(), "sm90a-h100-tp1-fp8");
+    let aws = on("trn2", "Trainium2", 8, 96 << 30, "aws");
+    assert_eq!(aws.unwrap(), "trn2-dp16-fp8");
+    assert!(on("cpu", "", 0, 0, "cpu").is_err());
+
+    // Without an id the whole index is refused.
+    index.variants[1].build.objset_id.clear();
+    assert!(index.validate().is_err());
+}
+
 /// A `[build]` packet carries its weights; a host-executed one also ships no objset, and its
 /// index row says why.
 #[test]

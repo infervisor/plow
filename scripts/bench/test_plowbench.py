@@ -1,4 +1,5 @@
 import os
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -118,6 +119,90 @@ class ObjectTests(unittest.TestCase):
                          "interp_prefill_fp8kv_mla_moe_a4w4_full_gq.elf"):
                 (root / name).touch()
             self.assertEqual(self.check_objects(root, "gfx950", root).returncode, 0)
+
+
+class TrainiumTests(unittest.TestCase):
+    def sh(self, call, *args):
+        return subprocess.run(["bash", "-c", f'source "$1"; shift; {call}', "test", str(HELPERS), *map(str, args)],
+                              capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+
+    def bundle(self, root):
+        (root / "neuron").mkdir()
+        packet = root / "neuron/packet.json"
+        packet.write_text(json.dumps(dict(
+            target="trn2",
+            programs=[dict(role=dict(prefill=dict(block=128)),
+                           stages=[dict(neff="step.neff", short=[dict(reach=128, neff="short.neff")],
+                                        cores=[[dict(tensor=0)]])])],
+            tensors=[dict(kind="state", name="token.r8.c0"), dict(kind=dict(weight=dict(file="w.bin"))),
+                     dict(kind=dict(by_position=dict(file="pos.bin"))),
+                     dict(kind=dict(tile_pairs=dict(seen=0.0, hidden=-1.0)))],
+        )))
+        for name in ("step.neff", "short.neff", "w.bin", "pos.bin"):
+            (packet.parent / name).write_text(name)
+        self.checked(packet, step=True, short=True)
+        return packet
+
+    def checked(self, packet, **programs):
+        entries = {f"{name}.neff": dict(sha256=hashlib.sha256(f"{name}.neff".encode()).hexdigest(), passed=passed)
+                   for name, passed in programs.items()}
+        (packet.parent / "trace-check.json").write_text(json.dumps(dict(programs=entries)))
+
+    def test_the_packet_names_the_architecture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.bundle(Path(directory))
+            self.assertEqual(self.sh('pb_detect_arch "" "$1"', directory).stdout.strip(), "trn2")
+
+    def test_every_file_of_the_packet_must_be_there(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packet = self.bundle(Path(directory))
+            whole = self.sh('pb_check_neuron_files "$1"', packet)
+            self.assertEqual(whole.returncode, 0, whole.stdout)
+            self.assertIn("2 NEFF(s), 2 of them trace-checked, and 2 data file(s)", whole.stdout)
+            for name in ("step.neff", "short.neff", "w.bin", "pos.bin"):
+                (packet.parent / name).unlink()
+                result = self.sh('pb_check_neuron_files "$1"', packet)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stdout)
+                (packet.parent / name).write_text(name)
+
+    def test_only_a_block_benchmark_takes_a_packet_without_a_prefill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packet = self.bundle(Path(directory))
+            whole = json.loads(packet.read_text())
+            whole["programs"][0]["role"] = "decode"
+            packet.write_text(json.dumps(whole))
+            served = self.sh('pb_check_neuron_files "$1" serve', packet)
+            self.assertEqual(served.returncode, 1)
+            self.assertIn("no prefill program", served.stdout)
+            self.assertEqual(self.sh('pb_check_neuron_files "$1" block', packet).returncode, 0)
+
+    def test_every_program_served_needs_a_trace_check_of_this_very_neff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packet = self.bundle(Path(directory))
+            (packet.parent / "trace-check.json").unlink()
+            self.refused(packet, "2 of 2")
+            for programs in (dict(step=True), dict(step=True, short=False)):
+                self.checked(packet, **programs)
+                self.refused(packet, "1 of 2 NEFF(s) without a passed trace check, short.neff first")
+            self.checked(packet, step=True, short=True)
+            self.assertEqual(self.sh('pb_check_neuron_files "$1"', packet).returncode, 0)
+            (packet.parent / "step.neff").write_text("another emission")
+            self.refused(packet, "step.neff first")
+
+    def refused(self, packet, why):
+        result = self.sh('pb_check_neuron_files "$1"', packet)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(why, result.stdout)
+        self.assertEqual(self.sh('pb_check_neuron_files "$1" block', packet).returncode, 0)
+
+    def test_plowrt_must_be_built_for_trainium(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plowrt = Path(directory) / "plowrt"
+            for text, code in (("cuInit", 1), ("nrt_init", 0)):
+                plowrt.write_text(text)
+                plowrt.chmod(0o755)
+                self.assertEqual(self.sh('pb_check_plowrt "$1" trn2', plowrt).returncode, code)
 
 
 class BenchClientTests(unittest.TestCase):

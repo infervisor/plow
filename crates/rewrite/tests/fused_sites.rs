@@ -26,6 +26,46 @@ const GEMMA4: &str = r#"{
     }
 }"#;
 
+/// The text config of Gemma-4-26B-A4B: 30 layers, every sixth one full attention, each with a dense
+/// MLP beside 128 experts.
+fn gemma4_26b_a4b() -> String {
+    let period = r#""sliding_attention", "#.repeat(5) + r#""full_attention""#;
+    r#"{
+        "model_type": "gemma4",
+        "text_config": {
+            "model_type": "gemma4_text",
+            "attention_k_eq_v": true,
+            "enable_moe_block": true,
+            "final_logit_softcapping": 30.0,
+            "global_head_dim": 512,
+            "head_dim": 256,
+            "hidden_size": 2816,
+            "hidden_size_per_layer_input": 0,
+            "intermediate_size": 2112,
+            "layer_types": [LAYER_TYPES],
+            "moe_intermediate_size": 704,
+            "num_attention_heads": 16,
+            "num_experts": 128,
+            "num_global_key_value_heads": 2,
+            "num_hidden_layers": 30,
+            "num_key_value_heads": 8,
+            "num_kv_shared_layers": 0,
+            "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "full_attention": {
+                    "partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"
+                },
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+            },
+            "sliding_window": 1024,
+            "tie_word_embeddings": true,
+            "top_k_experts": 8,
+            "vocab_size": 262144
+        }
+    }"#
+    .replace("LAYER_TYPES", &vec![period; 5].join(", "))
+}
+
 const LLAMA: &str = r#"{
     "model_type": "llama",
     "vocab_size": 1000,
@@ -127,6 +167,77 @@ fn gemma4_seams_are_sandwich_sites_keyed_by_the_following_norm() {
         "norm.weight"
     ));
     assert!(!sites.contains_key("FusedResidualNorm"), "{sites:?}");
+}
+
+#[test]
+fn gemma4_moe_layers_fuse_every_norm_gate_and_join() {
+    let sites = rewrite::fused_sites_for_config(&gemma4_26b_a4b()).unwrap();
+    let at = |kind: &str, weight: &str| anchored(&sites, kind, weight);
+    for l in 0..30 {
+        let full = l % 6 == 5;
+        let w = |name: &str| format!("layers.{l}.{name}");
+        let rope = match full {
+            true => "FusedNormProportionalRope",
+            false => "FusedNormRope",
+        };
+        let other = match full {
+            true => "FusedNormRope",
+            false => "FusedNormProportionalRope",
+        };
+        for head in ["self_attn.q_norm.weight", "self_attn.k_norm.weight"] {
+            assert!(at(rope, &w(head)), "layer {l}: {head}");
+            assert!(!at(other, &w(head)), "layer {l}: {head}");
+        }
+        // One residual add feeds the dense MLP, the experts and the router.
+        for reader in [
+            "pre_feedforward_layernorm.weight",
+            "pre_feedforward_layernorm_2.weight",
+            "router.scale",
+        ] {
+            assert!(
+                at("FusedNormResidualNorm", &w(reader)),
+                "layer {l}: {reader}"
+            );
+        }
+        for half in ["mlp.gate_proj.weight", "mlp.up_proj.weight"] {
+            assert!(at("SwiGLU", &w(half)), "layer {l}: {half}");
+        }
+        for branch in [
+            "post_feedforward_layernorm_1.weight",
+            "post_feedforward_layernorm_2.weight",
+        ] {
+            assert!(at("FusedNormPairAdd", &w(branch)), "layer {l}: {branch}");
+        }
+        for end in ["post_feedforward_layernorm.weight", "layer_scalar"] {
+            assert!(
+                at("FusedNormResidualScaleNorm", &w(end)),
+                "layer {l}: {end}"
+            );
+        }
+        // The first layer's input is the embedding, not a residual add.
+        let input = w("input_layernorm.weight");
+        assert_eq!(at("FusedNormResidualScaleNorm", &input), l > 0, "layer {l}");
+        assert_eq!(at("FusedNormLinear", &input), l == 0, "layer {l}");
+    }
+    assert!(at("FusedNormResidualScaleNorm", "model.norm.weight"));
+    assert!(at("FusedEmbeddingScale", "embed_tokens.weight"));
+    let count = |kind: &str| sites.get(kind).map_or(0, |s| s.len());
+    assert_eq!(count("FusedNormRope"), 2 * 25);
+    assert_eq!(count("FusedNormProportionalRope"), 2 * 5);
+    assert_eq!(count("FusedNormPairAdd"), 2 * 30);
+    assert_eq!(
+        count("FusedResidualNorm") + count("FusedResidual3Norm"),
+        0,
+        "{sites:?}"
+    );
+}
+
+#[test]
+fn dense_gemma4_has_no_branch_join() {
+    let g = build_from_config_json(GEMMA4).unwrap();
+    let (fused, _) = rewrite::rewrite_graph_outputs(&g).unwrap();
+    assert!(!fused.contains("FusedNormPairAdd"));
+    assert!(!fused.contains("MoeStackedExperts"));
 }
 
 #[test]

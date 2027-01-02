@@ -13,7 +13,7 @@
 //! Rule order: the session's rank (unless it is past the spill depth), then the rank whose
 //! prefix cache holds the longest prefix (unless its load exceeds the least-loaded rank's by more
 //! than the share of the prompt it saves, scaled by `PLOW_ROUTE_PREFIX_SLACK`), then the least
-//! loaded rank with rotating ties.
+//! loaded rank with rotating ties. A new session counts the sessions of a rank as load.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -26,9 +26,36 @@ use rustc_hash::FxHashMap;
 
 use crate::memory::vmm::{PrefixKey, PrefixProbe};
 use crate::obs::Metrics;
+#[cfg(feature = "cpu")]
+use crate::serve::prefix_store::StoreProbe;
 
 /// Ranks per model; also the width of a retry's exclusion mask.
 pub const MAX_DP: usize = 32;
+
+/// What a rank's engine holds of earlier prompts.
+pub enum RankProbe {
+    Cache(PrefixProbe),
+    #[cfg(feature = "cpu")]
+    Store(StoreProbe),
+}
+
+impl RankProbe {
+    fn block_rows(&self) -> u32 {
+        match self {
+            RankProbe::Cache(p) => p.block_rows(),
+            #[cfg(feature = "cpu")]
+            RankProbe::Store(p) => p.block_rows(),
+        }
+    }
+
+    fn try_matched_rows(&self, key: &PrefixKey, prompt: &[u32]) -> Option<u32> {
+        match self {
+            RankProbe::Cache(p) => p.try_matched_rows(key, prompt),
+            #[cfg(feature = "cpu")]
+            RankProbe::Store(p) => p.try_matched_rows(key, prompt),
+        }
+    }
+}
 
 /// The instance key of `model`'s rank `rank`.
 pub fn rank_key(model: &str, rank: usize) -> String {
@@ -127,6 +154,11 @@ pub fn load(c: &Cand) -> f32 {
     (c.pending + c.active) as f32 / c.capacity.max(1) as f32 + (kv - 0.8).max(0.0) * 4.0
 }
 
+/// [`load`], with every session pinned there as one slot.
+fn load_pinned(c: &Cand) -> f32 {
+    load(c) + c.sessions as f32 / c.capacity.max(1) as f32
+}
+
 /// Load (fraction of slots) a session's rank must exceed the least-loaded rank by to spill.
 const SPILL_MARGIN: f32 = 0.5;
 /// KV commitment (per mille) past which a rank takes no new session while another has room.
@@ -154,7 +186,7 @@ pub fn choose(
             continue;
         }
         let c = &cands[i];
-        let l = load(c) + c.sessions as f32 / c.capacity.max(1) as f32;
+        let l = load_pinned(c);
         if least.is_none_or(|(_, b)| l < b) {
             least = Some((i, l));
         }
@@ -170,15 +202,22 @@ pub fn choose(
     }
     if cfg.prefix && block_rows > 0 && prompt_rows >= block_rows as usize {
         let mut hit: Option<usize> = None;
+        // A new session stays where it starts, so what a rank holds already weighs against a hit.
+        // Any other request may have its own rows there and gets the margin.
+        let new = sticky.is_none() && cands.iter().any(|c| c.sessions > 0);
+        let (weigh, most): (fn(&Cand) -> f32, f32) = if new {
+            (load_pinned, load_pinned(&cands[least]))
+        } else {
+            (load, l_min + SPILL_MARGIN)
+        };
         for (i, c) in cands.iter().enumerate() {
             let saved = c.cached as f32 / prompt_rows as f32;
-            if !c.up || c.cached < block_rows || load(c) > l_min + SPILL_MARGIN + cfg.slack * saved
-            {
+            if !c.up || c.cached < block_rows || weigh(c) > most + cfg.slack * saved {
                 continue;
             }
             let better = hit.is_none_or(|h| {
                 let b = &cands[h];
-                c.cached > b.cached || c.cached == b.cached && load(c) < load(b)
+                c.cached > b.cached || c.cached == b.cached && weigh(c) < weigh(b)
             });
             if better {
                 hit = Some(i);
@@ -401,7 +440,7 @@ pub struct DpRank {
     /// The rank's dispatcher metrics: the load signal.
     pub metrics: Arc<Metrics>,
     /// Its engine's prefix cache, while one is resident.
-    probe: RwLock<Option<PrefixProbe>>,
+    probe: RwLock<Option<RankProbe>>,
     /// Host CPUs on its GPU's socket: the rank's dispatcher thread runs there (empty: unpinned).
     pub cpus: Vec<usize>,
     /// Vendor of its device group (a mixed-vendor set's ranks differ; docs/arch/30 §4).
@@ -412,7 +451,7 @@ impl DpRank {
     pub fn cand(&self) -> Cand {
         let m = &self.metrics;
         Cand {
-            up: self.up.load(Relaxed) && !m.engine_dead.load(Relaxed),
+            up: self.is_up(),
             pending: m.queued_requests.load(Relaxed) as u32 + self.picked.load(Relaxed),
             active: m.slots_active.load(Relaxed) as u32,
             capacity: m.slots_capacity.load(Relaxed) as u32,
@@ -422,8 +461,9 @@ impl DpRank {
         }
     }
 
+    /// Whether it takes requests.
     pub fn is_up(&self) -> bool {
-        self.up.load(Relaxed)
+        self.up.load(Relaxed) && !self.metrics.engine_dead.load(Relaxed)
     }
 
     pub fn set_up(&self, up: bool) {
@@ -545,7 +585,7 @@ impl DpSet {
 
     /// The first resident cache's block size keys the probe; a rank whose cache uses another
     /// (a variant on another vendor) is not probed.
-    pub fn set_probe(&self, rank: usize, probe: Option<PrefixProbe>) {
+    pub fn set_probe(&self, rank: usize, probe: Option<RankProbe>) {
         if let Some(p) = &probe {
             let _ = self
                 .block_rows
@@ -1012,6 +1052,74 @@ mod tests {
         );
     }
 
+    /// Two ranks hold a popular beginning and one does not.
+    fn popular(sessions: [u32; 3]) -> [Cand; 3] {
+        let mut cands = [c(0, 0, 16); 3];
+        for (c, n) in cands.iter_mut().zip(sessions) {
+            c.sessions = n;
+        }
+        cands[0].cached = 1024;
+        cands[1].cached = 1024;
+        cands
+    }
+
+    #[test]
+    fn a_new_session_weighs_a_hit_against_the_sessions_already_there() {
+        let cfg = RouteCfg::default();
+        let route = |cands: &[Cand]| choose(cands, None, 2048, 32, &cfg, 0);
+        assert_eq!(route(&popular([4, 3, 3])), Some((1, Reason::Prefix)));
+        // Half the prompt buys a quarter of the slots: 4 of 16.
+        assert_eq!(route(&popular([5, 5, 1])), Some((0, Reason::Prefix)));
+        assert_eq!(route(&popular([6, 6, 1])), Some((2, Reason::LeastLoaded)));
+        // A lone one still goes where its beginning is.
+        let mut alone = popular([5, 6, 5]);
+        alone[0].cached = 0;
+        assert_eq!(route(&alone), Some((1, Reason::Prefix)));
+    }
+
+    /// Their rows may be on the rank they match, so they follow them as far as load alone allows.
+    #[test]
+    fn sessions_count_only_for_a_new_one() {
+        let cfg = RouteCfg::default();
+        // Load 0.69 above the least: within the margin (0.5) and what the hit buys (0.25).
+        let no_id = [
+            Cand {
+                cached: 1024,
+                ..c(0, 12, 16)
+            },
+            c(0, 1, 16),
+        ];
+        assert_eq!(
+            choose(&no_id, None, 2048, 32, &cfg, 0),
+            Some((0, Reason::Prefix))
+        );
+        let mut deep = [
+            Cand {
+                cached: 1024,
+                sessions: 40,
+                ..c(5, 16, 16)
+            },
+            Cand {
+                sessions: 10,
+                ..c(0, 10, 16)
+            },
+        ];
+        assert_eq!(
+            choose(&deep, Some(0), 2048, 32, &cfg, 0),
+            Some((0, Reason::Prefix))
+        );
+        deep[1].active = 8;
+        assert_eq!(
+            choose(&deep, Some(0), 2048, 32, &cfg, 0),
+            Some((1, Reason::Spill))
+        );
+        deep[0].pending = 4;
+        assert_eq!(
+            choose(&deep, Some(0), 2048, 32, &cfg, 0),
+            Some((0, Reason::Session))
+        );
+    }
+
     #[test]
     fn kv_pressure_past_eighty_percent_dominates_load() {
         let mut full = c(0, 1, 16);
@@ -1258,6 +1366,64 @@ mod tests {
             .unwrap();
         assert!(r.key.is_none(), "no block size known yet: nothing hashed");
         assert_eq!(s.stats.probes.load(Relaxed), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "cpu")]
+    fn new_sessions_share_out_the_ranks_that_keep_a_popular_beginning() {
+        let s = set(3);
+        up(&s);
+        let first: Vec<u32> = (0..2000).collect();
+        let mut stores = [(); 3].map(|_| crate::serve::prefix_store::PrefixStore::new(4, 4, 128));
+        for store in &mut stores[..2] {
+            store.start(0, &first);
+            store.keep(0, &first, 2000).unwrap();
+            store.accept(0);
+        }
+        for (r, store) in stores.iter().enumerate() {
+            s.set_probe(r, Some(RankProbe::Store(store.probe())));
+        }
+        let cfg = RouteCfg::default();
+        let prompt = |i: u32| -> Vec<u32> { first.iter().copied().chain([i; 2096]).collect() };
+        let mut ranks = Vec::new();
+        for i in 0..30 {
+            let id = format!("s{i}");
+            ranks.push(s.route(&cfg, Some(&id), Some(&prompt(i)), 0).unwrap().rank);
+        }
+        let counts = [0, 1, 2].map(|r| s.sessions.count(r));
+        assert!(counts[0].abs_diff(counts[1]) <= 1, "{counts:?}");
+        assert!(counts[2] > 0 && counts[2] < counts[0], "{counts:?}");
+        for (i, rank) in ranks.into_iter().enumerate() {
+            let again = s
+                .route(&cfg, Some(&format!("s{i}")), Some(&prompt(i as u32)), 0)
+                .unwrap();
+            assert_eq!((again.rank, again.reason), (rank, Reason::Session));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cpu")]
+    fn a_prompt_goes_to_the_rank_whose_store_keeps_its_beginning() {
+        let s = set(3);
+        up(&s);
+        let first: Vec<u32> = (0..2000).collect();
+        let mut stores = [(); 3].map(|_| crate::serve::prefix_store::PrefixStore::new(4, 4, 128));
+        stores[2].start(0, &first);
+        stores[2].keep(0, &first, 2000).unwrap();
+        for (r, store) in stores.iter().enumerate() {
+            s.set_probe(r, Some(RankProbe::Store(store.probe())));
+        }
+        let route = |with: u32| {
+            let prompt: Vec<u32> = first.iter().copied().chain([with; 2096]).collect();
+            s.route(&RouteCfg::default(), None, Some(&prompt), 0)
+                .unwrap()
+        };
+        // The copy is queued, and nobody knows yet whether the prefill before it lost rows.
+        assert_eq!(route(7).reason, Reason::LeastLoaded);
+        stores[2].accept(0);
+        let r = route(8);
+        assert_eq!((r.rank, r.reason), (2, Reason::Prefix));
+        assert_eq!(r.key.unwrap().hashes.len(), 32);
     }
 
     #[test]

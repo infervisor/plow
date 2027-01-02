@@ -220,9 +220,7 @@ impl ModelConfig {
             ))),
             "gemma3" | "gemma3_text" => {
                 // Gemma3 multimodal nests the decoder under `text_config`.
-                let sub = sub_config(&v, "text_config");
-                reject_unimplemented_gemma_moe(&sub)?;
-                Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+                parse_gemma(sub_config(&v, "text_config"))
             }
             "gemma4" | "gemma4_text" | "gemma4_unified_text" => {
                 if v.get("vision_config").is_some() {
@@ -232,22 +230,19 @@ impl ModelConfig {
                     ));
                 }
                 // Text-only Gemma 4 (or already inside a text_config).
-                let sub = sub_config(&v, "text_config");
-                reject_unimplemented_gemma_moe(&sub)?;
-                Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+                parse_gemma(sub_config(&v, "text_config"))
             }
             "gemma4_unified" => {
                 // Gemma4 multimodal top-level: if vision_config is present,
                 // build the full multimodal composite; else text-only.
-                reject_unimplemented_gemma_moe(&sub_config(&v, "text_config"))?;
+                let text = parse_gemma(sub_config(&v, "text_config"))?;
                 if v.get("vision_config").is_some() {
                     Err(ConfigError::Unsupported(
                         "Gemma 4 vision graph is not implemented; use the text-generation frontend to compile only its language model"
                             .to_string(),
                     ))
                 } else {
-                    let sub = sub_config(&v, "text_config");
-                    Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+                    Ok(text)
                 }
             }
             "llama" | "mistral" | "codellama" => Ok(ModelConfig::Llama(serde_json::from_value(v)?)),
@@ -391,24 +386,10 @@ impl ModelConfig {
     }
 }
 
-fn reject_unimplemented_gemma_moe(v: &serde_json::Value) -> Result<(), ConfigError> {
-    let enabled = v
-        .get("enable_moe_block")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let experts = ["num_experts", "num_local_experts"]
-        .iter()
-        .filter_map(|key| v.get(*key).and_then(serde_json::Value::as_u64))
-        .max()
-        .unwrap_or(0);
-    if enabled || experts > 0 {
-        return Err(ConfigError::Unsupported(
-            "Gemma 4 MoE routing and exhaustive expert checkpoint binding are not implemented; \
-             refusing dense or representative-expert fallback"
-                .to_string(),
-        ));
-    }
-    Ok(())
+fn parse_gemma(v: serde_json::Value) -> Result<ModelConfig, ConfigError> {
+    let cfg: GemmaConfig = serde_json::from_value(v)?;
+    cfg.validate_moe().map_err(ConfigError::Unsupported)?;
+    Ok(ModelConfig::Gemma(cfg))
 }
 
 fn parse_qwen35(v: serde_json::Value) -> Result<ModelConfig, ConfigError> {
@@ -566,19 +547,40 @@ mod tests {
     use super::ModelConfig;
 
     #[test]
-    fn official_gemma4_moe_fields_fail_closed() {
-        let err = ModelConfig::from_json(
-            r#"{
-                "model_type":"gemma4_unified_text",
-                "enable_moe_block":true,
-                "num_experts":64,
-                "top_k_experts":4,
-                "moe_intermediate_size":4096
-            }"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("Gemma 4 MoE"), "{err}");
-        assert!(err.contains("refusing"), "{err}");
+    fn gemma4_moe_fields_parse_together_or_not_at_all() {
+        let parse = |fields: &str| {
+            ModelConfig::from_json(&format!(
+                r#"{{"model_type":"gemma4_unified_text",{fields}}}"#
+            ))
+        };
+        let Ok(ModelConfig::Gemma(cfg)) = parse(
+            r#""enable_moe_block":true,"num_experts":64,"top_k_experts":4,"moe_intermediate_size":4096"#,
+        ) else {
+            panic!("the published fields must parse")
+        };
+        assert_eq!(
+            (
+                cfg.num_local_experts,
+                cfg.num_experts_per_tok,
+                cfg.moe_intermediate_size
+            ),
+            (64, 4, 4096)
+        );
+        // What a dense checkpoint's config may say.
+        let dense = r#""enable_moe_block":false,"num_experts":null,"top_k_experts":null,"moe_intermediate_size":null"#;
+        let Ok(ModelConfig::Gemma(cfg)) = parse(dense) else {
+            panic!("a dense model names no experts")
+        };
+        assert_eq!(cfg.num_local_experts, 0);
+        for incomplete in [
+            r#""num_experts":64,"top_k_experts":4,"moe_intermediate_size":4096"#,
+            r#""enable_moe_block":true,"num_experts":64,"top_k_experts":4"#,
+            r#""enable_moe_block":true,"num_experts":64,"moe_intermediate_size":4096"#,
+            r#""enable_moe_block":true,"num_experts":4,"top_k_experts":8,"moe_intermediate_size":4096"#,
+        ] {
+            let err = parse(incomplete).unwrap_err().to_string();
+            assert!(err.contains("Gemma 4 MoE"), "{err}");
+            assert!(err.contains("refusing"), "{err}");
+        }
     }
 }

@@ -41,6 +41,7 @@
 # wall/user/sys s, max RSS KiB). `host_res.py report <plow-res> <vllm-res> --cell <tag>` tables them.
 # AMD host (amd-smi, no nvidia-smi): peak memory is board VRAM over the visible GPUs
 # (gpu_peak_mem.py --amd); PYREF is normally scripts/bench/vllm-rocm-client.sh (Docker image).
+# Trainium host: peak memory is the driver's count for the leased cores (gpu_peak_mem.py --neuron).
 # CPU host (no nvidia-smi/amd-smi): peak memory is the server's summed Pss (cpu_peak_mem.py), vLLM drops
 # --gpu-memory-utilization, and a containerised server is sampled through its cgroup. llamacpp
 # serves GGUF (BF16 for a matched comparison) with LLAMA_IMAGE (ghcr.io/ggml-org/llama.cpp:full)
@@ -121,7 +122,11 @@ timed() { # file cmd...
 }
 memory_sampler_pid=
 memory_start() { # tag
-    if [ -n "$CPU_HOST" ]; then
+    if [ -e /dev/neuron0 ]; then
+        python3 "$HERE/scripts/bench/gpu_peak_mem.py" --neuron --out "$RES/$1.peak_gpu_memory_mib.txt" \
+            2> "$RES/$1.memory.log" &
+        memory_sampler_pid=$!
+    elif [ -n "$CPU_HOST" ]; then
         python3 "$HERE/scripts/bench/cpu_peak_mem.py" --out "$RES/$1.peak_gpu_memory_mib.txt" \
             --root-pid "$PB_SERVER_PID" ${SERVER_CONTAINER:+--container "$SERVER_CONTAINER"} \
             2> "$RES/$1.memory.log" &

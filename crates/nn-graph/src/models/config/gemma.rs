@@ -62,10 +62,16 @@ pub struct GemmaConfig {
     pub rope_parameters: Option<RopeParameters>,
 
     // --- Gemma 4 MoE (gemma-4-26B-A4B) additions ---
-    /// Number of routed experts per MoE layer. 0 ⇒ dense (no MoE).
+    /// Every layer runs routed experts beside its dense MLP.
+    #[serde(deserialize_with = "null_as_default")]
+    pub enable_moe_block: bool,
+    #[serde(alias = "num_experts", deserialize_with = "null_as_default")]
     pub num_local_experts: u32,
     /// Number of experts activated per token (top-k routing).
+    #[serde(alias = "top_k_experts", deserialize_with = "null_as_default")]
     pub num_experts_per_tok: u32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub moe_intermediate_size: i64,
 
     // --- Gemma 4 E-models (E2B/E4B) per-layer embeddings ---
     /// Width of each layer's per-layer input; 0 ⇒ no per-layer embeddings.
@@ -133,8 +139,10 @@ impl Default for GemmaConfig {
             num_global_key_value_heads: 0,
             attention_k_eq_v: false,
             rope_parameters: None,
+            enable_moe_block: false,
             num_local_experts: 0,
             num_experts_per_tok: 0,
+            moe_intermediate_size: 0,
             hidden_size_per_layer_input: 0,
             vocab_size_per_layer_input: 0,
             num_kv_shared_layers: 0,
@@ -151,15 +159,22 @@ impl GemmaConfig {
         )
     }
 
-    /// Whether this model uses Mixture-of-Experts.
-    pub fn is_moe(&self) -> bool {
-        self.num_local_experts > 0
+    /// The published MoE form; anything else that names experts has no reference.
+    pub fn validate_moe(&self) -> Result<(), String> {
+        if !self.enable_moe_block && self.num_local_experts == 0 {
+            return Ok(());
+        }
+        let (k, e) = (self.num_experts_per_tok, self.num_local_experts);
+        let complete = self.is_gemma4() && self.enable_moe_block && self.moe_intermediate_size > 0;
+        if complete && k > 0 && k <= e && !self.layer_types.iter().any(|t| t.starts_with("moe_")) {
+            return Ok(());
+        }
+        Err(format!(
+            "Gemma 4 MoE needs enable_moe_block, moe_intermediate_size and 0 < top_k_experts <= \
+             num_experts (got {k} of {e}); refusing dense or representative-expert fallback"
+        ))
     }
 
-    /// Whether layer `i` uses MoE FFN. In Gemma 4 MoE variants, `layer_types`
-    /// contains entries like `"moe_sliding_attention"` or `"moe_full_attention"`
-    /// for MoE layers. If `layer_types` doesn't encode MoE info, all layers use
-    /// MoE when `num_local_experts > 0`.
     /// Dense MLP width of `layer`.
     pub fn intermediate_size_for(&self, layer: u32) -> i64 {
         let shared = layer + self.num_kv_shared_layers >= self.num_hidden_layers;
@@ -170,21 +185,10 @@ impl GemmaConfig {
         }
     }
 
-    pub fn layer_is_moe(&self, layer: u32) -> bool {
-        if !self.is_moe() {
-            return false;
-        }
-        if let Some(t) = self.layer_types.get(layer as usize) {
-            return t.starts_with("moe_");
-        }
-        // If layer_types doesn't distinguish MoE layers, all layers are MoE.
-        true
-    }
-
     /// Whether layer `i` uses full (global) attention.
     pub fn layer_is_global(&self, layer: u32) -> bool {
         if let Some(t) = self.layer_types.get(layer as usize) {
-            return t == "full_attention" || t == "moe_full_attention";
+            return t == "full_attention";
         }
         // Gemma1/2/3 fallback: every Nth layer global; pattern ≤ 1 ⇒ all global.
         if self.sliding_window_pattern <= 1 {

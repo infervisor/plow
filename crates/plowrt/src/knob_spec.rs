@@ -1022,6 +1022,7 @@ pub const RUNTIME: &[KnobSpec] = &[
     KnobSpec::new("rt.pf_itl_force", Some("PLOW_PF_ITL_FORCE"), Layer::Runtime, Domain::Bool, OFF, DIAG),
     KnobSpec::new("rt.pf_defer_decode", Some("PLOW_PF_DEFER_DECODE"), Layer::Runtime, Domain::Bool, OFF, DIAG),
     KnobSpec::new("rt.pf_back_to_back", Some("PLOW_PF_BACK_TO_BACK"), Layer::Runtime, Domain::Bool, OFF, DIAG),
+    KnobSpec::new("rt.pf_stages", Some("PLOW_PF_STAGES"), Layer::Runtime, U32, Default::Static(Val::Nat(0)), DIAG),
     KnobSpec::new("rt.amd_mixed_pack", Some("PLOW_AMD_MIXED_PACK"), Layer::Runtime, Domain::Bool, ON, AMD_MIXED_PACK_DEFAULT),
     KnobSpec::new("rt.prefix_arm_end", Some("PLOW_PREFIX_ARM_END"), Layer::Runtime, Domain::Bool, OFF, DIAG),
     KnobSpec::new("rt.vmm_strict_publish", Some("PLOW_VMM_STRICT_PUBLISH"), Layer::Runtime, Domain::Bool, ON, DIAG),

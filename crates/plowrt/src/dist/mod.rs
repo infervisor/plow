@@ -16,6 +16,8 @@ pub mod fetch;
 /// directory. Publish-side only, like `pack` itself: `serve` never calls it.
 #[cfg(feature = "dist")]
 pub mod manifest;
+/// What a Trainium bundle carries, and what it has packed again.
+pub mod neuron;
 pub mod prepare;
 pub mod pull;
 /// `plowrt push`: write a built variant straight into a registry bucket or
@@ -48,7 +50,24 @@ use plow_asset::dist::{Constraints, LiveTarget, ModelIndex, Variant};
 /// variant is refused at selection rather than at first token.
 pub fn live_target(backends: &[std::sync::Arc<dyn crate::device::Backend>]) -> LiveTarget {
     let gpus = backends.len() as u32;
-    match backends.first().and_then(|b| b.fingerprint()) {
+    let fingerprint = backends.first().and_then(|b| b.fingerprint());
+    // Trainium runs no packets through a `Backend`. A GPU goes before it, as it does in `serve`.
+    #[cfg(feature = "neuron")]
+    if fingerprint.is_none() {
+        let chips = crate::device::neuron::chips(std::path::Path::new("/sys/class/neuron_device"));
+        if let Some((fp, n)) = chips {
+            return describe(Some(fp), n, backends);
+        }
+    }
+    describe(fingerprint, gpus, backends)
+}
+
+fn describe(
+    fingerprint: Option<hwspec::isa::HardwareFingerprint>,
+    gpus: u32,
+    backends: &[std::sync::Arc<dyn crate::device::Backend>],
+) -> LiveTarget {
+    match fingerprint {
         Some(fp) => LiveTarget {
             vendor: match fp.isa.vendor() {
                 hwspec::Vendor::Nvidia => "nvidia",

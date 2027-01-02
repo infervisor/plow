@@ -251,10 +251,7 @@ pub fn variant_id(b: &Bundle) -> String {
         format!("{}{}", b.parallel.mode, b.parallel.n),
         b.max_ctx.to_string(),
         b.plow_git.clone(),
-        b.objset
-            .as_ref()
-            .map(|o| o.objset_id.clone())
-            .unwrap_or_default(),
+        b.objset_id(),
     ];
     let digest = Digest::of(parts.join("\x1f").as_bytes());
     digest.as_str()[..12].to_string()
@@ -755,11 +752,7 @@ pub fn push(
             build: Build {
                 plow_git: bundle.plow_git.clone(),
                 plowc: env!("CARGO_PKG_VERSION").to_string(),
-                objset_id: bundle
-                    .objset
-                    .as_ref()
-                    .map(|o| o.objset_id.clone())
-                    .unwrap_or_default(),
+                objset_id: bundle.objset_id(),
                 pairing_hash: bundle.pairing_hash.clone(),
                 executor: bundle.host_executed().then(|| HOST_EXECUTOR.to_string()),
             },

@@ -1,0 +1,72 @@
+# Gemma-4-26B-A4B-it FP8 on a trn2.48xlarge: one packet, served on every one of its 16 chips behind one address.
+# W8A8 weights, FP8 KV with one scale per token and head, 16384 context, 32 decode slots a chip, and 48 kept
+# beginnings of prompts a chip. Prefill runs of 256, 512 and 2,048 rows; `serve` puts a decode step behind every stage
+# of the widest.
+#
+# Missing until plowc takes it: the plan of whole experts for the 2,048-row run (28 passes, 48 second copies). Without it
+# that run is the slower form of quarters.
+#
+# Checkpoint: hub LargitData/gemma-4-26b-a4b-it-fp8 @ 2398f3b38d1b2e56d14498f7da3a74bada8cddff, as published. The
+# packet reads its weights in layouts of its own, which plowc packs at the emit and plowrt again at `load`.
+#   cargo build --release -p plowc && cargo build --release -p plowrt --features neuron    (with plowrt's default features)
+#   PLOW_FP8_HUB=<snapshot> PLOW_NEURON_PYTHON=<python of the Neuron SDK> PLOW_CAMPAIGN_NO_NIX=1 (box without nix only) \
+#   python3 scripts/campaign/campaign.py build recipes/infervisor/gemma-4-26b-a4b/trn2-dp16-fp8.toml --out <fresh dir>
+# Then `scripts/bench/neuron_check.sh --packet <fresh dir>/assets/neuron` on one chip: without it nothing packs.
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "gemma-4-26b-a4b"
+label = "trn2-dp16-fp8"
+status = "emits"
+plow_git = "ebad3feef034965512373b48eb6ba694d2ec14b4"
+network = "gemma4"
+
+# One chip: `PLOW_DP` is how many of them a host serves on.
+[target]
+vendor = "aws"
+isa = "trn2"
+sku = "Trainium2"
+units = 8
+num_gpus = 1
+parallel = "tp"
+max_ctx = 16384
+toolchain = "neuronx-cc-2.29"
+
+[checkpoint]
+source = "hf:LargitData/gemma-4-26b-a4b-it-fp8"
+revision = "2398f3b38d1b2e56d14498f7da3a74bada8cddff"
+sha256 = { "model-00001-of-00002.safetensors" = "aeb3c810035ce85853a1be7dd348f2f73d1417959d623a882e51522de7b1fdf1", "model-00002-of-00002.safetensors" = "e5efcdd24651d5061d49178ba88b86dac518729d25e84f1879d15570852806c6" }
+shards = 2
+bytes = 27162147972
+layout = "hf-safetensors"
+
+[cell]
+name = "gemma4-26b-a4b.trn2.fp8-16k-dp16"
+model = "LargitData/gemma-4-26b-a4b-it-fp8"
+revision = "2398f3b38d1b2e56d14498f7da3a74bada8cddff"
+hf_dir = "{env:PLOW_FP8_HUB}"
+gpu = "trn2"
+arch = "trn2"
+n_cu = 8
+max_ctx = 16384
+precision = "w8a8"
+
+[emit]
+args = ["--served-name", "gemma-4-26b-a4b-it-fp8", "--batch", "1,4,8,16,32", "--neuron-prefix-entries", "48", "--neuron-prefill-tiles", "2,4,16", "--neuron-prefill-reach", "4096,8192,12288", "--neuron-python", "{env:PLOW_NEURON_PYTHON}"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+
+[serve.env]
+PLOW_DP = "16"
+PLOW_EXIT_ON_ENGINE_DEATH = "1"
+PLOW_PF_STAGES = "1"
+
+[bench]
+backend = "openai"
+in_lens = "128 1024 4096"
+concs = "1"
+nprompt = 32
+outlen = 128
+warmups = 2
+seed = 42
+tokenizer = "{env:PLOW_FP8_HUB}"
+model_id = "gemma-4-26b-a4b-it-fp8"

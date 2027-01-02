@@ -1091,6 +1091,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before the runtime starts threads and before the CLI reads the environment.
     let asset_defaults = apply_asset_env_defaults();
     pin_group_rank0();
+    #[cfg(feature = "neuron")]
+    if matches!(Cli::try_parse().map(|c| c.cmd), Ok(Cmd::Serve { .. })) {
+        plowrt::device::neuron::set_runtime_env()?;
+    }
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -1145,18 +1149,18 @@ fn rank_worker_config(cmd: &Cmd) -> Option<RuntimeConfig> {
 /// How long an exit path waits for queued log lines to reach stdout.
 const LOG_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// `serve --assets`: export each bundle's packet-carried serve-knob defaults (and its
-/// self-contained cuBLASLt table) unless the environment already sets them, so
+/// `serve --assets`, and `--model` of a Trainium bundle: export each bundle's own serve-knob
+/// defaults (and its self-contained cuBLASLt table) unless the environment already sets them, so
 /// `plowrt serve --assets <dir>` alone serves the qualified configuration. A bundle's
 /// `objects/` is resolved per bundle at load (`asset::serve::objects_dir`), not exported.
 fn apply_asset_env_defaults() -> Vec<(String, String, String)> {
     let Ok(cli) = Cli::try_parse() else {
         return Vec::new();
     };
-    let Cmd::Serve { assets, .. } = &cli.cmd else {
+    let Cmd::Serve { assets, model, .. } = &cli.cmd else {
         return Vec::new();
     };
-    let assets = match assets
+    let mut assets = match assets
         .iter()
         .map(|a| plowrt::asset::serve::take_asset_arg(a))
         .collect::<Result<Vec<_>, _>>()
@@ -1167,6 +1171,7 @@ fn apply_asset_env_defaults() -> Vec<(String, String, String)> {
             std::process::exit(2);
         }
     };
+    assets.extend(dist_cmd::trainium_dirs(model, &cli.rt_cfg));
     match plowrt::asset::serve::asset_env_defaults(&assets, |k| {
         std::env::var(k).ok().filter(|v| !v.is_empty())
     }) {
@@ -1239,7 +1244,16 @@ async fn async_main(
     );
 
     for (key, value, source) in &asset_defaults {
-        tracing::info!(%key, %value, %source, "serve default from the assets");
+        if !source.ends_with(plow_asset::dist::BUNDLE_MANIFEST) {
+            tracing::info!(%key, %value, %source, "serve default from the assets");
+        }
+    }
+    let of_bundles = asset_defaults
+        .iter()
+        .filter(|(_, _, source)| source.ends_with(plow_asset::dist::BUNDLE_MANIFEST));
+    let of_bundles: Vec<_> = of_bundles.map(|(k, v, _)| format!("{k}={v}")).collect();
+    if !of_bundles.is_empty() {
+        tracing::info!(settings = %of_bundles.join(" "), "from bundle.json, where the environment had none");
     }
     let mut cli = cli;
     if let Cmd::Serve { model, .. } = &mut cli.cmd {
@@ -4151,6 +4165,17 @@ struct PendingGroups {
 #[cfg(any(feature = "cuda", feature = "hsa"))]
 type MixRank = (u32, usize, Arc<plowrt::obs::Metrics>, Vec<usize>);
 
+/// Whether `dir` holds a compiled model for one of the slot engines.
+fn slot_packet(dir: &std::path::Path) -> plowrt::Result<bool> {
+    #[cfg(feature = "cpu")]
+    return Ok(plowrt::serve::portable::find_packet(dir)?.is_some());
+    #[cfg(not(feature = "cpu"))]
+    {
+        let _ = dir;
+        Ok(false)
+    }
+}
+
 async fn bringup_runtime(
     assets: Vec<PathBuf>,
     asset_slugs: Vec<Option<String>>,
@@ -4346,11 +4371,8 @@ async fn bringup_runtime(
             && (target_vendor == vendor || (mixed && target_vendor == Some(hwspec::Vendor::Amd)))
         {
             tracing::info!(dir = %dir.display(), %target, "loaded model bundle");
-        } else if cfg!(feature = "cpu")
-            && vendor.is_none()
-            && plowrt::asset::devblob::DevBlob::find_in_dir(dir)?.is_some()
-        {
-            tracing::info!(dir = %dir.display(), %target, "loaded model bundle for CPU engine");
+        } else if slot_packet(dir)? && vendor.is_none() {
+            tracing::info!(dir = %dir.display(), %target, "loaded model bundle for a slot engine");
         } else {
             // A DEVICE BLOB WITH NO DEVICE IS A REFUSAL, NOT A WARNING.
             //
@@ -4367,7 +4389,8 @@ async fn bringup_runtime(
             let has_blob = plowrt::asset::devblob::DevBlob::find_in_dir(dir)
                 .ok()
                 .flatten()
-                .is_some();
+                .is_some()
+                || dir.join(plow_asset::neuron_packet::BUNDLE_PATH).is_file();
             if has_blob {
                 return Err(format!(
                     "{}: this bundle carries a compiled device blob for {target}, but no \
@@ -5002,18 +5025,25 @@ async fn bringup_runtime(
     let managed_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let dp_spec = plowrt::serve::placement::parse_dp(&RuntimeConfig::get().dp)?;
     let amd_serve = cfg!(feature = "hsa") && (vendor == Some(hwspec::Vendor::Amd) || mixed);
+    let trainium_serve = vendor.is_none()
+        && assets
+            .iter()
+            .any(|dir| dir.join(plow_asset::neuron_packet::BUNDLE_PATH).is_file());
     if managed_slugs.is_empty()
         && !amd_serve
+        && !trainium_serve
         && (dp_spec.ranks("", 2) > 1 || dp_spec.named().next().is_some())
     {
         return Err(
-            "--dp needs the CUDA serve with model bundles under the GPU manager, or an AMD serve"
+            "--dp needs the CUDA serve with model bundles under the GPU manager, an AMD serve or a \
+             Trainium packet"
                 .into(),
         );
     }
-    // AMD models served data-parallel, `(slug, ranks)`: their dispatchers are per rank.
+    // Models served data-parallel without a manager, `(slug, vendor, ranks)`: their dispatchers are
+    // spawned below, one per rank.
     #[allow(unused_mut)]
-    let mut amd_dp: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    let mut unmanaged_dp: Vec<(String, hwspec::Vendor, std::ops::Range<usize>)> = Vec::new();
 
     // AMD/gfx950 engines. Not under the S1 `ModelManager` (CUDA VMM residency: VRAM planning,
     // switching, evict-LRU): every bundle loads once and stays resident. Placement is the
@@ -5227,7 +5257,7 @@ async fn bringup_runtime(
                     }
                 }
                 router.add(set)?;
-                amd_dp.push((slug.clone(), *lo..*n));
+                unmanaged_dp.push((slug.clone(), hwspec::Vendor::Amd, *lo..*n));
             }
             // One co-tenant turn per group, before any dispatcher resolves its turn at spawn.
             pending
@@ -5441,28 +5471,58 @@ async fn bringup_runtime(
     // interpreter. Same tokenizer refusal as the GPU paths.
     #[cfg(feature = "cpu")]
     if vendor.is_none() {
+        use plowrt::serve::dp::{rank_key, DpSet};
         let portable = plowrt::serve::portable::PortableManager::new(mux_cfg);
         let slugs: Vec<String> = state.registry.slugs();
+        if let Some(m) = dp_spec.named().find(|m| !slugs.iter().any(|s| s == m)) {
+            return Err(format!("--dp {m}=… names a model this server does not serve").into());
+        }
+        let mut devices = 1;
         for slug in slugs {
             let bundle = state.registry.get(&slug)?;
-            let Some(blob) = plowrt::asset::devblob::DevBlob::find_in_dir(&bundle.dir)? else {
+            let Some(blob) = plowrt::serve::portable::find_packet(&bundle.dir)? else {
                 continue;
             };
             if bundle.tokenizer().is_byte_fallback() {
                 return Err(format!(
-                    "{slug}: the CPU engine requires a real tokenizer.json in {}",
+                    "{slug}: a slot engine requires a real tokenizer.json in {}",
                     bundle.dir.display()
                 )
                 .into());
             }
             let ckpt = plowrt::asset::serve::checkpoint_dir(&bundle.dir);
-            let cfg = state.bundle_engine_config(&slug, &bundle.dir)?;
-            let eng = plowrt::config::scoped(Some(cfg), || {
-                plowrt::serve::portable::load_engine(&blob, &ckpt)
-            })?;
-            portable.register(slug.clone(), ckpt);
-            state.install_gpu_engine(slug, plowrt::serve::engine::ServeEngine::Cpu(eng));
+            let device = plowrt::serve::portable::SlotDevice::open(&blob)?;
+            let n = device.ranks(&dp_spec, &slug)?;
+            let mut keys = vec![slug.clone()];
+            if n > 1 {
+                keys = (0..n).map(|r| rank_key(&slug, r)).collect();
+                let ranks = (0..).zip(&keys);
+                let ranks = ranks.map(|(r, k)| (r as u32, r, state.model_metrics(k)));
+                let mut set = DpSet::new(&slug, ranks.collect());
+                for rank in &mut set.ranks {
+                    rank.vendor = Some(hwspec::Vendor::Aws);
+                    rank.cpus = device.cpus(rank.rank);
+                    state.set_slug_group(&rank.key, rank.group);
+                }
+                state.dp_or_install().add(set)?;
+                unmanaged_dp.push((slug.clone(), hwspec::Vendor::Aws, 0..n));
+                devices = devices.max(n);
+            } else {
+                portable.register(slug.clone(), ckpt.clone());
+            }
+            let mut cfg = None;
+            for key in &keys {
+                cfg = Some(state.bundle_engine_config(key, &bundle.dir)?);
+            }
+            let started = std::time::Instant::now();
+            let engines = plowrt::config::scoped(cfg, || device.load_ranks(n, &ckpt))?;
+            tracing::info!(%slug, ranks = n, seconds = started.elapsed().as_secs_f32(), "slot engines loaded");
+            for (key, engine) in keys.into_iter().zip(engines) {
+                state.install_gpu_engine(key, plowrt::serve::engine::ServeEngine::Cpu(engine));
+            }
         }
+        // Each rank has a device of its own, so no rank waits for another's turn.
+        state.install_device_turns(devices, false);
         state.install_portable_manager(portable);
     }
 
@@ -5493,10 +5553,8 @@ async fn bringup_runtime(
     let slugs: Vec<String> = state.registry.slugs();
     for slug in slugs {
         // A mixed-vendor DP model's AMD ranks are spawned here, its CUDA ones by their manager.
-        if let Some((_, ranks)) = amd_dp.iter().find(|d| d.0 == slug) {
-            let bundle = state
-                .registry
-                .bundle_for(&slug, Some(hwspec::Vendor::Amd))?;
+        if let Some((_, vendor, ranks)) = unmanaged_dp.iter().find(|d| d.0 == slug) {
+            let bundle = state.registry.bundle_for(&slug, Some(*vendor))?;
             for r in ranks.clone() {
                 let key = plowrt::serve::dp::rank_key(&slug, r);
                 let m = mux::spawn(key.clone(), bundle.clone(), Arc::clone(&state), mux_cfg);

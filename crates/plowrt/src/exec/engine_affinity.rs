@@ -78,6 +78,7 @@ pub fn socket_cpus_of_pci(sysfs: &Path, bdf: &str) -> Option<(u32, u32, Vec<usiz
 }
 
 /// Restrict the calling thread to `cpus`.
+#[cfg(target_os = "linux")]
 pub fn pin_current_thread(cpus: &[usize]) -> std::io::Result<()> {
     // SAFETY: `cpu_set_t` is plain data, zero is the empty set, indices are bounded by
     // `CPU_SETSIZE`, and pid 0 names the calling thread.

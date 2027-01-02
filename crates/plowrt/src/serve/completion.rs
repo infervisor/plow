@@ -268,6 +268,9 @@ async fn completions_with(
     }
     gen.seed = req.seed;
     gen.params.logprobs = logprobs;
+    if let Some(refusal) = state.refuse_sampling(&req.model, &gen.params) {
+        return refusal;
+    }
     gen.min_tokens = req.sampling.min_tokens.unwrap_or(0) as usize;
     gen.stop_token_ids = req.sampling.stop_token_ids.clone().unwrap_or_default();
     if gen.min_tokens > gen.max_tokens {
@@ -572,7 +575,7 @@ async fn buffer_and_reply(
                 break;
             }
             StreamChunk::Err(e) => {
-                tracing::warn!(%model, error = %e, partial_chars = text.len(), "completion stream error");
+                tracing::warn!(%model, request_id = %run.request, error = %e, partial_chars = text.len(), "completion stream error");
                 return crate::serve::api_error_for(&e);
             }
         }
@@ -715,11 +718,11 @@ fn sse_response(
                     // the error text dressed as generated output with
                     // `finish_reason: "stop"` — see the matching comment on
                     // the chat endpoint for why that scored as success.
-                    tracing::warn!(model = %st.model, error = %e, "completion SSE stream error");
+                    tracing::warn!(model = %st.model, request_id = %st.run.request, error = %e, "completion SSE stream error");
                     let body = crate::serve::openai::ApiErrorBody::new(
                         e.to_string(),
                         "server_error",
-                        None,
+                        crate::serve::stream_error_code(&e),
                         None,
                     );
                     let data = serde_json::to_string(&body).unwrap_or_else(|_| {

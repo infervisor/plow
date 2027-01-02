@@ -46,7 +46,10 @@ pub fn op_to_category(op: &Op) -> OpCategory {
         | Op::ResidualGate { .. }
         | Op::Elementwise(_)
         | Op::Scale(_) => OpCategory::Elementwise,
-        Op::MoeRouter { .. } | Op::MoeExperts { .. } | Op::DsaIndexer { .. } => OpCategory::Routing,
+        Op::MoeRouter { .. }
+        | Op::MoeExperts { .. }
+        | Op::MoeStackedExperts { .. }
+        | Op::DsaIndexer { .. } => OpCategory::Routing,
         Op::Reshape { .. }
         | Op::Transpose { .. }
         | Op::Broadcast { .. }

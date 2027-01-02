@@ -63,6 +63,7 @@ def unfold (head : String) (args : List Term) : Term :=
   | "FusedZeroCenteredNormRope", [x,w,e,d,t] =>
       .node "Rope" [.node "ZeroCenteredRmsNorm" [x,w,e],d,t]
   | "FusedNormRopeScale", [x,w,e,d,t,s] => .node "Scale" [.node "Rope" [rms x w e,d,t],s]
+  | "FusedNormProportionalRope", [x,w,e,d,t,f] => .node "ProportionalRope" [rms x w e,d,t,f]
   | "FusedResidualNorm", [a,b,w,e] => rms (ew "add" a b) w e
   | "FusedResidualZeroCenteredNorm", [a,b,w,e] => .node "ZeroCenteredRmsNorm" [ew "add" a b,w,e]
   | "FusedResidualGateZeroCenteredNorm", [r,h,g,t,ge,w,e] =>
@@ -72,6 +73,7 @@ def unfold (head : String) (args : List Term) : Term :=
   | "FusedNormResidualNorm", [a,b,w1,e1,w2,e2] => rms (ew "add" a (rms b w1 e1)) w2 e2
   | "FusedNormResidualScaleNorm", [a,b,w1,e1,s,w2,e2] =>
       rms (ew "mul" (ew "add" a (rms b w1 e1)) s) w2 e2
+  | "FusedNormPairAdd", [a,w1,e1,b,w2,e2] => ew "add" (rms a w1 e1) (rms b w2 e2)
   | "FusedGroupNormActConv3d", [x,w,b,g,e,k,cw,s,p] =>
       .node "Conv3d" [act k (.node "GroupNorm" [x,w,b,g,e]),cw,s,p]
   | "FusedGroupNormActConv3dBias", [x,w,b,g,e,k,cw,cb,s,p] =>

@@ -150,6 +150,12 @@ impl Nn {
         self.emit(Op::RmsNorm { eps }, vec![x, w])
     }
 
+    /// [`Nn::rmsnorm`] whose weight is the checkpoint tensor `weight`, not `{name}.weight`.
+    pub fn rmsnorm_param(&mut self, weight: &str, x: TensorId, hidden: i64, eps: f32) -> TensorId {
+        let w = self.param(weight, [Dim::stat(hidden)]);
+        self.emit(Op::RmsNorm { eps }, vec![x, w])
+    }
+
     pub fn rmsnorm_weightless(&mut self, x: TensorId, eps: f32) -> TensorId {
         self.emit(Op::RmsNorm { eps }, vec![x])
     }
@@ -454,6 +460,34 @@ impl Nn {
         )
     }
 
+    /// Softmax gate whose `top_k` selected weights are renormalized to sum to one.
+    pub fn moe_router_softmax_norm(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        hidden: i64,
+        num_experts: u32,
+        top_k: u32,
+    ) -> TensorId {
+        let w = self.param(
+            &format!("{name}.weight"),
+            [Dim::stat(num_experts as i64), Dim::stat(hidden)],
+        );
+        self.emit(
+            Op::MoeRouter {
+                num_experts,
+                top_k,
+                group: None,
+                scoring: MoeScoring::Softmax,
+                norm_topk: true,
+                route_scale: 1.0,
+                correction_bias: false,
+                logit_scale: 1.0,
+            },
+            vec![x, w],
+        )
+    }
+
     /// MoE gate with DeepSeek `noaux_tc` group-limited routing.
     ///
     /// Separate from [`Nn::moe_router`] rather than an `Option` parameter on it:
@@ -585,6 +619,39 @@ impl Nn {
                 post_expert_norm: None,
             },
             vec![x, routes],
+        )
+    }
+
+    /// Routed experts stored as `{name}.gate_up_proj` and `{name}.down_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_stacked_experts(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        routes: TensorId,
+        hidden: i64,
+        num_experts: u32,
+        top_k: u32,
+        intermediate_size: u32,
+        act: ActKind,
+    ) -> TensorId {
+        let (e, i) = (num_experts as i64, intermediate_size as i64);
+        let gate_up = self.param(
+            &format!("{name}.gate_up_proj"),
+            [Dim::stat(e), Dim::stat(2 * i), Dim::stat(hidden)],
+        );
+        let down = self.param(
+            &format!("{name}.down_proj"),
+            [Dim::stat(e), Dim::stat(hidden), Dim::stat(i)],
+        );
+        self.emit(
+            Op::MoeStackedExperts {
+                num_experts,
+                top_k,
+                intermediate_size,
+                act,
+            },
+            vec![x, routes, gate_up, down],
         )
     }
 

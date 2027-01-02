@@ -28,8 +28,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use plow_asset::dist::{
-    Bundle, BundleCheckpoint, BundleObjset, CheckpointFile, FileRef, LowRung, ObjSet, ObjSetObject,
-    Parallel, Provenance, Target, TokenizerRef, OBJSET_SCHEMA,
+    executables_in_bundle, Bundle, BundleCheckpoint, BundleObjset, CheckpointFile, FileRef,
+    LowRung, ObjSet, ObjSetObject, Parallel, Provenance, Target, TokenizerRef, OBJSET_SCHEMA,
 };
 
 use crate::{Result, RuntimeError};
@@ -185,7 +185,7 @@ fn sha256_bytes(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
 }
 
-fn sha256_file(p: &Path) -> Result<String> {
+pub(super) fn sha256_file(p: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut f = std::fs::File::open(p).map_err(|e| bad(format!("{}: {e}", p.display())))?;
@@ -501,6 +501,8 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
         "amd"
     } else if isa.starts_with("sm_") {
         "nvidia"
+    } else if isa.starts_with("trn") {
+        "aws"
     } else {
         "cpu"
     };
@@ -522,11 +524,16 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
     // compiler: the shaders are built on the serving machine. NVIDIA cubins are
     // pinned by their bytes in the objset content digest and run on any driver
     // new enough for them, so a CUDA toolchain is recorded when the recipe names
-    // one but never required.
+    // one but never required. Nor is Trainium's: no objset would record it.
     let toolchain =
         match over.toolchain.map(str::to_string).or(t.toolchain) {
             Some(v) => v,
-            None if runtime_compiled(&vendor) || vendor == "nvidia" => String::new(),
+            None if runtime_compiled(&vendor)
+                || executables_in_bundle(&vendor)
+                || vendor == "nvidia" =>
+            {
+                String::new()
+            }
             None => return Err(bad(at(
                 "[target] has no `toolchain`: the objset records the compiler its objects were \
                  built with, and the recipe checker verifies it",
@@ -1251,7 +1258,7 @@ pub fn build_bundle(
                 id.target.vendor
             )))
         }
-        (None, false) if !id.host => {
+        (None, false) if !id.host && !executables_in_bundle(&id.target.vendor) => {
             return Err(bad(format!(
                 "vendor {} ships device objects: the bundle needs an objset",
                 id.target.vendor
@@ -1316,6 +1323,9 @@ pub fn build_bundle(
                 }
             }
         }
+    }
+    if executables_in_bundle(&id.target.vendor) {
+        files.extend(super::neuron::files(assets)?);
     }
     for need in &id.required {
         if !files.iter().any(|f| f.name == *need) {
@@ -1710,6 +1720,14 @@ pub fn generate(
 ) -> Result<Generated> {
     let id = read_recipe(recipe, over)?;
     let objset = match (runtime_compiled(&id.target.vendor), objects) {
+        (_, Some(d)) if executables_in_bundle(&id.target.vendor) => {
+            return Err(bad(format!(
+                "{}: the executables of a {} packet are beside it; it has no object directory",
+                d.display(),
+                id.target.vendor
+            )))
+        }
+        (_, None) if executables_in_bundle(&id.target.vendor) => None,
         (true, Some(d)) => {
             return Err(bad(format!(
                 "{}: vendor {} compiles its kernels at run time; it has no object directory",

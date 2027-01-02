@@ -31,12 +31,18 @@ impl EngineThread {
     /// call is made, so the default build places this thread exactly as before.
     /// The thread runs under the caller's engine config scope (`config::scoped`), set once.
     pub fn spawn(name: String) -> EngineThread {
+        Self::spawn_on(name, Vec::new())
+    }
+
+    /// [`Self::spawn`] on `cpus` ([`pin_rank`]).
+    pub fn spawn_on(name: String, cpus: Vec<usize>) -> EngineThread {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let scope = crate::config::current_scope();
         std::thread::Builder::new()
             .name(name)
             .spawn(move || {
                 pin_serving();
+                pin_rank(&cpus);
                 crate::config::scoped(scope, || {
                     while let Ok(job) = rx.recv() {
                         job();
@@ -82,6 +88,20 @@ pub(crate) fn pin_serving() {
             crate::exec::affinity::pin(serving);
         }
     }
+}
+
+/// Pin the calling thread to the CPUs of its data-parallel rank's device; a no-op when it has none.
+pub(crate) fn pin_rank(cpus: &[usize]) {
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "hsa", feature = "cuda", feature = "neuron")
+    ))]
+    if !cpus.is_empty() {
+        if let Err(e) = crate::exec::engine_affinity::pin_current_thread(cpus) {
+            tracing::warn!(error = %e, "dp: pinning the rank's engine thread failed; left unpinned");
+        }
+    }
+    let _ = cpus;
 }
 
 /// Run `f` on the calling thread with [`EngineThread::run`]'s panic contract. The caller is a

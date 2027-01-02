@@ -523,6 +523,9 @@ async fn chat_completions_with(
             )
         }
     };
+    if let Some(refusal) = state.refuse_sampling(&req.model, &gen.params) {
+        return refusal;
+    }
     if gen.params.logprobs.is_some()
         && !cfg!(any(feature = "cuda", feature = "cpu", feature = "hsa"))
     {
@@ -627,7 +630,7 @@ async fn chat_completions_with(
     #[cfg_attr(not(feature = "hf-tokenizer"), allow(unused_variables))]
     let ends_free = req.ignore_eos != Some(true) && !req.sampling.min_tokens.is_some_and(|m| m > 0);
     #[cfg(feature = "hf-tokenizer")]
-    if state.sampling_honoured(&req.model)
+    if state.masks_logits(&req.model)
         && ends_free
         && (json_format.is_some() || tool_plan.parse.is_some())
     {
@@ -748,6 +751,15 @@ async fn chat_completions_with(
     let mut prompt_ids = crate::obs::ttft::timed(&crate::obs::ttft::ENCODE, || {
         crate::serve::encode_prompt(&prompt, |p| bundle.tokenizer().encode(p))
     });
+    if state.keeps_copies(&req.model) {
+        gen.history = history_tokens(
+            &bundle,
+            &req.messages,
+            render_opts,
+            &prompt,
+            prompt_ids.len(),
+        );
+    }
     let mm_pending = match &mm_contract {
         Some(c) => match crate::serve::mm::expand(
             c,
@@ -821,6 +833,16 @@ async fn chat_completions_with(
                     gen.max_tokens
                 ),
                 "max_reply_tokens",
+            );
+        }
+        // The defaults are checked at start, but by the build: it can hold this model's engine beside CUDA.
+        if steer && state.hides_logits(&req.model) {
+            return crate::serve::api_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "this model samples on the device and cannot apply the steering of its chat defaults",
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+                None,
             );
         }
         let markers = match bundle.think_markers() {
@@ -1418,6 +1440,29 @@ pub(crate) fn chat_prompt(
     })
 }
 
+/// How many of the `tokens` of `prompt` come before the last message: what it has in common with the
+/// conversation up to there. `None`: nothing is before it, or the template refuses to end there.
+fn history_tokens(
+    bundle: &crate::asset::ModelBundle,
+    messages: &[Message],
+    opts: crate::serve::template::RenderOpts,
+    prompt: &str,
+    tokens: usize,
+) -> Option<usize> {
+    let (_, before) = messages.split_last().filter(|(_, b)| !b.is_empty())?;
+    let opts = crate::serve::template::RenderOpts {
+        continue_final_message: false,
+        no_generation_prompt: true,
+        ..opts
+    };
+    let history = chat_prompt(Some(bundle), before, &opts).ok()?;
+    let both = prompt.bytes().zip(history.bytes());
+    let same = both.take_while(|(a, b)| a == b).count();
+    let last = &prompt[prompt.floor_char_boundary(same)..];
+    let last = crate::serve::encode_prompt(last, |p| bundle.tokenizer().encode(p));
+    Some(tokens.saturating_sub(last.len()))
+}
+
 /// The built-in prompt builder a packet names (`serve.json` `chat.builtin`), for checkpoints that
 /// ship no template.
 fn builtin_chat_prompt(id: &str, messages: &[Message]) -> Option<String> {
@@ -1741,7 +1786,7 @@ async fn buffer_and_reply(
                 // HTTP error carrying the partial text — the client must see
                 // that the stream was cut (shed, engine fault), not a clean
                 // completion.
-                tracing::warn!(%model, error = %e, partial_chars = text.len(), "chat: stream error");
+                tracing::warn!(%model, request_id = %run.request, error = %e, partial_chars = text.len(), "chat: stream error");
                 return crate::serve::api_error_for(&e);
             }
         }
@@ -2481,11 +2526,11 @@ fn sse_response(
                         // in its own frame, and NO `[DONE]` — a client that
                         // sees the stream end without `[DONE]` knows it was
                         // cut. This is the shape vLLM uses for the same case.
-                        tracing::warn!(model = %st.model, error = %e, "chat: SSE stream error");
+                        tracing::warn!(model = %st.model, request_id = %st.run.request, error = %e, "chat: SSE stream error");
                         let body = crate::serve::openai::ApiErrorBody::new(
                             e.to_string(),
                             "server_error",
-                            None,
+                            crate::serve::stream_error_code(&e),
                             None,
                         );
                         st.done = true;

@@ -30,6 +30,8 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     [ -n "$gpu_name" ] && echo "  device:      $gpu_name (NVIDIA)"
 elif command -v rocm-smi >/dev/null 2>&1; then
     echo "  device:      ROCm device"
+elif pb_is_neuron "$ARCH"; then
+    echo "  device:      $(find /dev -maxdepth 1 -name 'neuron[0-9]*' 2>/dev/null | wc -l | tr -d ' ') Trainium chip(s)"
 fi
 echo
 
@@ -99,7 +101,8 @@ done
 echo
 echo "[4] artifacts"
 if [ -n "$ASSETS" ]; then
-    PACKET=$(python3 - "$HERE/.." "$ASSETS" <<'PYEOF'
+    if pb_is_neuron "$ARCH"; then PACKET="$ASSETS/neuron/packet.json"
+    else PACKET=$(python3 - "$HERE/.." "$ASSETS" <<'PYEOF'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -109,7 +112,8 @@ recipe = assets.parent / "recipe.toml"
 print(assets / rc.emitted_packet(rc.load_toml(recipe) if recipe.is_file() else {}))
 PYEOF
     ) || exit 1
-    pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}" "$PACKET"
+    fi
+    pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}" "$PACKET" && pb_is_neuron "$ARCH" && pb_check_neuron_files "$PACKET" "${5:-serve}"
     # Lean qualification (`campaign.py build` writes it; `campaign.py qualify --assets` refreshes).
     LQ="$ASSETS/../lean-qualification.json"
     if [ -f "$LQ" ]; then
@@ -128,7 +132,9 @@ print("ok" if not bad else "gaps", f"{len(p)-len(bad)}/{len(p)} packets qualify;
 else
     pb_warn "no assets dir given — pass one, or set PB_ASSETS, to check the packet"
 fi
-if [ -n "$OBJDIR" ]; then
+if pb_is_neuron "$ARCH"; then
+    pb_ok "Trainium needs no object dir: the programs are beside the packet"
+elif [ -n "$OBJDIR" ]; then
     pb_check_objects "$OBJDIR" "$ARCH" "$ASSETS"
 else
     pb_warn "no object dir given — pass one, or set PLOW_HSACO, to check the object set"
@@ -207,7 +213,9 @@ echo "[8] capability inventory (routes the packet declares; an OFF needs a recip
 # plowrt inventory is static (CPU): buckets, ladder, live KV, packed prefill + compact terminal,
 # segment roles, token batch, generated kernels, sampler, Lt prefill. A campaign starts from the
 # full set and measures removing routes; an unwaived OFF is a route it would rediscover later.
-if [ -n "$ASSETS" ] && [ -x "$PLOWRT" ]; then
+if pb_is_neuron "$ARCH"; then
+    pb_info "not read from a Trainium packet yet"
+elif [ -n "$ASSETS" ] && [ -x "$PLOWRT" ]; then
     while IFS=$'\t' read -r lvl msg; do
         case "$lvl" in
             ok) pb_ok "$msg" ;;
@@ -222,7 +230,9 @@ fi
 
 echo
 echo "[9] speech tags (emitted map vs recipe; CPU only)"
-if [ -n "$ASSETS" ] && [ -f "$PACKET" ]; then
+if pb_is_neuron "$ARCH"; then
+    pb_ok "a Trainium packet has no speech pipeline"
+elif [ -n "$ASSETS" ] && [ -f "$PACKET" ]; then
     while IFS=$'\t' read -r lvl msg; do
         case "$lvl" in
             ok) pb_ok "$msg" ;;

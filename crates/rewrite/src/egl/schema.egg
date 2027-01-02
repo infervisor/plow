@@ -49,6 +49,8 @@
 
   ; --- routing (MoE) ---
   (MoeRouter Expr Expr i64 i64)       ; x, weight, num_experts, top_k
+  (MoeRouterSoftmaxNorm Expr Expr i64 i64)
+      ; x, weight, num_experts, top_k: softmax, the selected weights renormalized to sum to one
   (MoeRouterGrouped Expr Expr i64 i64 i64 i64)
       ; x, weight, num_experts, top_k, n_group, topk_group
   (MoeRouterNoAux Expr Expr Expr i64 i64 i64 i64 i64 f64)
@@ -56,6 +58,8 @@
       ; norm_topk, route_scale. Scoring is sigmoid by definition.
   (MoeExperts Expr Expr i64 i64 i64 i64)
       ; x, routes, num_experts, top_k, intermediate_size, block_fp8
+  (MoeStackedExperts Expr Expr Expr Expr i64 i64 i64 String)
+      ; x, routes, gate_up, down, num_experts, top_k, intermediate_size, act kind
   (MoeRouterSigmoidBias Expr Expr Expr i64 i64 i64 f64 f64)
       ; x, weight, correction_bias, num_experts, top_k, norm_topk, route_scale,
       ; logit_scale: flat sigmoid(logit_scale * x·Wᵀ), the bias steering selection only.
@@ -121,6 +125,7 @@
   (FusedNormRope Expr Expr f64 i64 f64)       ; x, normw, eps, rotary_dim, theta
   (FusedZeroCenteredNormRope Expr Expr f64 i64 f64)
   (FusedNormRopeScale Expr Expr f64 i64 f64 f64) ; x, normw, eps, rotary_dim, theta, scale_factor
+  (FusedNormProportionalRope Expr Expr f64 i64 f64 i64) ; x, normw, eps, rotary_dim, theta, frequency_dim
 
   ; Residual-add + Norm fusion (fires at every block boundary in LLMs).
   (FusedResidualNorm Expr Expr Expr f64)             ; a, b, normw, eps  (add(a,b) then RMSNorm)
@@ -136,6 +141,8 @@
   (FusedNormResidualNorm Expr Expr Expr f64 Expr f64)      ; a, b, post_normw, post_eps, normw, eps
   (FusedNormResidualScaleNorm Expr Expr Expr f64 Expr Expr f64)
       ; a, b, post_normw, post_eps, scale, normw, eps
+  ; The join of two branches, each with its own post-norm: add(RmsNorm(a), RmsNorm(b)).
+  (FusedNormPairAdd Expr Expr f64 Expr Expr f64)           ; a, normw_a, eps_a, b, normw_b, eps_b
 
   ; GroupNorm + Activation + Conv3d fusion (VAE resnet inner loop).
   (FusedGroupNormActConv3d Expr Expr Expr i64 f64 String Expr String String)

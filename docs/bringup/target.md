@@ -18,7 +18,7 @@ The parameter block below must be populated once at the beginning of Stage 4 and
 | `$MAXCTX` | Maximum sequence context length | Checkpoint config `max_position_embeddings` | Must hold `input + output` tokens of every evaluated campaign row |
 | `$TOOLCHAIN` | Compiler version (`nvcc` or `hipcc`) | `nvcc --version` or `hipcc --version` inside `nix develop` | Object compilation requires exact toolchain alignment |
 | `$BUILD` | Device object build invocation | See [Device Objects Per ISA](#2-device-objects-per-isa) table below | Verified executable script producing device objects |
-| `$FEATURES` | `plowrt` Cargo feature flag | `cuda` (NVIDIA), `hsa` (AMD), `metal` (Apple), `cpu` (CPU). None for `aws` yet | Required cargo feature when building `plowrt` |
+| `$FEATURES` | `plowrt` Cargo feature flag | `cuda` (NVIDIA), `hsa` (AMD), `metal` (Apple), `cpu` (CPU), `neuron` (AWS) | Required cargo feature when building `plowrt` |
 | `$BW_BOUND` | Empirical HBM read/write streaming bandwidth (GB/s) | Measured via calibration probe (see §3 below) | Real floor from `perf-data/probes/<hw_fingerprint>.json`; never datasheet |
 | `$COMPUTE_CEIL` | Empirical sustained Tensor Core compute peak (TFLOPS) | Measured via calibration probe (see §3 below) | Real floor from `perf-data/probes/<hw_fingerprint>.json`; never datasheet |
 | `$RESULTS` | Scratch directory for raw benchmark output | Outside Git repo (e.g. `/tmp/plow-campaign/<campaign>`) | Repo keeps only `perf-data/campaign/<campaign>/comparison.{md,csv}` |
@@ -37,7 +37,8 @@ The parameter block below must be populated once at the beginning of Stage 4 and
 | `gfx1201` | AMD RDNA4 (Strix / Navi) | `PLOW_HIP_ARCH=gfx1201 scripts/build_gfx942.sh` | `.hsaco` objects in asset bundle |
 | `metal3` | Apple Silicon (M-series) | Built-in shader pipeline | Shaders compile at runtime from packet |
 | `cpu` | Intel Xeon / AMD EPYC | Built with `cargo build -p plowrt --features cpu` | C++ interpreter (`runtime/cpu/`) |
-| `trn2`, `trn3` | AWS Trainium2 / Trainium3 | None: `plowc` refuses to emit. Spec and ISA reference only | None |
+| `trn2` | AWS Trainium2 | `plowc --hf-dir CKPT --gpu trn2 --arch trn2 --emit devblob+cubin --neuron-python PYTHON` (Gemma 4 26B FP8 only) | `.neff` programs beside `neuron/packet.json` |
+| `trn3` | AWS Trainium3 | None: `plowc` refuses to emit. Spec and ISA reference only | None |
 
 A recipe build (`python3 scripts/campaign/campaign.py build <recipe> --out <dir>`) automatically executes the recipe's declared object step.
 

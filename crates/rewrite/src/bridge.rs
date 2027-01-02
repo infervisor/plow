@@ -552,6 +552,16 @@ fn op_kind(g: &Graph, id: NodeId, node: &Node) -> Result<OpKind, BridgeError> {
                 u32::from(*block_fp8),
             ],
         ),
+        Op::MoeStackedExperts {
+            num_experts,
+            top_k,
+            intermediate_size,
+            ..
+        } => model(
+            ModelOpKind::MoeExperts,
+            4,
+            [*num_experts, *top_k, *intermediate_size, 0],
+        ),
         Op::DsaIndexer {
             num_heads,
             head_dim,
@@ -829,6 +839,8 @@ fn fused_shape(
         | "FusedNormRope"
         | "FusedZeroCenteredNormRope"
         | "FusedNormRopeScale"
+        | "FusedNormProportionalRope"
+        | "FusedNormPairAdd"
         | "SwiGLU"
         | "FusedAdaLN"
         | "FusedGatedResidual"
@@ -979,7 +991,11 @@ fn fused_op_kind(fused: &FusedGraph, shapes: &[Vec<i64>], i: usize) -> Result<Op
         // Embedding/FusedEmbeddingScale: memory-bound row-wise lookup.
         "Embedding" | "FusedEmbeddingScale" => row(1, false),
         // norm+rope keeps the norm's reduction; elementwise/gated combines do not.
-        "FusedNormRope" | "FusedZeroCenteredNormRope" | "FusedNormRopeScale" => row(2, true),
+        "FusedNormRope"
+        | "FusedZeroCenteredNormRope"
+        | "FusedNormRopeScale"
+        | "FusedNormProportionalRope" => row(2, true),
+        "FusedNormPairAdd" => row(4, true),
         "FusedRmsNormSiluGate" => row(na.len() as i64, true),
         "Ew" | "SwiGLU" | "FusedAdaLN" | "FusedGatedResidual" | "FusedPackedAttnGate" => {
             row(na.len() as i64, false)

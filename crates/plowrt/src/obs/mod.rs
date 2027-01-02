@@ -69,6 +69,22 @@ pub struct Metrics {
     pub slots_active: AtomicU64,
     /// Admissions the KV budget held back (memory, not slots).
     pub kv_budget_denials: AtomicU64,
+    /// Prompts prefilled again because a shared run had no room for all their rows, or computed NaN.
+    pub prefill_restarts: AtomicU64,
+    /// Runs of the widest prefill that had no room for all their rows.
+    pub prefill_refused_runs: AtomicU64,
+    /// Requests that ended because the model's values for them became NaN.
+    pub nan_requests: AtomicU64,
+    /// Decode steps that ran again because their batch needed more experts than the program has.
+    pub decode_reruns: AtomicU64,
+    /// Prompts that went on from a kept beginning.
+    pub prefix_store_hits: AtomicU64,
+    /// Prompt tokens they did not prefill.
+    pub prefix_store_tokens: AtomicU64,
+    /// Beginnings kept.
+    pub prefix_store_saved: AtomicU64,
+    /// Kept beginnings that made room for another.
+    pub prefix_store_replaced: AtomicU64,
     /// Engine slots the dispatcher can seat (set once at spawn); the DP router's load divisor.
     pub slots_capacity: AtomicU64,
     /// Admitted sequences' reserved KV rows over the KV budget, ×1000 (0 without a budget).
@@ -121,6 +137,38 @@ impl Metrics {
         );
         self.kv_budget_denials.fetch_add(
             other.kv_budget_denials.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.decode_reruns.fetch_add(
+            other.decode_reruns.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_hits.fetch_add(
+            other.prefix_store_hits.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_tokens.fetch_add(
+            other.prefix_store_tokens.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_saved.fetch_add(
+            other.prefix_store_saved.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_replaced.fetch_add(
+            other.prefix_store_replaced.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefill_restarts.fetch_add(
+            other.prefill_restarts.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefill_refused_runs.fetch_add(
+            other.prefill_refused_runs.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.nan_requests.fetch_add(
+            other.nan_requests.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.shed_queue
@@ -292,6 +340,30 @@ impl Metrics {
              # HELP plowrt_kv_budget_denials_total Admissions held back by the KV budget (memory, not slots).\n\
              # TYPE plowrt_kv_budget_denials_total counter\n\
              plowrt_kv_budget_denials_total {}\n\
+             # HELP plowrt_prefill_restarts_total Prompts prefilled again because a shared run had no room for all their rows, or computed NaN.\n\
+             # TYPE plowrt_prefill_restarts_total counter\n\
+             plowrt_prefill_restarts_total {}\n\
+             # HELP plowrt_prefill_refused_runs_total Runs of the widest prefill that had no room for all their rows.\n\
+             # TYPE plowrt_prefill_refused_runs_total counter\n\
+             plowrt_prefill_refused_runs_total {}\n\
+             # HELP plowrt_nan_requests_total Requests that ended because the model's values for them became NaN.\n\
+             # TYPE plowrt_nan_requests_total counter\n\
+             plowrt_nan_requests_total {}\n\
+             # HELP plowrt_decode_reruns_total Decode steps run again because their batch needed more experts than the program has.\n\
+             # TYPE plowrt_decode_reruns_total counter\n\
+             plowrt_decode_reruns_total {}\n\
+             # HELP plowrt_prefix_store_hits_total Prompts that went on from a kept beginning.\n\
+             # TYPE plowrt_prefix_store_hits_total counter\n\
+             plowrt_prefix_store_hits_total {}\n\
+             # HELP plowrt_prefix_store_tokens_total Prompt tokens they did not prefill.\n\
+             # TYPE plowrt_prefix_store_tokens_total counter\n\
+             plowrt_prefix_store_tokens_total {}\n\
+             # HELP plowrt_prefix_store_saved_total Beginnings kept.\n\
+             # TYPE plowrt_prefix_store_saved_total counter\n\
+             plowrt_prefix_store_saved_total {}\n\
+             # HELP plowrt_prefix_store_replaced_total Kept beginnings that made room for another.\n\
+             # TYPE plowrt_prefix_store_replaced_total counter\n\
+             plowrt_prefix_store_replaced_total {}\n\
              # HELP plowrt_kv_used Admitted sequences' reserved KV rows over the KV budget; zero without a budget.\n\
              # TYPE plowrt_kv_used gauge\n\
              plowrt_kv_used {:.3}\n",
@@ -321,6 +393,14 @@ impl Metrics {
             g(&self.slots_active),
             g(&self.slots_capacity),
             g(&self.kv_budget_denials),
+            g(&self.prefill_restarts),
+            g(&self.prefill_refused_runs),
+            g(&self.nan_requests),
+            g(&self.decode_reruns),
+            g(&self.prefix_store_hits),
+            g(&self.prefix_store_tokens),
+            g(&self.prefix_store_saved),
+            g(&self.prefix_store_replaced),
             g(&self.kv_used_milli) as f64 / 1000.0,
         )
     }

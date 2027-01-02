@@ -1510,7 +1510,9 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
         let mut entry = ModelStatus {
             resident: state.has_gpu_engine(&slug),
             serving: !is_standby
-                && (state.mux(&slug).is_some() && state.residency(&slug).admits()
+                && (state.mux(&slug).is_some()
+                    && state.residency(&slug).admits()
+                    && !super::dead_rank(&state.model_metrics(&slug))
                     || dp.is_some_and(|set| set.ranks.iter().any(|r| r.is_up()))),
             residency,
             required_mib: None,

@@ -37,6 +37,8 @@ pub mod placement;
 pub mod policy;
 #[cfg(feature = "cpu")]
 pub mod portable;
+#[cfg(feature = "cpu")]
+pub mod prefix_store;
 pub mod reasoning;
 pub mod reply_guard;
 pub mod residency_contract;
@@ -99,6 +101,8 @@ pub struct GenParams {
     /// Stream text with special tokens kept: tool-call markers are special tokens in most
     /// vocabularies, and the chat handler parses them before stripping the rest.
     pub keep_special_tokens: bool,
+    /// The prompt's tokens before its last message, if its engine keeps copies of conversations.
+    pub history: Option<usize>,
     /// Thinking budget / reply cap; the mux commits every token through it.
     pub think: Option<Box<crate::serve::think::ThinkCtl>>,
     /// `response_format`'s grammar: masks each step's row and advances on each token
@@ -177,6 +181,7 @@ impl Default for GenParams {
             min_tokens: 0,
             stop_token_ids: Vec::new(),
             keep_special_tokens: false,
+            history: None,
             think: None,
             #[cfg(feature = "hf-tokenizer")]
             guide: None,
@@ -200,6 +205,20 @@ mod tests {
             for (j, &x) in d.iter().enumerate() {
                 let hist: Vec<u32> = out.iter().chain(&ext[..j]).copied().collect();
                 assert_eq!(x, seeded_unit_with(&prompt, &hist, 5 + j, seed));
+            }
+        }
+    }
+
+    #[test]
+    fn a_history_hashed_as_it_grows_draws_the_same() {
+        use super::{seeded_unit_with, SeededHistory};
+        let (prompt, out) = ([3u32, 9, 27], [1u32, 4, 7, 7, 2]);
+        for seed in [None, Some(42)] {
+            let mut history = SeededHistory::default();
+            // The last two: nothing new, and back to an earlier step.
+            for n in [0, 0, 1, 2, 5, 5, 3] {
+                let draw = history.unit(&prompt, &out[..n], n + 1, seed);
+                assert_eq!(draw, seeded_unit_with(&prompt, &out[..n], n + 1, seed));
             }
         }
     }
@@ -280,6 +299,9 @@ mod tests {
     fn status_maps_fatal_fault_to_503_and_transient_to_500() {
         assert_eq!(status_for(&fault(true)), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(status_for(&fault(false)), StatusCode::INTERNAL_SERVER_ERROR);
+        let nan = RuntimeError::NotFinite;
+        assert_eq!(status_for(&nan), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(super::stream_error_code(&nan), Some("non_finite_output"));
         // Existing mappings preserved.
         assert_eq!(
             status_for(&RuntimeError::UnknownModel("x".into())),
@@ -444,6 +466,31 @@ pub(crate) fn seeded_unit_with(prompt: &[u32], out: &[u32], step: usize, seed: O
     (fnv_seed(prompt, out, step, seed) % 10_000) as f32 / 10_000.0
 }
 
+/// [`seeded_unit_with`] for a history that only grows: what was hashed is not hashed again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SeededHistory {
+    hash: u64,
+    tokens: usize,
+}
+
+impl SeededHistory {
+    pub(crate) fn unit(
+        &mut self,
+        prompt: &[u32],
+        out: &[u32],
+        step: usize,
+        seed: Option<u64>,
+    ) -> f32 {
+        let tokens = prompt.len() + out.len();
+        if self.tokens == 0 || self.tokens > tokens {
+            (self.hash, self.tokens) = (fnv_init(seed), 0);
+        }
+        let new = prompt.iter().chain(out).skip(self.tokens);
+        (self.hash, self.tokens) = (fnv_history(self.hash, new), tokens);
+        (fnv_step(self.hash, step) % 10_000) as f32 / 10_000.0
+    }
+}
+
 /// [`seeded_unit_with`] for each speculative verify row: `draws[j]` is the draw plain decode
 /// uses at `step + j` once `ext[..j]` have been emitted after `out`.
 pub(crate) fn seeded_units_ext(
@@ -604,6 +651,10 @@ pub struct AppState {
     /// slug -> whether its backend applies the request's sampling parameters.
     /// Captured at install for the same reason as `max_ctx`.
     sampling_honoured: RwLock<FxHashMap<String, bool>>,
+    /// Slugs whose backend refuses what its sampler cannot do.
+    sampling_limits: RwLock<FxHashMap<String, crate::text::sample::SamplingLimit>>,
+    /// By model: [`engine::ServeEngine::keeps_copies`].
+    keeps_copies: RwLock<FxHashMap<String, bool>>,
     /// When set, each run records a timeline dumpable at `GET /trace`.
     record_trace: bool,
     trace: Mutex<Timeline>,
@@ -710,6 +761,8 @@ impl AppState {
             started: openai::now_secs(),
             max_ctx: RwLock::new(FxHashMap::default()),
             sampling_honoured: RwLock::new(FxHashMap::default()),
+            sampling_limits: RwLock::new(FxHashMap::default()),
+            keeps_copies: RwLock::new(FxHashMap::default()),
             record_trace,
             trace: Mutex::new(Timeline::new()),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -899,11 +952,25 @@ impl AppState {
         self.sampling_honoured
             .write()
             .insert(slug.clone(), engine.honours_sampling());
+        let limit = engine.sampling_limit();
+        let mut limits = self.sampling_limits.write();
+        match limit {
+            Some(limit) => {
+                limits.insert(self.model_of(&slug).to_string(), limit);
+            }
+            // The slug may have had another engine. A rank says nothing about the others.
+            None if self.dp_rank(&slug).is_none() => {
+                limits.remove(&slug);
+            }
+            None => {}
+        }
+        drop(limits);
+        (self.keeps_copies.write()).insert(self.model_of(&slug).to_string(), engine.keeps_copies());
         // Constrained decoding and thinking markers each scan the vocabulary once; warm both off
         // the first request's latency path.
         #[cfg(feature = "hf-tokenizer")]
         if let Ok(b) = self.registry.get(&slug) {
-            let warm_grammar = engine.honours_sampling();
+            let warm_grammar = engine.honours_sampling() && limit.is_none();
             let warm_think = b.reasoning().markers().is_some();
             if warm_grammar || warm_think {
                 let _ = std::thread::Builder::new()
@@ -933,10 +1000,7 @@ impl AppState {
             self.sampling_honoured
                 .write()
                 .insert(set.model.clone(), set.any_samples());
-            #[cfg(any(feature = "cuda", feature = "hsa"))]
-            set.set_probe(r, engine.vmm_prefix_probe());
-            #[cfg(not(any(feature = "cuda", feature = "hsa")))]
-            let _ = r;
+            set.set_probe(r, engine.rank_probe());
         } else {
             drop(max_ctx);
         }
@@ -999,6 +1063,38 @@ impl AppState {
             .get(slug)
             .copied()
             .unwrap_or(true)
+    }
+
+    /// Whether constrained decoding can mask `slug`'s logits: its backend samples on the host.
+    pub(crate) fn masks_logits(&self, slug: &str) -> bool {
+        self.sampling_honoured(slug) && !self.hides_logits(slug)
+    }
+
+    /// Whether `slug`'s backend samples on the device and refuses what that cannot do.
+    pub(crate) fn hides_logits(&self, slug: &str) -> bool {
+        self.sampling_limits.read().contains_key(slug)
+    }
+
+    pub(crate) fn keeps_copies(&self, slug: &str) -> bool {
+        self.keeps_copies.read().get(slug).copied().unwrap_or(false)
+    }
+
+    /// The 400 for a request that asks `slug`'s sampler for more than it can do, if its backend
+    /// refuses those instead of serving the argmax.
+    pub(crate) fn refuse_sampling(
+        &self,
+        slug: &str,
+        params: &crate::text::sample::SamplingParams,
+    ) -> Option<axum::response::Response> {
+        let limit = *self.sampling_limits.read().get(slug)?;
+        let (message, param) = limit.refuses(params)?;
+        Some(api_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("unsupported_parameter"),
+            param.map(String::from),
+        ))
     }
 
     /// The GPU engine serving `slug`, when one was installed.
@@ -2086,7 +2182,8 @@ fn metrics_models(state: &AppState) -> Vec<(String, Arc<Metrics>, bool)> {
                 Arc::clone(m),
                 (state.mux(slug).is_some() && state.residency(slug).admits()
                     || packet_model(state, slug))
-                    && !state.is_standby(slug),
+                    && !state.is_standby(slug)
+                    && !dead_rank(m),
             )
         })
         .collect();
@@ -2727,9 +2824,14 @@ pub(crate) fn api_error_for(err: &RuntimeError) -> axum::response::Response {
         RuntimeError::Rejected(_) | RuntimeError::Oom(_) | RuntimeError::Overloaded(_) => {
             ("rate_limit_error", Some("server_overloaded"))
         }
-        _ => ("server_error", None),
+        _ => ("server_error", stream_error_code(err)),
     };
     api_error(status, err.to_string(), kind, code, None)
+}
+
+/// The code of an error that can end a stream after its first token.
+pub(crate) fn stream_error_code(err: &RuntimeError) -> Option<&'static str> {
+    matches!(err, RuntimeError::NotFinite).then_some("non_finite_output")
 }
 
 #[cfg(test)]
@@ -2847,6 +2949,14 @@ mod health_tests {
         );
         // A degraded DP set still serves: no exit for it.
         assert!(super::dead_engines(&state).0.is_empty());
+        set.ranks.iter().for_each(|r| r.set_up(true));
+        let mut metrics = String::new();
+        super::dp_metrics(&mut metrics, state.dp().unwrap(), &state);
+        for (rank, up) in [(0, 0), (1, 1)] {
+            let line = format!("plowrt_dp_rank_up{{model_name=\"g\",engine=\"{rank}\"}} {up}\n");
+            assert!(metrics.contains(&line), "{metrics}");
+        }
+        assert_eq!([0, 1].map(|r| set.ranks[r].is_up()), [false, true]);
         set.ranks[1]
             .metrics
             .engine_dead
@@ -2923,6 +3033,8 @@ mod error_mapping_tests {
             weight_tiling: None,
         };
         std::fs::write(dir.join("weights.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        let rank = reg.load(&dir, Some("demo-slug#0".into())).unwrap_err();
+        assert!(rank.to_string().contains("cannot have a '#'"), "{rank}");
         reg.load(&dir, Some("demo-slug".into())).unwrap();
         reg.add_alias("org/demo-alias".into(), "demo-slug").unwrap();
         let backend: std::sync::Arc<dyn crate::device::Backend> =

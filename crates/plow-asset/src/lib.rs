@@ -749,6 +749,7 @@ pub mod packed_prefill;
 pub mod spec_context;
 pub mod spec_draft;
 pub mod speech_flag_layout;
+pub mod step_plan;
 
 pub mod fish_depth;
 pub mod kv_ring;
@@ -769,6 +770,10 @@ pub mod dual_stream;
 pub mod hetero;
 pub mod hetero_channel;
 pub mod modular;
+pub mod neuron_bundle;
+pub mod neuron_packet;
+pub mod neuron_weights;
+pub mod tile_program;
 pub mod token_batch;
 pub mod weight_shards;
 pub use modular::{

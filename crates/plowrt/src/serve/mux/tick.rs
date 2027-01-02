@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+use crate::text::sample::Draw;
 
 /// Run one decode step for every live slot; fire and free finished slots.
 ///
@@ -66,9 +68,10 @@ pub(super) fn run_one_tick(
     obs.pd_import_work = false;
     let model_metrics = state.model_metrics(slug);
     let bucket = key.and_then(|k| bundle.bucket(k));
-    for slot in slots.iter_mut() {
-        if slot.as_ref().is_some_and(|s| s.parked_at.is_some()) {
-            flush_parked(slot, &arena);
+    let mut left = smallvec::SmallVec::<[usize; 8]>::new();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if slot.as_ref().is_some_and(|s| s.parked_at.is_some()) && flush_parked(slot, &arena) {
+            left.push(i);
         }
     }
     let mut tokens_this_tick = 0usize;
@@ -1386,6 +1389,8 @@ pub(super) fn run_one_tick(
             e.bind_engine_thread();
             let stop = Arc::clone(e.stop_ids());
             let b = e.batch();
+            // CUDA retires every free slot after its tick; here only who frees one says so.
+            left.iter().filter(|&&i| i < b).for_each(|&i| e.release(i));
             let mut pd_exports = if slots.iter().flatten().any(|s| s.export.is_some()) {
                 slots
                     .iter()
@@ -1436,7 +1441,15 @@ pub(super) fn run_one_tick(
             // the device argmax. Say so ONCE rather than let a `temperature`
             // the caller set be silently discarded: greedy output that claims to
             // be sampled is the failure mode worth being loud about.
-            if !e.host_sampling()
+            if e.samples() {
+                let waiting = slots.iter_mut().enumerate().take(b);
+                for (i, slot) in waiting.filter_map(|(i, s)| Some((i, s.as_mut()?))) {
+                    if slot.needs_prefill() && slot.pf_pos == 0 {
+                        e.expect_history(i, slot.gen.history);
+                        e.first_draws(i, slot_draws_ahead(slot));
+                    }
+                }
+            } else if !e.host_sampling()
                 && slots
                     .iter()
                     .flatten()
@@ -1519,7 +1532,8 @@ pub(super) fn run_one_tick(
                 .filter(|slot| slot.needs_prefill())
                 .take(2)
                 .count()
-                == 2
+                + usize::from(e.prefill_under_way())
+                >= 2
             {
                 for (i, slot_opt) in slots.iter_mut().enumerate().take(b) {
                     if e.resume_before_pack() {
@@ -2122,7 +2136,9 @@ pub(super) fn run_one_tick(
             let mut b2b_pass = 0u32;
             let mut b2b_failed = false;
             let mut ride_filled = false;
-            while hold != PfHold::Held {
+            let went_on = seq_go_on_prefill(e, true, &mut tick_fault);
+            did_prefill |= went_on;
+            while hold != PfHold::Held && !went_on {
                 let now = Instant::now();
                 let prep_rounds = usize::from(b2b_pass > 0);
                 let mut prep_failed = false;
@@ -2374,7 +2390,11 @@ pub(super) fn run_one_tick(
                                         slots[i]
                                             .as_mut()
                                             .expect("packed member still occupies its slot")
-                                            .pf_pos = frontier;
+                                            .prefilled_to(
+                                                frontier,
+                                                e.lookahead() > 0,
+                                                &model_metrics,
+                                            );
                                     }
                                 }
                                 Err(i) => {
@@ -2584,7 +2604,7 @@ pub(super) fn run_one_tick(
                         match pf {
                             Ok(None) => {
                                 if let Some(slot) = slots[i].as_mut() {
-                                    slot.pf_pos = frontier;
+                                    slot.prefilled_to(frontier, e.lookahead() > 0, &model_metrics);
                                 }
                             }
                             Ok(Some(token)) => {
@@ -2637,6 +2657,9 @@ pub(super) fn run_one_tick(
                     break;
                 }
             }
+            if !did_prefill {
+                did_prefill = seq_go_on_prefill(e, false, &mut tick_fault);
+            }
             if decoded_in_pack {
                 // The decode rows advanced inside a packed launch this tick. Like the mixed arm,
                 // its latency includes prefill and must not train decode-rung estimates.
@@ -2648,6 +2671,17 @@ pub(super) fn run_one_tick(
                     .any(|s| s.as_ref().is_some_and(|s| s.needs_prefill()));
                 if amd_defer_decode(rt.pf_defer_decode, prefill_remains) {
                     tracing::debug!("amd: decode deferred while prefill remains");
+                    seq_first_tokens(
+                        e,
+                        &mut slots,
+                        &arena,
+                        bundle,
+                        &model_metrics,
+                        &stop,
+                        &mut tokens_this_tick,
+                        &mut pd_exports,
+                        &mut tick_fault,
+                    );
                     return (slots, bufs, obs, tokens_this_tick, true, tick_fault, None);
                 }
             }
@@ -2671,6 +2705,17 @@ pub(super) fn run_one_tick(
                 .collect();
             let mut decode_progress = None;
             if feeds.is_empty() {
+                seq_first_tokens(
+                    e,
+                    &mut slots,
+                    &arena,
+                    bundle,
+                    &model_metrics,
+                    &stop,
+                    &mut tokens_this_tick,
+                    &mut pd_exports,
+                    &mut tick_fault,
+                );
                 return (
                     slots,
                     bufs,
@@ -2687,15 +2732,14 @@ pub(super) fn run_one_tick(
             // and not a sum of parts. One tick is one token on the TP path,
             // which is the only shape `PLOW_DECODE_BATCH=1` admits.
             let t_tick = crate::obs::dstep::begin_token();
+            let owed = |i: usize| {
+                let slot = slots[i].as_ref()?;
+                let tokens = slot.gen.max_tokens.saturating_sub(slot.out_ids.len());
+                Some(tokens.min(slot.chain_left()))
+            };
             let remaining = feeds
                 .iter()
-                .filter_map(|&(i, _)| slots[i].as_ref())
-                .map(|slot| {
-                    slot.gen
-                        .max_tokens
-                        .saturating_sub(slot.out_ids.len())
-                        .min(slot.chain_left())
-                })
+                .filter_map(|&(i, _)| owed(i))
                 .min()
                 .unwrap_or(1);
             // A device quantum feeds its own argmax and keeps no per-token logits row, so a row
@@ -2710,6 +2754,23 @@ pub(super) fn run_one_tick(
                 multi_step && !host_rows,
                 policy.decode_k(true, 1) as usize,
             );
+            // A slot's next step can be queued before this one's token is known: one that stops
+            // without notice costs its row of one step.
+            let goes_on: Vec<bool> = (feeds.iter())
+                .map(|&(i, _)| !host_rows && owed(i) > Some(1))
+                .collect();
+            let ahead: Option<Vec<_>> = (e.lookahead() > 0).then(|| {
+                let fed = feeds.iter().zip(goes_on);
+                fed.map(|(&(slot, token), goes_on)| crate::serve::engine::Ahead {
+                    slot,
+                    token,
+                    goes_on,
+                    draws: slots[slot]
+                        .as_mut()
+                        .map_or([Draw::GREEDY; 2], slot_draws_ahead),
+                })
+                .collect()
+            });
             let multi = e.multistep_quantum(&feeds, requested);
             let mut deferred = std::mem::take(&mut obs.host.slot_tokens);
             let t_dec = (crate::obs::tick::on() || slo_on).then(Instant::now);
@@ -2746,7 +2807,10 @@ pub(super) fn run_one_tick(
                 host_emit_done(t_emit, tokens_this_tick);
                 res
             } else {
-                let call_res = e.step_batch(&feeds);
+                let call_res = match &ahead {
+                    Some(ahead) => e.step_batch_ahead(ahead),
+                    None => e.step_batch(&feeds),
+                };
                 crate::obs::tick::trace_launch_done(None, 0, 0, feeds.len() as u32);
                 let t_emit = host_engine_call(t_call, feeds.len(), tokens_this_tick);
                 let res = call_res.map(|out| {
@@ -2795,6 +2859,14 @@ pub(super) fn run_one_tick(
             match step_result {
                 Ok(quantum) => {
                     decode_progress = completed_decode(&feeds, quantum);
+                    if let (Some(p), Some(rows)) = (&mut decode_progress, e.stepped_rows()) {
+                        p.extent = rows;
+                    }
+                    for i in e.take_lost() {
+                        crate::obs::Metrics::inc(&model_metrics.nan_requests);
+                        fail_slot(&mut slots[i], &arena, crate::RuntimeError::NotFinite);
+                        seq_release_slot(e, i, &mut pd_exports, &mut tick_fault);
+                    }
                 }
                 Err(err) => {
                     // The batched launch failed — every fed slot loses.
@@ -2823,6 +2895,23 @@ pub(super) fn run_one_tick(
             if let Some(t) = pk_t {
                 packlog::record(0, t.elapsed().as_nanos() as u64, false, true, pk_rows);
             }
+            let reruns = e.take_reruns();
+            (model_metrics.decode_reruns).fetch_add(reruns, Ordering::Relaxed);
+            (model_metrics.prefill_refused_runs).fetch_add(e.take_refused(), Ordering::Relaxed);
+            #[cfg(feature = "cpu")]
+            e.take_store_counts().add_to(&model_metrics);
+            // Only now: the step's tokens do not wait for a prompt's first one.
+            seq_first_tokens(
+                e,
+                &mut slots,
+                &arena,
+                bundle,
+                &model_metrics,
+                &stop,
+                &mut tokens_this_tick,
+                &mut pd_exports,
+                &mut tick_fault,
+            );
             return (
                 slots,
                 bufs,

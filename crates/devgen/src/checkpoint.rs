@@ -96,7 +96,25 @@ struct TensorEntry {
     offset: u64,
     bytes: usize,
     dtype: String,
+    shape: Vec<u64>,
     header_only: bool,
+}
+
+impl plow_asset::neuron_weights::Tensors for TensorReader {
+    fn shape(&self, name: &str) -> Result<&[u64], String> {
+        self.shape(name)
+    }
+
+    fn read(
+        &self,
+        name: &str,
+        range: Option<std::ops::Range<usize>>,
+    ) -> Result<(&str, Vec<u8>), String> {
+        match range {
+            Some(range) => self.read_range(name, range),
+            None => self.read(name),
+        }
+    }
 }
 
 impl TensorReader {
@@ -136,6 +154,8 @@ impl TensorReader {
                         .as_str()
                         .ok_or_else(|| format!("{name}: missing safetensors dtype"))?
                         .to_owned(),
+                    shape: serde_json::from_value(value["shape"].clone())
+                        .map_err(|e| format!("{name}: safetensors shape: {e}"))?,
                     header_only,
                 };
                 if entries.insert(name.clone(), entry).is_some() {
@@ -152,6 +172,12 @@ impl TensorReader {
             .get(name)
             .ok_or_else(|| format!("checkpoint has no {name}"))?;
         Ok((entry.dtype.as_str(), entry.bytes))
+    }
+
+    pub(crate) fn shape(&self, name: &str) -> Result<&[u64], String> {
+        let entry = self.entries.get(name);
+        let entry = entry.ok_or_else(|| format!("checkpoint has no {name}"))?;
+        Ok(&entry.shape)
     }
 
     pub(crate) fn has_tensor(&self, name: &str) -> bool {

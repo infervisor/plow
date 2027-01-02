@@ -360,6 +360,15 @@ impl Cfg {
     }
 }
 
+pub(crate) fn gemma4(v: &Value) -> Result<Cfg, String> {
+    let nested = v.get("text_config").is_some();
+    match v["model_type"].as_str() {
+        Some("gemma4") if nested => Ok(cfg_gemma(v, false)),
+        Some("gemma4_text") if !nested => Ok(cfg_gemma(v, true)),
+        other => Err(format!("model_type {other:?} is not Gemma 4")),
+    }
+}
+
 pub(crate) fn cfg_from(dir: &Path) -> Cfg {
     let v: Value =
         serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config.json"))

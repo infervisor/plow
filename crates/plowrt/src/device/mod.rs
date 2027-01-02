@@ -20,6 +20,8 @@ pub mod host_region;
 #[cfg(feature = "hsa")]
 pub mod hsa;
 pub(crate) mod kernarg_retirement;
+#[cfg(feature = "neuron")]
+pub mod neuron;
 pub mod provenance;
 pub(crate) mod retirement;
 

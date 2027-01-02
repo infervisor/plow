@@ -3423,6 +3423,8 @@ fn prefill_test_slot() -> (Option<Slot>, crate::serve::stream::ChunkReceiver) {
             telemetry: None,
             prompt_ids: vec![1, 2, 3],
             out_ids: Vec::new(),
+            draw_history: Default::default(),
+            first_due: false,
             dev_pen_counted: usize::MAX,
             gen: GenParams::default(),
             respond: respond.into(),
@@ -4893,4 +4895,317 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
         31,
         128
     ));
+}
+
+/// Whole ticks on a slot engine that has one step queued ahead.
+#[cfg(feature = "cpu")]
+mod queued_ahead {
+    use super::*;
+    use crate::serve::cpu_serve::tests::{
+        breaking, limited, queue, refusing, sampling_and_keeping, splitting, stepping, POISON,
+    };
+
+    const SLUG: &str = "queue";
+
+    fn state() -> AppState {
+        let backend: Arc<dyn crate::device::Backend> =
+            Arc::new(crate::device::cpu::CpuBackend::new(1));
+        let execset = Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
+        let state = AppState::new(crate::orch::Registry::new(), execset);
+        let engine = crate::serve::engine::ServeEngine::Cpu(queue().0);
+        state.install_gpu_engine(SLUG.into(), engine);
+        state
+    }
+
+    fn bundle() -> &'static ModelBundle {
+        static BUNDLE: std::sync::OnceLock<ModelBundle> = std::sync::OnceLock::new();
+        BUNDLE.get_or_init(|| prefill_test_bundle("queued-ahead"))
+    }
+
+    fn tick(
+        state: &AppState,
+        slots: &mut Vec<Option<Slot>>,
+    ) -> (Option<crate::DeviceErrorInfo>, Option<DecodeProgress>) {
+        #[cfg(feature = "cuda")]
+        let cut = QuantumCut { turn: None };
+        #[cfg(not(feature = "cuda"))]
+        let cut = QuantumCut;
+        let out = run_one_tick(
+            state,
+            SLUG,
+            bundle(),
+            None,
+            0,
+            std::mem::take(slots),
+            None,
+            RunObserver::new(false, 64),
+            None,
+            0..0,
+            1,
+            false,
+            false,
+            cut,
+            std::time::Duration::from_secs(1),
+            crate::serve::policy::PolicyState::new(crate::serve::policy::Objective::Latency),
+        );
+        *slots = out.0;
+        (out.5, out.6)
+    }
+
+    fn request(rows: usize, tokens: usize) -> (Option<Slot>, crate::serve::stream::ChunkReceiver) {
+        let (mut slot, rx) = prefill_test_slot();
+        let s = slot.as_mut().unwrap();
+        (s.prompt_ids, s.pf_pos, s.raw_tokens) = (vec![1; rows], 0, true);
+        (s.gen.max_tokens, s.gen.params.temperature) = (tokens, 0.0);
+        (slot, rx)
+    }
+
+    /// The tokens of a request in slot 0.
+    fn answer(state: &AppState, slots: &mut Vec<Option<Slot>>, rows: usize) -> Vec<u32> {
+        let (slot, mut rx) = request(rows, 4);
+        slots[0] = slot;
+        let mut ids = Vec::new();
+        for _ in 0..20 {
+            assert!(tick(state, slots).0.is_none());
+            while let Ok(chunk) = rx.try_recv() {
+                match chunk {
+                    StreamChunk::Token { id, .. } => ids.push(id),
+                    StreamChunk::Done { .. } => return ids,
+                    StreamChunk::Err(e) => panic!("{e}"),
+                }
+            }
+        }
+        panic!("no end after {ids:?}")
+    }
+
+    fn empty() -> Vec<Option<Slot>> {
+        (0..4).map(|_| None).collect()
+    }
+
+    /// The next turn has the history of this one, and not its last message.
+    #[test]
+    fn an_engine_that_keeps_copies_learns_where_the_last_message_begins() {
+        for (history, rows) in [(Some(40), 32), (None, 0)] {
+            let (state, mut slots) = (state(), empty());
+            let engine = crate::serve::engine::ServeEngine::Cpu(sampling_and_keeping());
+            state.install_gpu_engine(SLUG.into(), engine);
+            assert!(state.keeps_copies(SLUG));
+            for last in [5, 6] {
+                let (slot, _rx) = request(60, 1);
+                slots[0] = slot;
+                let slot = slots[0].as_mut().unwrap();
+                slot.prompt_ids[40..].fill(last);
+                slot.gen.history = history;
+                (0..9).for_each(|_| assert!(tick(&state, &mut slots).0.is_none()));
+                assert!(slots[0].is_none());
+            }
+            let engine = state.gpu_engine(SLUG).unwrap();
+            let counts = (engine.lock().seq_engine_mut().unwrap()).take_store_counts();
+            assert_eq!(counts.rows, rows);
+        }
+    }
+
+    /// A client stops reading and leaves while a step is queued for it. Whatever the length of the next
+    /// prompt in its slot, that step is not its answer.
+    #[test]
+    fn a_parked_client_that_leaves_frees_its_slot_on_the_engine() {
+        for rows in 1..16 {
+            let alone = answer(&state(), &mut empty(), rows);
+            let (state, mut slots) = (state(), empty());
+            let (slot, rx) = request(6, 30);
+            slots[0] = slot;
+            (0..6).for_each(|_| assert!(tick(&state, &mut slots).0.is_none()));
+            slots[0].as_mut().unwrap().parked_at = Some(Instant::now());
+            drop(rx);
+            tick(&state, &mut slots);
+            assert!(slots[0].is_none());
+            assert_eq!(answer(&state, &mut slots, rows), alone, "{rows} rows");
+        }
+    }
+
+    fn splits(parts: usize) -> (AppState, Arc<std::sync::Mutex<String>>) {
+        let (state, (serve, log)) = (state(), splitting(parts));
+        let engine = crate::serve::engine::ServeEngine::Cpu(serve);
+        state.install_gpu_engine(SLUG.into(), engine);
+        (state, log)
+    }
+
+    /// What a client got so far.
+    fn tokens(rx: &mut crate::serve::stream::ChunkReceiver) -> Vec<u32> {
+        let chunks = std::iter::from_fn(|| rx.try_recv().ok());
+        let id = |chunk| match chunk {
+            StreamChunk::Token { id, .. } => Some(id),
+            StreamChunk::Done { .. } => None,
+            StreamChunk::Err(e) => panic!("{e}"),
+        };
+        chunks.filter_map(id).collect()
+    }
+
+    #[test]
+    fn a_step_runs_between_the_parts_of_a_prefill() {
+        let mut answers = Vec::new();
+        for (parts, long, short) in [
+            (1, "p+-p0>0 +-", "0:128+22. 2:0+20. +-f"),
+            (3, "p+-~+-", "p+-f~+-p0>0 +-~+-~+-p+-f"),
+        ] {
+            let ((state, log), mut slots) = (splits(parts), empty());
+            let mut clients = Vec::new();
+            // While one decodes, a long prompt comes, and a short one while that is under way.
+            for (slot, rows, most, ticks) in [(1, 16, 50, 4), (0, 150, 4, 2), (2, 20, 4, 60)] {
+                let (request, rx) = request(rows, most);
+                slots[slot] = request;
+                clients.push((rx, Vec::new()));
+                log.lock().unwrap().clear();
+                for _ in 0..ticks {
+                    assert!(tick(&state, &mut slots).0.is_none());
+                    for (rx, got) in &mut clients {
+                        got.extend(tokens(rx));
+                    }
+                }
+                let ran = log.lock().unwrap().clone();
+                match slot {
+                    0 => assert_eq!(ran, long),
+                    2 => assert!(ran.starts_with(short), "{ran}"),
+                    _ => {}
+                }
+            }
+            assert!(slots.iter().all(Option::is_none));
+            let metrics = state.model_metrics(SLUG);
+            assert_eq!(metrics.prefill_restarts.load(Ordering::Relaxed), 0);
+            answers.push(clients.into_iter().map(|c| c.1).collect::<Vec<_>>());
+        }
+        let lengths: Vec<_> = answers[0].iter().map(Vec::len).collect();
+        assert_eq!(lengths, [50, 4, 4]);
+        assert_eq!(answers[0], answers[1]);
+    }
+
+    #[test]
+    fn a_client_can_leave_while_its_prefill_is_under_way() {
+        for rows in [1, 20, 100] {
+            let alone = answer(&splits(1).0, &mut empty(), rows);
+            for ticks in 1..5 {
+                let ((state, _), mut slots) = (splits(3), empty());
+                let (slot, rx) = request(40, 30);
+                slots[0] = slot;
+                (0..ticks).for_each(|_| assert!(tick(&state, &mut slots).0.is_none()));
+                slots[0].as_mut().unwrap().parked_at = Some(Instant::now());
+                drop(rx);
+                tick(&state, &mut slots);
+                assert!(slots[0].is_none());
+                let next = answer(&state, &mut slots, rows);
+                assert_eq!(next, alone, "{rows} rows after {ticks} ticks");
+            }
+        }
+    }
+
+    /// Two rows cost more than two steps of one here, so the rung controller would rather let a request wait
+    /// for the end of the other one.
+    #[tokio::test]
+    async fn a_request_gets_a_slot_while_another_one_decodes() {
+        let state = state();
+        let engine = crate::serve::engine::ServeEngine::Cpu(stepping([1, 5]));
+        state.install_gpu_engine(SLUG.into(), engine);
+        let bundle = Arc::new(prefill_test_bundle("picks-rung"));
+        let mux = spawn(SLUG.into(), bundle, Arc::new(state), MuxConfig::default());
+        let ask = |tokens| {
+            let (respond, rx) = crate::serve::stream::channel();
+            let mut job = test_job();
+            (job.prompt_ids, job.respond, job.opts.raw_tokens) = (vec![1; 20], respond, true);
+            (job.gen.max_tokens, job.gen.params.temperature) = (tokens, 0.0);
+            (job, rx)
+        };
+        let (job, mut long) = ask(3000);
+        mux.submit_wait(job).await.ok().unwrap();
+        long.recv().await.unwrap();
+        // The first one is long enough for the controller to measure both rungs.
+        for tokens in [60, 4, 4, 4] {
+            let (job, mut short) = ask(tokens);
+            mux.submit_wait(job).await.ok().unwrap();
+            while !matches!(short.recv().await.unwrap(), StreamChunk::Done { .. }) {}
+            while let Ok(chunk) = long.try_recv() {
+                let ended = !matches!(chunk, StreamChunk::Token { .. });
+                assert!(!ended, "it waited for the long request");
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_takes_the_sampling_limit_of_the_engine_it_has_now() {
+        use crate::text::sample::{SamplingLimit, SamplingParams};
+        let state = state();
+        let install = |limit| {
+            let engine = crate::serve::engine::ServeEngine::Cpu(limited(limit));
+            state.install_gpu_engine(SLUG.into(), engine);
+        };
+        let warm = SamplingParams {
+            temperature: 0.7,
+            ..Default::default()
+        };
+        install(Some(SamplingLimit::Argmax));
+        assert!(state.refuse_sampling(SLUG, &warm).is_some());
+        // A request can come before the model is loaded again.
+        state.remove_gpu_engine(SLUG);
+        assert!(state.refuse_sampling(SLUG, &warm).is_some());
+        install(None);
+        assert!(state.refuse_sampling(SLUG, &warm).is_none());
+    }
+
+    #[test]
+    fn a_prompt_that_starts_over_before_its_end_is_counted() {
+        let (state, mut slots) = (state(), empty());
+        let engine = crate::serve::engine::ServeEngine::Cpu(refusing(0, 1));
+        state.install_gpu_engine(SLUG.into(), engine);
+        assert_eq!(answer(&state, &mut slots, 224).len(), 4);
+        let metrics = state.model_metrics(SLUG);
+        assert_eq!(metrics.prefill_restarts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn nan_fails_its_own_request_with_an_error() {
+        let (state, mut slots) = (state(), empty());
+        let engine = crate::serve::engine::ServeEngine::Cpu(breaking(1, 22));
+        state.install_gpu_engine(SLUG.into(), engine);
+        let mut clients = Vec::new();
+        for (slot, rows) in [20, 20, 24].into_iter().enumerate() {
+            let (request, rx) = request(rows, 6);
+            slots[slot] = request;
+            clients.push(rx);
+        }
+        slots[2].as_mut().unwrap().prompt_ids[9] = POISON;
+        for _ in 0..30 {
+            assert!(tick(&state, &mut slots).0.is_none());
+        }
+        assert!(slots.iter().all(Option::is_none));
+        let ends = clients.iter_mut().map(|rx| {
+            let mut tokens = 0;
+            loop {
+                match rx.try_recv().unwrap() {
+                    StreamChunk::Token { .. } => tokens += 1,
+                    StreamChunk::Done { .. } => return (tokens, None),
+                    StreamChunk::Err(e) => return (tokens, Some(e.to_string())),
+                }
+            }
+        });
+        let nan = || Some(crate::RuntimeError::NotFinite.to_string());
+        assert_eq!(
+            ends.collect::<Vec<_>>(),
+            [(6, None), (3, nan()), (0, nan())]
+        );
+        let metrics = state.model_metrics(SLUG);
+        assert_eq!(metrics.nan_requests.load(Ordering::Relaxed), 2);
+        assert!(metrics.prefill_restarts.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_step_counts_the_rows_it_ran_not_the_highest_slot() {
+        let (state, mut slots) = (state(), empty());
+        let (slot, _rx) = request(6, 30);
+        slots[3] = slot;
+        let extents = (0..6).filter_map(|_| tick(&state, &mut slots).1.map(|p| p.extent));
+        let extents: Vec<_> = extents.collect();
+        assert!(
+            extents.len() > 2 && extents.iter().all(|&e| e == 1),
+            "{extents:?}"
+        );
+    }
 }

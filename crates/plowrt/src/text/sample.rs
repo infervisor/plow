@@ -179,6 +179,94 @@ pub fn apply_penalties(logits: &mut [f32], prior: &[u32], params: &SamplingParam
     }
 }
 
+/// One row's draw for a sampler in a device program. All FP32, as the program takes them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Draw {
+    /// 1 / temperature. 0: the most likely token.
+    pub inv_temperature: f32,
+    /// In `[0, 1)`.
+    pub uniform: f32,
+    pub top_p: f32,
+    pub top_k: f32,
+}
+
+impl Draw {
+    pub const GREEDY: Draw = Draw {
+        inv_temperature: 0.0,
+        uniform: 0.0,
+        top_p: 1.0,
+        top_k: f32::MAX,
+    };
+
+    pub fn new(params: &SamplingParams, uniform: f32) -> Self {
+        if params.is_greedy() {
+            return Draw::GREEDY;
+        }
+        Draw {
+            inv_temperature: 1.0 / params.temperature,
+            uniform,
+            top_p: params.top_p,
+            top_k: match params.top_k {
+                0 => f32::MAX,
+                k => k as f32,
+            },
+        }
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 16] {
+        let all = [self.inv_temperature, self.uniform, self.top_p, self.top_k];
+        let mut out = [0; 16];
+        for (to, v) in out.chunks_exact_mut(4).zip(all) {
+            to.copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// The sampler of a backend that refuses what it cannot do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamplingLimit {
+    /// Only the most likely token.
+    Argmax,
+    /// Temperature, top_p, and top_k up to this, on the device.
+    TopK(u32),
+}
+
+impl SamplingLimit {
+    /// Why it cannot serve `params`, and the request field to blame.
+    pub(crate) fn refuses(self, params: &SamplingParams) -> Option<(String, Option<&'static str>)> {
+        if params.needs_host_logits() {
+            let what =
+                "this model samples on the device and cannot apply penalties, `logit_bias`, \
+                        `logprobs` or a grammar";
+            return Some((what.into(), None));
+        }
+        if params.is_greedy() {
+            return None;
+        }
+        match self {
+            SamplingLimit::Argmax => Some((
+                format!(
+                    "this model returns only the most likely token and cannot apply `temperature` \
+                     {}; send `temperature` 0",
+                    params.temperature
+                ),
+                Some("temperature"),
+            )),
+            SamplingLimit::TopK(_) if params.min_p > 0.0 => {
+                Some(("this model cannot apply `min_p`".into(), Some("min_p")))
+            }
+            SamplingLimit::TopK(most) if params.top_k > most as usize => Some((
+                format!(
+                    "this model keeps at most {most} tokens: `top_k` must be 1 to {most}, or 0"
+                ),
+                Some("top_k"),
+            )),
+            SamplingLimit::TopK(_) => None,
+        }
+    }
+}
+
 /// Sample a token from `logits` under `params`, using `rng01` in `[0, 1)` for the
 /// stochastic draw. Deterministic given `rng01` (tests pass a fixed value).
 pub fn sample(logits: &[f32], params: &SamplingParams, mask: Option<&[bool]>, rng01: f32) -> u32 {

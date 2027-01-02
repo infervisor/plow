@@ -202,3 +202,24 @@ fn kimi_k3_ungated_mla_does_not_fuse_an_output_gate() {
     assert!(fused.contains("FusedKdaGatedNorm"));
     assert!(!fused.contains("FusedMlaOutGate"));
 }
+
+/// The pair rule needs a norm on BOTH sides: a residual add reads one post-norm and a raw stream.
+#[test]
+fn a_residual_add_is_not_a_norm_pair() {
+    let build = |second_norm: bool| {
+        let mut nn = nn_graph::Nn::new(nn_graph::DType::BF16, nn_graph::DType::BF16);
+        let shape = nn.shape([nn_graph::Dim::stat(1), nn_graph::Dim::stat(64)]);
+        let a = nn.input("a", shape.clone(), nn_graph::DType::BF16);
+        let b = nn.input("b", shape, nn_graph::DType::BF16);
+        let left = nn.rmsnorm("left", a, 64, 1e-6);
+        let right = match second_norm {
+            true => nn.rmsnorm("right", b, 64, 1e-6),
+            false => b,
+        };
+        let sum = nn.add(left, right);
+        nn.mark_output(sum);
+        rewrite::rewrite_graph(&nn.finish()).unwrap().0
+    };
+    assert!(build(true).contains("FusedNormPairAdd"));
+    assert!(!build(false).contains("FusedNormPairAdd"));
+}

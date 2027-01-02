@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serialize GPU access across concurrent agents. Vendor-neutral: NVIDIA
-# (nvidia-smi) and AMD/ROCm (amd-smi). Multi-GPU boxes lease PER GPU.
+# (nvidia-smi), AMD/ROCm (amd-smi) and AWS Trainium (neuron-ls). Multi-GPU boxes lease PER GPU.
 #   gpulease <label> <command...>          exclusive: lease EVERY GPU
 #   gpulease -n <k> <label> <command...>   lease k free GPUs, pin the child to them
 #   gpulease --max-hold <s> ...            hold limit for this run (0 = none)
@@ -19,6 +19,9 @@
 # A -n<k> run exports CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES /
 # ROCR_VISIBLE_DEVICES to exactly the leased ids, so the child cannot touch a
 # card it does not hold. Audit is then scoped to the leased cards only.
+# A Trainium card is a chip. Its child gets GPULEASE_DEVICES (chip ids) and, for 8 physical
+# cores per chip, NEURON_LOGICAL_NC_CONFIG=1 with NEURON_RT_VISIBLE_CORES; a child that wants
+# paired cores sets both again from GPULEASE_DEVICES.
 #
 # Env:
 #   GPU_LEASE_DIR      lock/log dir (default: /workspace/gpu, else /tmp/gpulease)
@@ -26,7 +29,7 @@
 #   GPU_LEASE_NGPU     override detected GPU count
 #   GPU_LEASE_MAX_HOLD seconds a run may hold cards while others wait (default 7200;
 #                      0 = no limit). Past it the run is stopped (rc 124, PREEMPTED).
-#   GPU_LEASE_VENDOR   override vendor detection (nvidia|amd|none); same as a leading --vendor
+#   GPU_LEASE_VENDOR   override vendor detection (nvidia|amd|aws|none); same as a leading --vendor
 #
 # A box with both NVIDIA and AMD cards is two independent pools (per-vendor lock files and
 # FIFO queues); a lease there must name its vendor (--vendor nvidia|amd), and the child sees
@@ -37,7 +40,7 @@ MAX_HOLD=${GPU_LEASE_MAX_HOLD:-7200}
 
 DEVICES=""
 case "$1" in
-  --vendor) GPU_LEASE_VENDOR="${2:?--vendor needs nvidia|amd}"; shift 2 ;;
+  --vendor) GPU_LEASE_VENDOR="${2:?--vendor needs nvidia|amd|aws}"; shift 2 ;;
   --devices) DEVICES="${2:?--devices needs vendor:index[,vendor:index...]}"; shift 2 ;;
 esac
 # `gpulease status` used to lease the box under the label "status" and run nothing.
@@ -73,6 +76,7 @@ if [ -n "$GPU_LEASE_VENDOR" ]; then VENDOR=$GPU_LEASE_VENDOR
 elif [ "$MIXED" = 1 ]; then VENDOR=mixed
 elif command -v nvidia-smi >/dev/null 2>&1; then VENDOR=nvidia
 elif command -v amd-smi >/dev/null 2>&1; then VENDOR=amd
+elif [ -e /dev/neuron0 ]; then VENDOR=aws
 else VENDOR=none
 fi
 
@@ -81,6 +85,7 @@ ngpu() {
   case "$VENDOR" in
     nvidia) nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l ;;
     amd)    amd-smi process --json 2>/dev/null | grep -c '"gpu":' ;;
+    aws)    find /dev -maxdepth 1 -name 'neuron[0-9]*' | wc -l ;;
     *)      echo 0 ;;
   esac
 }
@@ -111,6 +116,13 @@ pid_ns_ok() {
 # "<gpu_index> <pid> <mem>" per line, for every compute process on the box.
 gpu_procs() {
   case "$VENDOR" in
+    aws)
+      # Every Neuron process also opens /dev/neuron0, so open files misattribute; neuron-ls does not.
+      PATH="$PATH:/opt/aws/neuron/bin" neuron-ls --json-output 2>/dev/null | python3 -c '
+import json,sys
+for d in json.load(sys.stdin):
+    for p in d.get("neuron_processes") or []: print(d["neuron_device"], p["pid"], "resident")
+' ;;
     nvidia)
       # Compute apps report a GPU UUID, not an index; join through the GPU list.
       local idx
@@ -344,11 +356,12 @@ if [ -n "$DEVICES" ]; then
   NV="" AMD=""; declare -A PER=()
   for spec in ${DEVICES//,/ }; do
     v=${spec%%:*}; i=${spec#*:}
-    case "$v" in nvidia|amd) ;; *) echo "gpulease: --devices entry '$spec' is not nvidia:<i> or amd:<i>" >&2; exit 2 ;; esac
-    [[ "$i" =~ ^[0-9]+$ ]] || { echo "gpulease: --devices entry '$spec' has no index" >&2; exit 2; }
+    case "$v" in nvidia|amd) ;; aws) [ "$VENDOR" = aws ] || v=none ;; *) v=none ;; esac
+    [ "$v" != none ] || { echo "gpulease: --devices entry '$spec' is not nvidia:<i>, amd:<i> or aws:<i> on this box" >&2; exit 2; }
+    [[ "$i" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "gpulease: --devices entry '$spec' has no plain index" >&2; exit 2; }
     [ "$MIXED" = 1 ] || [ "$v" = "$VENDOR" ] || { echo "gpulease: no $v cards on this box" >&2; exit 2; }
     [ "$i" -lt "$(VENDOR=$v ngpu)" ] || { echo "gpulease: $v has no card $i (see gpulease status)" >&2; exit 2; }
-    [ "$v" = nvidia ] && NV="${NV:+$NV,}$i" || AMD="${AMD:+$AMD,}$i"
+    case "$v" in nvidia) NV="${NV:+$NV,}$i" ;; amd) AMD="${AMD:+$AMD,}$i" ;; esac
     PER[$v]=$(( ${PER[$v]:-0} + 1 ))
   done
   TICKETS=""
@@ -435,6 +448,12 @@ if [ "$VENDOR" = nvidia ] || [ "$VENDOR" = amd ]; then
   fi
 fi
 fi
+if [ "$VENDOR" = aws ]; then
+  chips=${GOT//aws:/}
+  export GPULEASE_DEVICES=${chips// /,} NEURON_LOGICAL_NC_CONFIG=1
+  NEURON_RT_VISIBLE_CORES=$(for i in $chips; do seq $((i * 8)) $((i * 8 + 7)); done | paste -sd,)
+  export NEURON_RT_VISIBLE_CORES
+fi
 
 PRE=$(foreign "$GOT")
 CONTENDED=0
@@ -461,9 +480,11 @@ job_procs() {
 }
 # Each pass re-scans, so a process forked after the previous scan is caught by the next one.
 stop_child() {
-  local i p sig=TERM
-  for i in $(seq 1 30); do
-    [ "$i" -gt 20 ] && sig=KILL
+  local i p sig=TERM patience=20
+  # plowrt drains for up to 30 s. After a server was killed under load, no start could use its Trainium chip any more.
+  [ "$VENDOR" = aws ] && patience=90
+  for i in $(seq 1 $((patience + 10))); do
+    [ "$i" -gt "$patience" ] && sig=KILL
     kill -"$sig" -- "-$CHILD" 2>/dev/null
     p=$(job_procs)
     [ -n "$p" ] && kill -"$sig" $p 2>/dev/null

@@ -395,6 +395,82 @@ pub(super) fn seq_release_slot(
     e.release(slot);
 }
 
+/// [`SeqEngine::go_on_prefill`](crate::serve::engine::SeqEngine::go_on_prefill). After a failure there is no
+/// other prefill in this tick.
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+pub(super) fn seq_go_on_prefill(
+    e: &mut dyn crate::serve::engine::SeqEngine,
+    yields: bool,
+    tick_fault: &mut Option<crate::DeviceErrorInfo>,
+) -> bool {
+    e.go_on_prefill(yields).unwrap_or_else(|err| {
+        note_fault(tick_fault, &err);
+        true
+    })
+}
+
+/// Hand out the first tokens of the prompts whose last prefill was only queued.
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seq_first_tokens(
+    e: &mut dyn crate::serve::engine::SeqEngine,
+    slots: &mut [Option<Slot>],
+    arena: &Option<SharedKvState>,
+    bundle: &ModelBundle,
+    metrics: &crate::obs::Metrics,
+    stop: &[u32],
+    tokens_this_tick: &mut usize,
+    exports: &mut [Option<(Arc<crate::serve::pd::KvExport>, u32)>],
+    tick_fault: &mut Option<crate::DeviceErrorInfo>,
+) {
+    let due = |s: &Option<Slot>| s.as_ref().is_some_and(|s| s.first_due);
+    if !slots.iter().any(due) {
+        return;
+    }
+    match e.first_tokens() {
+        Ok(tokens) => {
+            for (i, token) in tokens {
+                if let Some(s) = slots[i].as_mut() {
+                    s.first_due = false;
+                }
+                match token {
+                    Ok(token) => {
+                        let (made, stop) = (&mut *tokens_this_tick, Some(stop));
+                        handle_produced_token(&mut slots[i], arena, bundle, token, 1, made, stop);
+                    }
+                    Err(err) => {
+                        if matches!(err, crate::RuntimeError::NotFinite) {
+                            crate::obs::Metrics::inc(&metrics.nan_requests);
+                        }
+                        fail_slot(&mut slots[i], arena, err);
+                    }
+                }
+                if slots[i].is_none() {
+                    seq_release_slot(e, i, exports, tick_fault);
+                }
+            }
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let missing = |s: &&mut Slot| s.first_due && !e.ends_later(i);
+                let Some(s) = slot.as_mut().filter(missing) else {
+                    continue;
+                };
+                s.prefilled_to(e.prefill_frontier(i).unwrap_or(0), true, metrics);
+            }
+        }
+        Err(err) => {
+            note_fault(tick_fault, &err);
+            let msg = err.to_string();
+            for i in (0..slots.len())
+                .filter(|&i| due(&slots[i]))
+                .collect::<Vec<_>>()
+            {
+                fail_slot(&mut slots[i], arena, fanout_err(&err, &msg));
+                seq_release_slot(e, i, exports, tick_fault);
+            }
+        }
+    }
+}
+
 #[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
 pub(super) fn seq_seat_imports(
     e: &mut dyn crate::serve::engine::SeqEngine,

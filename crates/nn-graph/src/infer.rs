@@ -417,6 +417,32 @@ impl Ctx<'_> {
                 Ok(x)
             }
 
+            Op::MoeStackedExperts {
+                num_experts,
+                intermediate_size,
+                ..
+            } => {
+                self.expect_arity(inputs, 4)?;
+                let x = self.input_shape(inputs, 0)?;
+                let hidden = x
+                    .last()
+                    .ok_or_else(|| self.err("moe_stacked_experts input must have rank >= 1"))?;
+                let (e, i) = (*num_experts as i64, *intermediate_size as i64);
+                let want = [
+                    Shape::new([Dim::stat(e), Dim::stat(2 * i), hidden.clone()]),
+                    Shape::new([Dim::stat(e), hidden.clone(), Dim::stat(i)]),
+                ];
+                for (k, want) in want.iter().enumerate() {
+                    let w = self.input_shape(inputs, k + 2)?;
+                    if w.rank() != 3 || (0..3).any(|d| w.dim(d).provably_ne(want.dim(d))) {
+                        return Err(self.err(format!(
+                            "moe_stacked_experts weight has shape {w}, expected {want}"
+                        )));
+                    }
+                }
+                Ok(x)
+            }
+
             Op::DsaIndexer {
                 num_heads,
                 head_dim,

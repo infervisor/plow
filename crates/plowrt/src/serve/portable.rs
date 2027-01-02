@@ -1,8 +1,10 @@
-//! Explicit residency control for native CPU and Metal slot engines.
+//! Explicit residency control for the slot engines: CPU, Metal and Trainium.
 use super::{
     admin::{err, LoadRequest, LoadResponse, UnloadRequest},
+    dp::MAX_DP,
     engine::CpuServe,
     mux::{self, MuxConfig},
+    placement::DpSpec,
     AppState, Residency,
 };
 use axum::{
@@ -107,14 +109,20 @@ impl PortableManager {
                     if bundle.tokenizer().is_byte_fallback() {
                         return Err("a real tokenizer is required".into());
                     }
-                    let blob = crate::asset::devblob::DevBlob::find_in_dir(&dir)
+                    let blob = find_packet(&dir)
                         .map_err(|e| e.to_string())?
                         .ok_or("no compiled model packet")?;
                     let cfg = st
                         .bundle_engine_config(&slug, &dir)
                         .map_err(|e| e.to_string())?;
-                    crate::config::scoped(Some(cfg), || load_engine(&blob, &ckpt))
-                        .map_err(|e| e.to_string())
+                    crate::config::scoped(Some(cfg), || SlotDevice::open(&blob)?.load(0, &ckpt))
+                        .map_err(|e| {
+                            if e.is_fatal() {
+                                let dead = &st.model_metrics(&slug).engine_dead;
+                                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            e.to_string()
+                        })
                 })();
                 if result.is_err() && !known {
                     let _ = st.registry.unload(&slug);
@@ -191,7 +199,128 @@ impl PortableManager {
     }
 }
 
-pub fn load_engine(blob: &Path, checkpoint: &Path) -> crate::Result<CpuServe> {
+/// The compiled model a slot engine serves from `dir`: a device blob, or a Trainium packet.
+pub fn find_packet(dir: &Path) -> crate::Result<Option<PathBuf>> {
+    let trainium = dir.join(plow_asset::neuron_packet::BUNDLE_PATH);
+    if trainium.is_file() {
+        return Ok(Some(trainium));
+    }
+    crate::asset::devblob::DevBlob::find_in_dir(dir)
+}
+
+/// What runs a compiled model.
+pub struct SlotDevice {
+    blob: PathBuf,
+    /// A Trainium packet's, and the cores one engine takes. Every engine shares one connection.
+    #[cfg(feature = "neuron")]
+    chips: Option<(Arc<crate::device::neuron::Nrt>, u32)>,
+}
+
+impl SlotDevice {
+    pub fn open(blob: &Path) -> crate::Result<Self> {
+        let trainium = blob.ends_with(plow_asset::neuron_packet::BUNDLE_PATH);
+        #[cfg(not(feature = "neuron"))]
+        if trainium {
+            return Err(crate::RuntimeError::Device(format!(
+                "{}: a Trainium packet needs a plowrt built with the neuron feature",
+                blob.display()
+            )));
+        }
+        Ok(SlotDevice {
+            blob: blob.to_path_buf(),
+            #[cfg(feature = "neuron")]
+            chips: match trainium {
+                true => {
+                    let cores = crate::exec::neuron::packet_cores(packet_dir(blob))?;
+                    crate::dist::neuron::check_packed(blob)?;
+                    let nrt = crate::device::neuron::Nrt::open()?;
+                    crate::dist::neuron::warn_of_libnrt(blob, &nrt.version()?);
+                    Some((nrt, cores))
+                }
+                false => None,
+            },
+        })
+    }
+
+    /// The ranks `dp` asks for of `slug`, each on a chip of its own.
+    pub fn ranks(&self, dp: &DpSpec, slug: &str) -> Result<usize, String> {
+        #[cfg(feature = "neuron")]
+        let chips = (self.chips.as_ref()).map(|(nrt, cores)| (nrt.cores() / cores) as usize);
+        #[cfg(not(feature = "neuron"))]
+        let chips = None;
+        ranks_on(chips, dp, slug)
+    }
+
+    /// The CPUs on the socket of rank `rank`'s chip, if the host says which that is.
+    pub fn cpus(&self, rank: usize) -> Vec<usize> {
+        #[cfg(feature = "neuron")]
+        if let Some((nrt, cores)) = &self.chips {
+            return nrt.socket_cpus(first_core(rank, *cores));
+        }
+        let _ = rank;
+        Vec::new()
+    }
+
+    /// Load `ranks` engines at the same time.
+    pub fn load_ranks(&self, ranks: usize, checkpoint: &Path) -> crate::Result<Vec<CpuServe>> {
+        let scope = crate::config::current_scope();
+        std::thread::scope(|s| {
+            let load = |r| {
+                let load = move || crate::config::scoped(scope, || self.load(r, checkpoint));
+                std::thread::Builder::new().spawn_scoped(s, load)
+            };
+            let loads: std::io::Result<Vec<_>> = (0..ranks).map(load).collect();
+            let loads = loads.map_err(|e| {
+                crate::RuntimeError::Device(format!("a thread for each of {ranks} ranks: {e}"))
+            })?;
+            let engines = loads
+                .into_iter()
+                .map(|t| t.join().expect("a load panicked"));
+            engines.collect()
+        })
+    }
+
+    pub fn load(&self, rank: usize, checkpoint: &Path) -> crate::Result<CpuServe> {
+        #[cfg(feature = "neuron")]
+        if let Some((nrt, cores)) = &self.chips {
+            let dir = packet_dir(&self.blob);
+            let mut engine =
+                crate::exec::neuron::NeuronEngine::load(nrt, first_core(rank, *cores), dir)?;
+            engine.split_prefill(crate::config::RuntimeConfig::get().pf_stages);
+            return CpuServe::from_engine(Box::new(engine), checkpoint);
+        }
+        debug_assert_eq!(rank, 0);
+        load_host_engine(&self.blob, checkpoint)
+    }
+}
+
+#[cfg(feature = "neuron")]
+fn packet_dir(blob: &Path) -> &Path {
+    blob.parent().expect("the packet is in a directory")
+}
+
+/// Rank `rank`'s first logical core: the chips that are visible, in order.
+#[cfg(feature = "neuron")]
+fn first_core(rank: usize, cores: u32) -> u32 {
+    rank as u32 * cores
+}
+
+/// `chips`: the Trainium chips that are visible. `None`: an engine that has the whole machine.
+fn ranks_on(chips: Option<usize>, dp: &DpSpec, slug: &str) -> Result<usize, String> {
+    match (chips, dp.ranks(slug, chips.unwrap_or(1))) {
+        (_, 1) => Ok(1),
+        (Some(_), n) if n > MAX_DP => Err(format!("{slug}: --dp {n} exceeds {MAX_DP} ranks")),
+        (Some(chips), n) if n <= chips => Ok(n),
+        (Some(chips), n) => Err(format!(
+            "{slug}: --dp {n} needs {n} Trainium chips, {chips} visible (NEURON_RT_VISIBLE_CORES)"
+        )),
+        (None, n) => Err(format!(
+            "{slug}: --dp {n} is not supported by the CPU and Metal engines"
+        )),
+    }
+}
+
+fn load_host_engine(blob: &Path, checkpoint: &Path) -> crate::Result<CpuServe> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if crate::config::RuntimeConfig::get().apple.backend.as_deref() != Some("cpu") {
         let engine = crate::exec::apple::MetalEngine::load(blob, checkpoint)?;
@@ -210,4 +339,48 @@ pub fn load_engine(blob: &Path, checkpoint: &Path) -> crate::Result<CpuServe> {
         },
     };
     CpuServe::load(blob, checkpoint, &opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::placement::parse_dp;
+
+    #[test]
+    fn a_rank_needs_a_chip_of_its_own() {
+        let ranks = |chips, dp: &str| ranks_on(chips, &parse_dp(&[dp.into()]).unwrap(), "m");
+        assert_eq!(ranks(Some(4), "2"), Ok(2));
+        assert_eq!(ranks(Some(4), "all"), Ok(4));
+        assert_eq!(ranks(Some(4), "other=3"), Ok(1));
+        let e = ranks(Some(4), "5").unwrap_err();
+        assert!(e.contains("5 Trainium chips, 4 visible"), "{e}");
+        for dp in ["all", "33"] {
+            let e = ranks(Some(128), dp).unwrap_err();
+            assert!(e.contains("exceeds 32 ranks"), "{e}");
+        }
+        for chips in [None, Some(1)] {
+            assert_eq!(ranks(chips, "1"), Ok(1));
+            assert_eq!(ranks(chips, "all"), Ok(1));
+            assert!(ranks(chips, "2").is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "neuron")]
+    fn a_packet_is_read_before_the_runtime_opens() {
+        let dir = std::env::temp_dir().join(format!("plow_no_cores_{}", std::process::id()));
+        let blob = dir.join(plow_asset::neuron_packet::BUNDLE_PATH);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        let packet = r#"{"version":4,"target":"trn2","cores":0,"tensors":[],"programs":[]}"#;
+        std::fs::write(&blob, packet).unwrap();
+        let e = SlotDevice::open(&blob).err().unwrap().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(e.contains("0 cores"), "{e}");
+    }
+
+    #[test]
+    #[cfg(feature = "neuron")]
+    fn ranks_take_the_visible_cores_in_order() {
+        assert_eq!([0, 1, 3].map(|r| first_core(r, 8)), [0, 8, 24]);
+    }
 }

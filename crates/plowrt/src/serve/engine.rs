@@ -36,7 +36,7 @@ pub enum ServeEngine {
     /// The gfx950 engine (single sequence, optionally tensor-parallel).
     #[cfg(feature = "hsa")]
     Amd(AmdServe),
-    /// The CPU engine (single sequence, persistent pinned workers).
+    /// A slot engine: CPU (persistent pinned workers), Metal or Trainium.
     #[cfg(feature = "cpu")]
     Cpu(CpuServe),
 }
@@ -103,7 +103,22 @@ impl ServeEngine {
             #[cfg(feature = "hsa")]
             ServeEngine::Amd(e) => SeqEngine::host_sampling(e),
             #[cfg(feature = "cpu")]
-            ServeEngine::Cpu(_) => false,
+            ServeEngine::Cpu(e) => {
+                matches!(
+                    e.engine().sampling_limit(),
+                    Some(crate::text::sample::SamplingLimit::TopK(_))
+                )
+            }
+        }
+    }
+
+    /// What the sampler cannot do, for a backend whose requests are refused beyond that.
+    pub fn sampling_limit(&self) -> Option<crate::text::sample::SamplingLimit> {
+        match self {
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => e.engine().sampling_limit(),
+            #[allow(unreachable_patterns)]
+            _ => None,
         }
     }
 
@@ -125,6 +140,17 @@ impl ServeEngine {
 
 #[cfg(feature = "cpu")]
 pub use super::cpu_serve::CpuServe;
+
+/// A slot of [`SeqEngine::step_batch_ahead`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ahead {
+    pub slot: usize,
+    pub token: u32,
+    /// It may feed itself the token it gets now, in the step after this one.
+    pub goes_on: bool,
+    /// For this step and for the one after it.
+    pub draws: [crate::text::sample::Draw; 2],
+}
 
 /// What the mux's single-sequence tick needs from an engine: slot bookkeeping,
 /// whole-or-chunked prefill, one decode step per live slot, plus the AMD-only
@@ -245,6 +271,51 @@ pub trait SeqEngine {
     fn host_sampling(&self) -> bool {
         false
     }
+    /// It samples on the device, each row with the draw it is given.
+    fn samples(&self) -> bool {
+        false
+    }
+    /// The prompt that `slot` prefills next has so many tokens before its last message, if that is known.
+    fn expect_history(&mut self, _slot: usize, _tokens: Option<usize>) {}
+    /// The draws for the first token of the prompt that `slot` prefills next, and for the one after.
+    fn first_draws(&mut self, _slot: usize, _draws: [crate::text::sample::Draw; 2]) {}
+    /// The first tokens of the prompts whose prefill was queued since the last call, where the prefill
+    /// did not return them. Waits for them, so what is already finished should be sent out before. A
+    /// prompt that is missing has to be prefilled again, from [`Self::prefill_frontier`]; one with an error
+    /// failed, and only it.
+    fn first_tokens(&mut self) -> crate::Result<Vec<(usize, crate::Result<u32>)>> {
+        Ok(Vec::new())
+    }
+    /// A prefill is under way that the engine splits, so that steps and short prompts go in between.
+    fn prefill_under_way(&self) -> bool {
+        false
+    }
+    /// Queue its next part. `true`: that was this tick's turn for a prefill. With `yields` a short prompt that
+    /// waits has the turn, if it was not one that had it last.
+    fn go_on_prefill(&mut self, _yields: bool) -> crate::Result<bool> {
+        Ok(false)
+    }
+    /// The last prefill of `slot`'s prompt has such parts left: no first token is due yet.
+    fn ends_later(&self, _slot: usize) -> bool {
+        false
+    }
+    /// The slots whose request ended since the last call because its values became NaN in a step. The step
+    /// has no token for them.
+    fn take_lost(&mut self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// Decode steps since the last call that ran again on a larger program.
+    fn take_reruns(&mut self) -> u64 {
+        0
+    }
+    /// Runs of the widest prefill since the last call that had no room for all their rows.
+    fn take_refused(&mut self) -> u64 {
+        0
+    }
+    #[cfg(feature = "cpu")]
+    fn take_store_counts(&mut self) -> super::prefix_store::StoreCounts {
+        Default::default()
+    }
     /// The softcapped logits behind `slot`'s most recent token (host logprobs); `false` = the
     /// engine keeps them on device.
     fn logits_row(&self, _slot: usize, _out: &mut Vec<f32>) -> bool {
@@ -272,6 +343,11 @@ pub trait SeqEngine {
     /// The prefill rungs as `(rows, sparse)`, ascending. Empty = no ladder to budget against.
     fn prefill_ladder(&self) -> Vec<(u32, bool)> {
         Vec::new()
+    }
+    /// The rows that the last step ran for, on an engine that picks a rung by their number. `None`: by the
+    /// highest slot.
+    fn stepped_rows(&self) -> Option<usize> {
+        None
     }
     fn multistep_quantum(&self, feeds: &[(usize, u32)], requested: usize) -> Option<usize>;
     fn multi_step(
@@ -384,6 +460,16 @@ pub trait SeqEngine {
         ))
     }
     fn step_batch(&mut self, feeds: &[(usize, u32)]) -> crate::Result<Vec<(usize, u32)>>;
+    /// Steps [`Self::step_batch_ahead`] may leave queued. 0: only [`Self::step_batch`].
+    fn lookahead(&self) -> usize {
+        0
+    }
+    /// [`Self::step_batch`] that may leave the step after it running. Answers at least one of
+    /// `feeds`; the rest stay pending.
+    fn step_batch_ahead(&mut self, feeds: &[Ahead]) -> crate::Result<Vec<(usize, u32)>> {
+        let feeds: Vec<_> = feeds.iter().map(|f| (f.slot, f.token)).collect();
+        self.step_batch(&feeds)
+    }
 }
 
 impl ServeEngine {
@@ -489,6 +575,19 @@ impl ServeEngine {
         }
     }
 
+    /// The engine picks the rung of a step by its live rows alone, so the rung is no reason to let a
+    /// request wait for a slot.
+    pub fn picks_rung(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            ServeEngine::Cuda(_) | ServeEngine::CudaGroup(_) => false,
+            #[cfg(feature = "hsa")]
+            ServeEngine::Amd(_) => false,
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => e.picks_rung(),
+        }
+    }
+
     /// Count the engine's launches into the model's bucket-demand counters; `true` when the
     /// engine counts its own decode launches (the dispatcher then adds only their time).
     pub fn observe_buckets(&mut self, buckets: &Arc<crate::obs::bucket::BucketDemand>) -> bool {
@@ -501,6 +600,11 @@ impl ServeEngine {
             #[cfg(feature = "hsa")]
             ServeEngine::Amd(e) => {
                 e.observe_buckets(Arc::clone(buckets));
+                false
+            }
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => {
+                e.observe_buckets(buckets);
                 false
             }
             #[allow(unreachable_patterns)]
@@ -722,6 +826,28 @@ impl ServeEngine {
             #[allow(unreachable_patterns)]
             _ => None,
         }
+    }
+
+    /// Whether it keeps copies of conversations, each good at one length only.
+    pub fn keeps_copies(&self) -> bool {
+        match self {
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => e.store_probe().is_some(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
+    /// For the router: what this engine holds of earlier prompts.
+    pub fn rank_probe(&self) -> Option<super::dp::RankProbe> {
+        #[cfg(feature = "cpu")]
+        if let ServeEngine::Cpu(e) = self {
+            return e.store_probe().map(super::dp::RankProbe::Store);
+        }
+        #[cfg(any(feature = "cuda", feature = "hsa"))]
+        return self.vmm_prefix_probe().map(super::dp::RankProbe::Cache);
+        #[cfg(not(any(feature = "cuda", feature = "hsa")))]
+        None
     }
 
     /// The prefix cache's read-only attach probe, for cache-aware admission order.
