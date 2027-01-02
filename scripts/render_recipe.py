@@ -63,8 +63,14 @@ def block_prepare(r: dict) -> str:
     return "\n".join(out).rstrip()
 
 
+def is_trainium(r: dict) -> bool:
+    return (r.get("target") or {}).get("vendor") == "aws"
+
+
 def block_objects(r: dict) -> str:
     o = r.get("objects") or {}
+    if is_trainium(r):
+        return "# The emit compiles the executables too."
     if not o:
         return "# This target builds no interpreter objects (CPU has no emit target)."
     out = ["nix develop --command env \\"]
@@ -98,6 +104,11 @@ def block_emit(r: dict) -> str:
     out.append("  ./target/release/plowc \\")
     out.append("  --hf-dir $CKPT \\")
     args = e.get("args") or []
+    if is_trainium(r):
+        # Without them plowc emits for its default GPU.
+        cell = r["cell"]
+        args = ["--gpu", cell["gpu"], "--arch", cell["arch"], "--emit", "devblob+cubin",
+                "--max-ctx", str(cell["max_ctx"]), *args]
     for i in range(0, len(args), 2):
         pair = " ".join(args[i : i + 2])
         out.append(f"  {pair} \\")
@@ -349,6 +360,13 @@ def self_test() -> None:
     }
     out = render(scaffold(refused), refused)
     assert "does not emit" in out
+
+    trainium = dict(recipe, target={"vendor": "aws"}, objects=None, serve={}, spec=None,
+                    cell={"gpu": "trn2", "arch": "trn2", "max_ctx": 16384},
+                    emit={"env": {"PLOW_EMIT_REWRITE": "1"}, "args": ["--batch", "1,32"]})
+    emit = block_emit(trainium)
+    assert "--gpu trn2 \\\n  --arch trn2 \\\n  --emit devblob+cubin \\\n  --max-ctx 16384 \\\n  --batch 1,32" in emit, emit
+    assert "compiles the executables" in block_objects(trainium)
     assert "no preparation step" in out
 
 

@@ -814,7 +814,7 @@ def cmd_build(a: argparse.Namespace) -> None:
         "nix": os.environ.get("PLOW_CAMPAIGN_NO_NIX") != "1",
         "prep": [s.get("name") for s in r.get("prep", [])],
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "hashes": {p.name: sha(p) for p in sorted(assets.glob("*")) if p.is_file() and (p.suffix in (".pkt", ".cubin", ".elf", ".co", ".json", ".h") or p.name == "cublaslt_algos.jsonl")},
+        "hashes": {str(p.relative_to(assets)): sha(p) for p in sorted([*assets.glob("*"), *assets.glob("neuron/*")]) if p.is_file() and (p.suffix in (".pkt", ".cubin", ".elf", ".co", ".json", ".h", ".neff") or p.name == "cublaslt_algos.jsonl")},
         "objects": {p.name: sha(p) for p in sorted((out / "objects").glob("*")) if p.is_file() and p.suffix in (".cubin", ".elf", ".co", ".so")} if (out / "objects").exists() else {},
     }
     nvidia = cell["arch"].startswith("sm_")
