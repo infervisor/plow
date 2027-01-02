@@ -9,7 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use hwspec::aws::isa::PARTITIONS;
 use memmap2::Mmap;
@@ -159,7 +160,7 @@ fn read_packet(dir: &Path) -> Result<NeuronPacket> {
 }
 
 impl NeuronPrograms {
-    fn load(nrt: &Arc<Nrt>, first: u32, dir: &Path) -> Result<Self> {
+    fn load(nrt: &Arc<Nrt>, first: u32, dir: &Path, lost: &Lost) -> Result<Self> {
         let packet = read_packet(dir)?;
         let isa = hwspec::IsaLevel::from_arch_flag(&packet.target).and_then(|l| l.neuron());
         let Some(isa) = isa else {
@@ -191,10 +192,7 @@ impl NeuronPrograms {
             .iter()
             .any(|p| p.stages.iter().any(|s| s.collective))
         {
-            let _alone = nrt.meeting();
-            on_every_core(packet.cores, |core| {
-                nrt.meet(first + core, core, packet.cores)
-            })?;
+            meet(nrt, first, packet.cores, lost)?;
         }
         let mut files = HashMap::new();
         let mut slices = HashMap::new();
@@ -206,7 +204,10 @@ impl NeuronPrograms {
                     let neff = map(dir.join(neff))?;
                     on_every_core(packet.cores, |core| {
                         let program = match stage.collective {
-                            true => nrt.load_ranked(first + core, core, packet.cores, &neff),
+                            true => {
+                                let cores = packet.cores;
+                                lose(lost, nrt.load_ranked(first + core, core, cores, &neff))
+                            }
                             false => nrt.load(first + core, &neff),
                         };
                         program.map(Arc::new)
@@ -619,6 +620,72 @@ fn on_every_core<T: Send>(cores: u32, f: impl Fn(u32) -> Result<T> + Sync) -> Re
     })
 }
 
+/// The first core that failed while others may wait for it inside libnrt, where nothing ends them.
+type Lost = OnceLock<(Instant, DeviceErrorInfo)>;
+
+fn lose<T>(lost: &Lost, done: Result<T>) -> Result<T> {
+    done.inspect_err(|e| {
+        let _ = lost.set((Instant::now(), fatal(e)));
+    })
+}
+
+/// Connect the cores of a group.
+fn meet(nrt: &Nrt, first: u32, cores: u32, lost: &Lost) -> Result<()> {
+    let _alone = nrt.meeting();
+    let meet = |core| lose(lost, nrt.meet(first + core, core, cores));
+    on_every_core(cores, meet).map(drop)
+}
+
+/// The peers of a core that failed have this long to fail too.
+const GRACE: Duration = Duration::from_secs(10);
+/// Most of a start is to read the weights, and a disk may be slow.
+const START: Duration = Duration::from_secs(30 * 60);
+
+/// Run `load`, and give up when it can no longer end. Its threads then stay in libnrt until the process ends,
+/// and no other start can work before.
+fn start<T: Send + 'static>(
+    nrt: &Arc<Nrt>,
+    (grace, limit): (Duration, Duration),
+    load: impl FnOnce(&Lost) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let fault = |info: &DeviceErrorInfo| Err(RuntimeError::DeviceFault { info: info.clone() });
+    if let Some(info) = nrt.stuck.get() {
+        return fault(info);
+    }
+    let (began, lost) = (Instant::now(), Arc::new(Lost::new()));
+    let (done, loaded) = mpsc::channel();
+    let run = {
+        let lost = lost.clone();
+        move || drop(done.send(load(&lost)))
+    };
+    let thread = std::thread::Builder::new().name("neuron-load".into());
+    let thread = thread.spawn(run);
+    thread.map_err(|e| RuntimeError::Device(format!("a thread to load with: {e}")))?;
+    let late = || DeviceErrorInfo {
+        operation: "neuron engine".into(),
+        code: -1,
+        name: format!("not loaded after {} s", limit.as_secs()),
+        fatal: true,
+    };
+    loop {
+        match loaded.recv_timeout(Duration::from_millis(100).min(grace)) {
+            Ok(loaded) => return loaded,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return device("the load panicked"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let lost = lost.get().filter(|(at, _)| at.elapsed() > grace);
+        let why = lost.map(|(_, info)| info.clone());
+        if let Some(info) = why.or_else(|| (began.elapsed() > limit).then(late)) {
+            tracing::error!(%info, "a start hangs: this process has to end before another");
+            let _ = nrt.stuck.set(info);
+        }
+        // Or a start beside this one is.
+        if let Some(info) = nrt.stuck.get() {
+            return fault(info);
+        }
+    }
+}
+
 /// Weights are read in parts of this size. To send mapped files takes a third longer with four chips at once.
 const READ: usize = 4 << 20;
 
@@ -893,7 +960,14 @@ pub struct NeuronEngine {
 impl NeuronEngine {
     /// On the chip whose cores start at logical core `first`.
     pub fn load(nrt: &Arc<Nrt>, first: u32, dir: &Path) -> Result<Self> {
-        let set = NeuronPrograms::load(nrt, first, dir)?;
+        let (on, dir) = (nrt.clone(), dir.to_path_buf());
+        start(nrt, (GRACE, START), move |lost| {
+            NeuronEngine::load_on(&on, first, &dir, lost)
+        })
+    }
+
+    fn load_on(nrt: &Arc<Nrt>, first: u32, dir: &Path, lost: &Lost) -> Result<Self> {
+        let set = NeuronPrograms::load(nrt, first, dir, lost)?;
         let decodes = || {
             let all = set.programs.iter().enumerate();
             all.filter(|(_, p)| p.role == Role::Decode)
@@ -1748,6 +1822,75 @@ mod tests {
             vec![member(0, 0, 500, true), member(1, 0, 1, true)],
         ] {
             assert!(tiles_of(&bad, FOUR).is_err());
+        }
+    }
+
+    #[test]
+    fn a_core_that_fails_at_the_start_does_not_leave_its_peers_waiting() {
+        static WAIT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        static FAILED: std::sync::Barrier = std::sync::Barrier::new(2);
+        let _alone = fake::ALONE.lock();
+        let nrt = fake::open(|_, _| ());
+        let patience = (Duration::from_millis(50), Duration::from_secs(60));
+        let group = |patience, first, nrt: &Arc<Nrt>| {
+            let on = nrt.clone();
+            start(nrt, patience, move |lost| meet(&on, first, 4, lost))
+        };
+        group(patience, 0, &nrt).unwrap();
+        // If all fail, that is the end of it.
+        *fake::MEETS.lock() = |_| 1;
+        let e = group(patience, 0, &nrt).unwrap_err();
+        assert!(!e.is_fatal() && nrt.stuck.get().is_none(), "{e}");
+
+        let wait = WAIT.lock();
+        // The address of the first core is in use. Its peers try to connect to it, and another group waits
+        // for its turn.
+        *fake::MEETS.lock() = |core| match core {
+            0 => {
+                FAILED.wait();
+                1
+            }
+            _ => {
+                drop(WAIT.lock());
+                0
+            }
+        };
+        let errors = std::thread::scope(|s| {
+            let one = s.spawn(|| group(patience, 0, &nrt).unwrap_err());
+            FAILED.wait();
+            [group(patience, 4, &nrt).unwrap_err(), one.join().unwrap()]
+        });
+        for e in errors {
+            let text = "device fault: nrt_build_global_comm: NRT_FAILURE (code 1)";
+            assert!(e.is_fatal() && e.to_string() == text, "{e}");
+        }
+        assert!(group(patience, 0, &nrt).unwrap_err().is_fatal());
+        drop(wait);
+        *fake::MEETS.lock() = |_| 0;
+        let (old, open) = (Arc::downgrade(&nrt), || fake::open(|_, _| ()));
+        drop(nrt);
+        while old.strong_count() > 0 {
+            std::thread::yield_now();
+        }
+
+        // None fails, but one never comes.
+        let (nrt, wait) = (open(), WAIT.lock());
+        *fake::MEETS.lock() = |core| {
+            drop((core == 3).then(|| WAIT.lock()));
+            0
+        };
+        let soon = (patience.0, Duration::from_millis(200));
+        let e = group(soon, 0, &nrt).unwrap_err();
+        assert!(
+            e.is_fatal() && e.to_string().contains("not loaded after"),
+            "{e}"
+        );
+        drop(wait);
+        *fake::MEETS.lock() = |_| 0;
+        let old = Arc::downgrade(&nrt);
+        drop(nrt);
+        while old.strong_count() > 0 {
+            std::thread::yield_now();
         }
     }
 

@@ -13,7 +13,7 @@
 use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use plow_asset::neuron_packet::IN_PLACE;
@@ -196,11 +196,23 @@ fn missing_env(has: impl Fn(&str) -> bool) -> Result<Vec<(&'static str, String)>
     let fixed = fixed.into_iter().filter(|(key, _)| !has(key));
     let mut missing: Vec<_> = fixed.map(|(key, value)| (key, value.into())).collect();
     if !has(MEETING) {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
+        let port = port_for_meetings();
         let port = port.map_err(|e| RuntimeError::Device(format!("no local port: {e}")))?;
         missing.push((MEETING, port.to_string()));
     }
     Ok(missing)
+}
+
+/// A port for libnrt to bind, seconds from now, and again for each group of cores. It does so with
+/// SO_REUSEPORT, so this process keeps the port bound until it ends: then nobody else gets it, not even for
+/// an outgoing connection. Without that, core 0 would fail to bind, and its peers try to connect for ever.
+fn port_for_meetings() -> std::io::Result<std::net::SocketAddr> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseport(true)?;
+    socket.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+    let port = socket.local_addr();
+    std::mem::forget(socket);
+    port
 }
 
 /// Physical cores of a logical one.
@@ -328,6 +340,9 @@ pub struct Nrt {
     api: Api,
     cores: u32,
     meeting: Mutex<()>,
+    /// Why nothing can start in this process any more: some cores of an earlier start wait inside libnrt, and
+    /// have the address of the meetings.
+    pub(crate) stuck: OnceLock<DeviceErrorInfo>,
 }
 
 impl Nrt {
@@ -376,6 +391,7 @@ impl Nrt {
             api,
             cores,
             meeting: Mutex::new(()),
+            stuck: OnceLock::new(),
         })
     }
 
@@ -836,6 +852,9 @@ pub(crate) mod fake {
     pub static RAN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static RUN: Mutex<Run> = Mutex::new(|_, _| ());
 
+    /// What happens to a core when it meets the others.
+    pub static MEETS: Mutex<fn(i32) -> i32> = Mutex::new(|_| 0);
+
     struct Memory {
         data: *mut u8,
         bytes: usize,
@@ -866,6 +885,7 @@ pub(crate) mod fake {
         RAN.lock().clear();
         let api = Api {
             nrt_get_visible_vnc_count: count,
+            nrt_build_global_comm: meet,
             nrt_load: load,
             nrt_unload: unload,
             nrt_execute: execute,
@@ -893,6 +913,10 @@ pub(crate) mod fake {
     unsafe extern "C" fn count(cores: *mut u32) -> i32 {
         *cores = 8;
         0
+    }
+    unsafe extern "C" fn meet(core: i32, _: u32, _: u32) -> i32 {
+        let meets = *MEETS.lock();
+        meets(core)
     }
     unsafe extern "C" fn load(
         neff: *const c_void,
@@ -1103,6 +1127,32 @@ mod tests {
             assert_eq!(keys(&[has]), rest);
             assert_eq!(keys(&rest), [*has]);
         }
+    }
+
+    #[test]
+    fn nobody_else_gets_the_port_of_a_meeting() {
+        use std::net::{TcpListener, TcpStream};
+        let [port, other] = [0; 2].map(|_| port_for_meetings().unwrap());
+        assert_ne!(port, other);
+        let e = TcpListener::bind(port).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        // libnrt does, once for each group of cores.
+        for _ in 0..2 {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseport(true).unwrap();
+            socket.bind(port).unwrap();
+            let listener: TcpListener = {
+                use std::os::fd::{FromRawFd, IntoRawFd};
+                let fd = socket.into_raw_fd();
+                assert_eq!(unsafe { libc::listen(fd, 8) }, 0);
+                // SAFETY: nobody else owns it.
+                unsafe { FromRawFd::from_raw_fd(fd) }
+            };
+            let peer = TcpStream::connect(port).unwrap();
+            let (_, from) = listener.accept().unwrap();
+            assert_eq!(from, peer.local_addr().unwrap());
+        }
+        assert!(TcpStream::connect(port).is_err());
     }
 
     #[test]

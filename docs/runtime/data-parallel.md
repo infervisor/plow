@@ -94,6 +94,12 @@ are those of the GPU ranks.
   on the chip again before `nrt_close`. Nothing restarts by itself while a rank lives:
   `--exit-on-engine-death` exits when the last one is dead.
 * **A panic or a crash** ends every rank: the release profile aborts.
+* **A start that hangs:** if a core fails while the cores of its chip connect, libnrt lets its peers wait for ever. 10 s
+  after such a failure, or 30 minutes after it began, plowrt gives up the start with libnrt's error and exits 1. Only
+  a new process can start again: after a load through the admin API the model counts as dead, for
+  `--exit-on-engine-death`. The address that the cores connect to (`NEURON_RT_ROOT_COMM_ID`) is a port of
+  127.0.0.1 that plowrt keeps as long as it lives. If you set it, take a port outside
+  `net.ipv4.ip_local_port_range`, and another for each process.
 * **Start:** the ranks load at the same time, but their cores meet one chip after the other (30 ms each):
   libnrt has one address for it per process, and two chips that used it at once waited for each other
   for ever. Measured with Gemma 4 26B FP8 (32.8 GB a chip, files in the page cache), chips of one socket,

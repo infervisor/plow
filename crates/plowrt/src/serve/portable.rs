@@ -116,7 +116,13 @@ impl PortableManager {
                         .bundle_engine_config(&slug, &dir)
                         .map_err(|e| e.to_string())?;
                     crate::config::scoped(Some(cfg), || SlotDevice::open(&blob)?.load(0, &ckpt))
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| {
+                            if e.is_fatal() {
+                                let dead = &st.model_metrics(&slug).engine_dead;
+                                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            e.to_string()
+                        })
                 })();
                 if result.is_err() && !known {
                     let _ = st.registry.unload(&slug);
