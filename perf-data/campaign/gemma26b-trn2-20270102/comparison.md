@@ -163,7 +163,7 @@ run follows the one before, a few seconds in all:
 | with two steps in the global layers and the MLP's last product beside an exchange | 132.5 and 141.4 | 72.2 and 82.6 |
 | a core runs whole experts, in the lab; 71.9 and 82.7 without in the same job | | **60.4** and **70.5** |
 | whole experts with 30 passes a core instead of 28; 71.7 and 82.8 without, 60.4 and 70.6 with 28, in turns in one process | | **61.0** and **71.3** |
-| the packet that plowc makes of it, with the rows' exchange in order and less to clear; 60.8 and 71.3 for the row above in the same jobs | | **58.8** and **69.4** |
+| the packet that plowc makes of it, with the rows' exchange in order and less to clear; 60.9 and 71.3 for the row above in the same jobs | | **58.9** and **69.4** |
 
 - The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.72 at 4,096 reach. With four runs of 512 it is 0.33.
 - Attention is exact at far positions: layers 10, 11 and 29 over all 15,872 rows of a real prompt, results and caches byte-equal to
@@ -198,6 +198,15 @@ run follows the one before, a few seconds in all:
   in three orders: KL 0.164, 0.195 and 0.212, top-1 where decisive 96.6, 96.5 and 95.9%.
 - A run with too many pieces for a core leaves choices out and is repeated in runs of 512 rows. On texts that did not shape the
   assignment: 1.5% of the runs with one text, 0.44% with two, none of 900 with four; code alone 3.7, 2.3 and 1.0%, mostly in layer 13.
+- **plowc's packet** with 30 passes, its own programs, weights and tables, one order of the prompts, against the form without whole experts:
+
+  | | rows | KL, limit +0.03 | top-1, limit -0.5 points | loss on the next token |
+  |---|---|---|---|---|
+  | 70 prompts up to about 3,500 tokens | 63,583 | +0.009 (-0.007 to 0.026) | -0.02 (-0.40 to 0.38) | +0.039 (0.004 to 0.085) |
+  | 6 long prompts | 19,753 | +0.004 (-0.011 to 0.023) | +0.02 (-0.85 to 0.90) | +0.014 (-0.024 to 0.052) |
+
+  The loss is up in this measurement and in both of the lab's, 0.022 and 0.020, so that is real. No limit was set for it. One prompt brings
+  0.018 of the 0.039.
 - **Six patterns are not counted**, one token 511 times, two in turns and cycles of 6 to 31 tokens: on them the model amplifies any rounding.
   Top-1 against FP32, 512 rows each, two orders of each form; Hugging Face's own code with BF16 strays as far:
 
