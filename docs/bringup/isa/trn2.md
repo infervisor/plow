@@ -409,12 +409,12 @@ load repeat factor per tensor.
 ### The decode steps plowc emits
 
 ```bash
-plowc --hf-dir CKPT --gpu trn2 --arch trn2 --batch 1,32 --max-ctx 2048 --emit devblob+cubin \
+plowc --hf-dir CKPT --gpu trn2 --arch trn2 --batch 1,8,16,32 --max-ctx 2048 --emit devblob+cubin \
       --neuron-python VENV/bin/python --out DIR
 ```
 
-It covers one thing, the decode step of Gemma 4 26B-A4B in FP8 at 1 row, at a multiple of 4 rows up to 32,
-or both in one packet, and refuses the rest. `--max-ctx` is what a global layer holds per row, a multiple
+It covers one thing, the decode step of Gemma 4 26B-A4B in FP8 at 1 row and at multiples of 4 rows up to 32,
+ascending and as many as wanted in one packet, and refuses the rest. `--max-ctx` is what a global layer holds per row, a multiple
 of 512 up to 16384. Without `+cubin` it stops before the NEFFs and needs no Neuron SDK.
 
 The head samples on the chip: per row 1 / temperature (0 = the most likely token), a uniform draw, `top_p` and `top_k`. It
@@ -434,8 +434,10 @@ ids: at worst 0.07% of the probability at temperature 1.0, 2.5% at 1.5 and 29% a
 - An op whose fusion egglog did not approve fails the emit with the node and the weight. Add a fusion as a
   rule in `crates/rewrite` first, then a kernel.
 - `near_bytes` must be 0 for every core: expert and embedding weights have one copy or share per HBM stack.
-- Rungs share the weights and the position table. Each keeps its own caches, with programs that seal a
-  block, truncate a sequence and move one between rungs.
+- Rungs share the weights, the position table and one set of caches, with a slot per row of the widest. So a
+  sequence changes rungs between two steps without a copy. A narrower run finds each row's caches by
+  `load_row`, and the spare rows of a run that is not full name slot 0 past the context. Against a rung with
+  caches of its own, 16 rows take 0.9% longer and 1 and 8 rows no longer [plow measured, 16K].
 - A row at position `--max-ctx` is parked: it runs for no sequence, writes nothing, keeps its next token and
   takes no part in the other rows' results. Each table has an entry for it.
 - A step is cut at layer boundaries into NEFFs below `max_instructions`. devgen estimates from the products

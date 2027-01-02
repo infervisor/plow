@@ -2,7 +2,7 @@
 //! the bytes each core binds and what the host writes before a run; nothing here knows the model.
 //!
 //! One thread queues every launch, core by core, and the cores run them in that order. Whatever a slot
-//! needs before a run (a seal, a move between caches) goes into the same queues ahead of it, so
+//! needs before a run (a seal, a cut) goes into the same queues ahead of it, so
 //! nothing waits for the host while steps are in flight.
 
 use std::collections::{HashMap, VecDeque};
@@ -573,20 +573,9 @@ struct Caches {
     next_ids: Vec<usize>,
 }
 
-/// A second set of caches that holds one sequence, for a one-row rung that cannot address the others.
-struct Solo {
-    caches: Caches,
-    /// Moves a slot in, and out.
-    enter: usize,
-    leave: usize,
-    guest: Option<usize>,
-}
-
 struct Rung {
     program: usize,
     rows: u32,
-    /// Its caches are [`Solo`]'s.
-    solo: bool,
 }
 
 /// What a slot's entry in the next-token tensor holds.
@@ -688,8 +677,6 @@ struct Step {
     decode: Launch,
     /// What had to run before the decode.
     before: Vec<Launch>,
-    /// On the one-row caches.
-    solo: bool,
     rows: Vec<Row>,
     /// Its ids, when it was verified before it was asked for them.
     ids: Option<Vec<u32>>,
@@ -735,7 +722,6 @@ pub struct NeuronEngine {
     /// Ascending rows. The widest steps every slot.
     rungs: Vec<Rung>,
     caches: Caches,
-    solo: Option<Solo>,
     prefill: Option<Prefill>,
     slots: Vec<Slot>,
     /// Queued since the last step.
@@ -765,7 +751,7 @@ impl NeuronEngine {
         let Some(slots) = decodes().map(|(_, p)| p.slots).max() else {
             return device("the packet has no decode program");
         };
-        let caches = |slots: u32| Caches {
+        let caches = Caches {
             seal: set.find(slots, |role| match role {
                 Role::Seal { block } => Some(block),
                 _ => None,
@@ -782,37 +768,19 @@ impl NeuronEngine {
         let exact: Vec<_> = exact.collect();
         let mut rungs = Vec::new();
         for (program, p) in decodes().filter(|(i, _)| !exact.contains(i)) {
-            if !(p.rows == 1 || p.rows == slots) || !(p.slots == 1 || p.slots == slots) {
+            if p.slots != slots {
                 let (rows, held) = (p.rows, p.slots);
                 return device(format!("a rung of {rows} rows on {held} of {slots} slots"));
             }
             rungs.push(Rung {
                 program,
                 rows: p.rows,
-                solo: p.slots != slots,
             });
         }
         rungs.sort_by_key(|r| r.rows);
         if rungs.last().is_none_or(|r| r.rows != slots) {
             return device(format!("no rung steps all {slots} slots"));
         }
-        let find = |role| set.programs.iter().position(|p| p.role == role);
-        let solo = match rungs.iter().any(|r| r.solo) {
-            false => None,
-            true => {
-                let enter = find(Role::Move { from: slots, to: 1 });
-                let leave = find(Role::Move { from: 1, to: slots });
-                let (Some(enter), Some(leave)) = (enter, leave) else {
-                    return device("the one-row rung's caches cannot be reached");
-                };
-                Some(Solo {
-                    caches: caches(1),
-                    enter,
-                    leave,
-                    guest: None,
-                })
-            }
-        };
         let prefill = set.find(slots, |role| match role {
             Role::Prefill { block } => Some(block),
             _ => None,
@@ -824,8 +792,7 @@ impl NeuronEngine {
         });
         let engine = NeuronEngine {
             rungs,
-            caches: caches(slots),
-            solo,
+            caches,
             prefill,
             slots: vec![Slot::EMPTY; slots as usize],
             pending: Vec::new(),
@@ -851,48 +818,30 @@ impl NeuronEngine {
         self.set.programs[self.rungs[0].program].context
     }
 
-    /// Test only: make `slot` hold an already prefilled prompt of
-    /// `position` tokens, its caches from `<dir>/<tensor>.bin` and `next` its next token. The files
-    /// are those of the one-slot caches, which the slot then leaves like any other guest.
-    pub fn restore_for_test(
-        &mut self,
-        slot: usize,
-        dir: &Path,
-        position: u32,
-        next: u32,
-    ) -> Result<()> {
-        self.verify(slot)?;
-        let mut before = Vec::new();
-        self.evict(&mut before)?;
-        self.settle(&before)?;
-        let caches = self.solo.as_ref().map_or(&self.caches, |s| &s.caches);
+    /// Test only: fill the caches from `<dir>/<tensor>.bin`. `prompts` are the slots they are of, each with
+    /// its number of tokens and its next one.
+    pub fn restore_for_test(&mut self, dir: &Path, prompts: &[(usize, u32, u32)]) -> Result<()> {
+        self.settle(&[])?;
         for (t, copies) in self.set.tensors.iter().zip(&self.set.memory) {
-            let path = dir.join(format!("{}.bin", t.name));
-            if t.kind.is_state() && path.exists() {
-                let file = map(path)?;
+            if t.kind.is_state() {
+                let file = map(dir.join(format!("{}.bin", t.name)))?;
                 if file.len() != copies[0].bytes() {
                     return device(format!("{}: {} bytes", t.name, file.len()));
                 }
                 copies[0].write(0, &file)?;
             }
         }
-        for &t in &caches.next_ids {
-            self.set.memory[t][0].write(0, &next.to_le_bytes())?;
+        self.slots.fill(Slot::EMPTY);
+        for &(slot, position, next) in prompts {
+            for &t in &self.caches.next_ids {
+                self.set.memory[t][0].write(slot * 4, &next.to_le_bytes())?;
+            }
+            self.slots[slot] = Slot {
+                sealed: self.caches.seal.map_or(0, |(_, block)| position / block),
+                next: NextId::Known(next),
+            };
         }
-        self.slots[slot] = Slot {
-            sealed: caches.seal.map_or(0, |(_, block)| position / block),
-            next: NextId::Known(next),
-        };
-        if let Some(solo) = &mut self.solo {
-            solo.guest = Some(slot);
-        }
-        let mut before = Vec::new();
-        self.evict(&mut before)?;
-        if let Some((_, block)) = self.caches.truncate {
-            // Nothing is cached past it, so this must change nothing.
-            self.truncate(slot, position.next_multiple_of(block), &mut before)?;
-        }
-        self.settle(&before)
+        Ok(())
     }
 
     /// Forget what `slot` holds from `position` on, a multiple of the block: 0 starts a new sequence. A
@@ -905,22 +854,6 @@ impl NeuronEngine {
             }
         }
         Ok(())
-    }
-
-    /// Move the slot in the one-row caches back to its own row.
-    fn evict(&mut self, before: &mut Vec<Launch>) -> Result<()> {
-        let Some(slot) = self.guest() else {
-            return Ok(());
-        };
-        self.verify(slot)?;
-        let solo = self.solo.as_mut().expect("it has a guest");
-        solo.guest = None;
-        before.push(self.set.launch_row(solo.leave, slot as u32, 0)?);
-        Ok(())
-    }
-
-    fn guest(&self) -> Option<usize> {
-        self.solo.as_ref().and_then(|s| s.guest)
     }
 
     /// Before a run, other than a step, that touches `slot`. The steps in flight may have to run again, and
@@ -978,39 +911,31 @@ impl NeuronEngine {
 
     /// Queue `program` with what step `i` gave its own. Nothing else is queued.
     fn run_again(&mut self, i: usize, program: usize) -> Result<Launch> {
-        let (solo, rows) = (self.steps[i].solo, self.steps[i].rows.clone());
-        self.write_ids(solo, &rows)?;
-        self.launch(program, solo, &rows)
+        let rows = self.steps[i].rows.clone();
+        self.write_ids(&rows)?;
+        self.launch(program, &rows)
     }
 
     /// Give the device the tokens that the host knows. Not ordered with queued runs, which update the same
     /// tensor.
-    fn write_ids(&self, solo: bool, rows: &[Row]) -> Result<()> {
+    fn write_ids(&self, rows: &[Row]) -> Result<()> {
         for row in rows {
             let Some(NextId::Known(id)) = row.fed.map(|f| f.id) else {
                 continue;
             };
-            let at = if solo { 0 } else { row.slot * 4 };
-            for &t in &self.caches(solo).next_ids {
-                self.set.memory[t][0].write(at, &id.to_le_bytes())?;
+            for &t in &self.caches.next_ids {
+                self.set.memory[t][0].write(row.slot * 4, &id.to_le_bytes())?;
             }
         }
         Ok(())
     }
 
-    fn launch(&mut self, program: usize, solo: bool, rows: &[Row]) -> Result<Launch> {
-        let row = |r: &Row| Place::row(if solo { 0 } else { r.slot as u32 }, r.position);
+    fn launch(&mut self, program: usize, rows: &[Row]) -> Result<Launch> {
+        let row = |r: &Row| Place::row(r.slot as u32, r.position);
         let draw = |r: &Row| r.fed.map_or(Draw::GREEDY, |f| f.draw);
         let draws: Vec<_> = rows.iter().map(draw).collect();
         let rows: Vec<_> = rows.iter().map(row).collect();
         self.set.launch(program, &rows, &[], &draws)
-    }
-
-    fn caches(&self, solo: bool) -> &Caches {
-        match &self.solo {
-            Some(s) if solo => &s.caches,
-            _ => &self.caches,
-        }
     }
 
     fn alive(&self) -> Result<()> {
@@ -1069,15 +994,8 @@ impl NeuronEngine {
         let mut before = Vec::new();
         for m in members {
             self.verify(m.slot)?;
-            let guest = self.solo.as_mut().filter(|s| s.guest == Some(m.slot));
             if m.c0 > 0 {
-                if guest.is_some() {
-                    self.evict(&mut before)?;
-                }
                 continue;
-            }
-            if let Some(solo) = guest {
-                solo.guest = None;
             }
             self.truncate(m.slot, 0, &mut before)?;
             // Nobody reads what came of the slot's last prompt any more.
@@ -1165,12 +1083,12 @@ impl NeuronEngine {
             return rejected("no step may be queued before the oldest is complete");
         }
         let context = self.context();
-        let (mut live, mut first) = (0, 0);
-        for (i, s) in slots.iter().enumerate().rev() {
+        let mut live = 0;
+        for (i, s) in slots.iter().enumerate() {
             let SlotStep::Feed { pos, id, .. } = *s else {
                 continue;
             };
-            (live, first) = (live + 1, i);
+            live += 1;
             if pos >= context {
                 return Err(RuntimeError::ContextLength(format!(
                     "slot {i} at position {pos} of {context}"
@@ -1187,31 +1105,17 @@ impl NeuronEngine {
         if live > self.rungs[rung].rows as usize {
             return rejected(format!("{live} slots on {} rows", self.rungs[rung].rows));
         }
-        let queued = self.queue(slots, rung, first);
+        let queued = self.queue(slots, rung);
         self.latch(queued)
     }
 
-    fn queue(&mut self, slots: &[SlotStep], rung: usize, first: usize) -> Result<()> {
-        let Rung {
-            program,
-            rows,
-            solo,
-        } = self.rungs[rung];
-        let only = (rows == 1).then_some(first);
+    fn queue(&mut self, slots: &[SlotStep], rung: usize) -> Result<()> {
+        let Rung { program, rows } = self.rungs[rung];
         let mut before = std::mem::take(&mut self.pending);
-        if solo {
-            if self.guest() != Some(first) {
-                self.evict(&mut before)?;
-                self.verify(first)?;
-                let solo = self.solo.as_mut().expect("a solo rung has its caches");
-                before.push(self.set.launch_row(solo.enter, first as u32, 0)?);
-                solo.guest = Some(first);
-            }
-        } else if (self.guest()).is_some_and(|g| matches!(slots[g], SlotStep::Feed { .. })) {
-            self.evict(&mut before)?;
-        }
-
-        let stepped = only.map_or(0..slots.len(), |slot| slot..slot + 1);
+        // A run with a row for every slot has them in order. In a narrower one the spare rows name slot 0.
+        let every = rows as usize == slots.len();
+        let fed = |slot: &usize| matches!(slots[*slot], SlotStep::Feed { .. });
+        let stepped = (0..slots.len()).filter(|slot| every || fed(slot));
         let mut run = Vec::with_capacity(rows as usize);
         let mut unwritten = false;
         for slot in stepped {
@@ -1224,7 +1128,7 @@ impl NeuronEngine {
                 });
                 continue;
             };
-            self.seal_before(slot, pos, solo, &mut before)?;
+            self.seal_before(slot, pos, &mut before)?;
             let held = std::mem::replace(&mut self.slots[slot].next, NextId::Of(self.submitted));
             let id = id.map_or(held, NextId::Known);
             unwritten |= id != held;
@@ -1234,23 +1138,30 @@ impl NeuronEngine {
                 fed: Some(Fed { id, draw }),
             });
         }
+        run.resize(
+            rows as usize,
+            Row {
+                slot: 0,
+                position: self.context(),
+                fed: None,
+            },
+        );
         if unwritten {
             self.settle(&before)?;
-            self.write_ids(solo, &run)?;
+            self.write_ids(&run)?;
         }
         // A seal comes after a step that fills a block. It would wait to know that the step is right, so run
         // the program that always is.
-        let block = self.caches(solo).seal.map(|(_, block)| block);
+        let block = self.caches.seal.map(|(_, block)| block);
         let fills =
             |r: &Row| r.fed.is_some() && block.is_some_and(|b| (r.position + 1).is_multiple_of(b));
         let exact = self.set.programs[program].limit.map(|l| l.exact as usize);
         let program = exact.filter(|_| run.iter().any(fills)).unwrap_or(program);
-        let decode = self.launch(program, solo, &run)?;
+        let decode = self.launch(program, &run)?;
         self.steps.push_back(Step {
             number: self.submitted,
             decode,
             before,
-            solo,
             rows: run,
             ids: None,
         });
@@ -1261,20 +1172,13 @@ impl NeuronEngine {
     /// A run that touches `slot` at `position` needs every earlier block in its read-only form. Sealing
     /// here, and not after the run that fills a block, leaves the block open to a sequence that stops
     /// there and is continued later.
-    fn seal_before(
-        &mut self,
-        slot: usize,
-        position: u32,
-        solo: bool,
-        before: &mut Vec<Launch>,
-    ) -> Result<()> {
-        let Some((seal, block)) = self.caches(solo).seal else {
+    fn seal_before(&mut self, slot: usize, position: u32, before: &mut Vec<Launch>) -> Result<()> {
+        let Some((seal, block)) = self.caches.seal else {
             return Ok(());
         };
         if let Some(last) = due_seal(&mut self.slots[slot].sealed, position, block)? {
-            let row = if solo { 0 } else { slot as u32 };
             self.verify(slot)?;
-            before.push(self.set.launch_row(seal, row, last)?);
+            before.push(self.set.launch_row(seal, slot as u32, last)?);
         }
         Ok(())
     }
@@ -1287,7 +1191,9 @@ impl NeuronEngine {
         let read = self.latch(read);
         let step = self.steps.pop_front().expect("one is queued");
         read?;
-        for (row, &id) in step.rows.iter().zip(step.ids.iter().flatten()) {
+        // The spare rows of a narrow rung all name slot 0.
+        let ids = step.rows.iter().zip(step.ids.iter().flatten());
+        for (row, &id) in ids.filter(|(row, _)| row.fed.is_some()) {
             out[row.slot] = id;
         }
         Ok(())
@@ -1532,7 +1438,6 @@ mod tests {
             number: 7,
             decode,
             before: Vec::new(),
-            solo: false,
             rows: rows
                 .into_iter()
                 .enumerate()

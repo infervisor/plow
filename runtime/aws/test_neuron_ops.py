@@ -29,12 +29,13 @@ if HAS_NKI:
 P, EPS, SOFTCAP = 128, 1e-6, 30.0
 SHAPE = {"hidden": 3, "eps": EPS, "heads": 2, "sliding_head": 2, "ring_blocks": 3, "global_head": 4,
          "global_blocks": 2, "experts": 128, "routed": 2, "expert_hidden": 176, "vocab_chunks": 2,
-         "group": 1, "open_rows": 1}
+         "group": 1, "open_rows": 1, "slots": 1, "slot_group": 1}
 
 
 def shape(rows):
     """A step of several rows loads sliding caches by fours and shares the open blocks over four cores."""
-    return SHAPE | ({} if rows == 1 else {"group": 4, "open_rows": -(-rows // 4)})
+    return SHAPE | ({} if rows == 1 else
+                    {"group": 4, "open_rows": -(-rows // 4), "slots": rows, "slot_group": 4})
 
 
 def random(*shape, seed=0):
@@ -639,18 +640,68 @@ class Ops(unittest.TestCase):
         for ids in self.next_tokens(logits, draws):
             self.assertEqual(ids.tolist(), [token for token, _ in want])
 
-    def test_a_row_that_runs_for_nobody_keeps_its_token(self):
-        def kernel(live, new, old):
-            o = ops.Ops(SHAPE, 1, 4)
-            new, old = (ops.copied(ops.load(x), ops.FP32) for x in (new, old))
-            out = nl.ndarray((4, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
-            ops.nisa.dma_copy(dst=out, src=ops.copied(o.live_rows(ops.load(live), new, old), ops.UINT32))
-            return out
+    def test_rows_read_and_write_the_tokens_of_their_slots(self):
+        table = np.tile(np.arange(9, dtype=np.float32)[:, None], (1, SHAPE["hidden"] * P))
+        hidden = np.zeros((P, SHAPE["hidden"] * 4), np.float32)
 
-        live = np.tile(np.float32([1, 0, 1, 0]), (P, 1))
-        new, old = np.uint32([[262143], [1 << 30], [0], [5]]), np.uint32([[3], [262142], [7], [0]])
-        got = simulate_kernel(nki.jit(kernel), (live, new, old), {})
-        np.testing.assert_array_equal(np.asarray(got), [[262143], [262142], [0], [0]])
+        def body(o, caches, slots, new):
+            slots = ops.copied(slots, ops.UINT32)
+            tile = o.embedding(caches[1], caches[0], slots[:, :1], 2.0)
+            ops.nisa.dma_copy(dst=caches[2], src=tile.reshape((P, SHAPE["hidden"] * 4)))
+            o.write_rows(caches[0], 0, slots[:, 1:2], ops.copied(new, ops.UINT32))
+
+        # Rows 1 and 3 run for nobody, both as slot 0.
+        token, slots = np.uint32([[3], [8], [1], [6]]), np.float32([[2, 2], [0, 4], [1, 1], [0, 4]])
+        new = np.float32([[7], [9], [5], [9]])
+        got = self.caches(body, [token, table, hidden], slots, new, rows=4)
+        np.testing.assert_array_equal(got[2].reshape(P, -1, 4)[0, 0], [2, 6, 16, 6])
+        np.testing.assert_array_equal(got[0].ravel(), [3, 5, 7, 6])
+
+    def test_a_narrow_run_loads_the_caches_of_its_slots(self):
+        slots, layers, layer, of = 8, 2, 1, [6, 1, 3, 0]
+        sizes = shape(4) | {"slots": slots, "sliding_layers": layers, "global_layers": layers, "open_rows": 2}
+        ring, blocks = sizes["ring_blocks"], sizes["global_blocks"]
+        key, pair = sizes["sliding_head"] * P, 2 * sizes["global_head"] * P
+        # By layer, slot, position and element; then in the order of each cache.
+        by_slot = {name: random(layers, slots, P, *last) for name, last in (
+            ("sliding_kv", [2 * ring * key]), ("sliding_open", [key]), ("sliding_k_scale", [ring]),
+            ("global_kv", [blocks * pair]), ("global_open", [pair]), ("global_scale", [3, blocks]))}
+
+        def placed(name, x):
+            if name in ("sliding_kv", "sliding_open"):
+                x = x.reshape(layers, 2, 4, P, -1).swapaxes(2, 3)
+            else:
+                x = x.transpose(0, 2, 3, 1, 4) if name == "global_scale" else x.swapaxes(1, 2)
+            return x.reshape(-1, {"sliding_kv": key, "sliding_open": key, "global_kv": pair, "global_open": pair}.get(name, 1))
+
+        tensors = {name: placed(name, x) for name, x in by_slot.items()}
+        row = np.int32([[s // 4 * P * 4 + s % 4 for s in of] + of + of[2:]])
+        plan = {"rows": 4, "cores": 8, "shape": sizes, "load_tiles": 12}
+
+        def kernel(load_row, *caches):
+            step = step_program.Step(plan, dict(zip(tensors, caches), load_row=load_row))
+            kv, part = ops.sbuf(P, 4 * 2 * ring * key), ops.sbuf(P, 12 * P)
+            step.load_slots("sliding_kv", layer, 0)(kv)
+            # The end of row 0's blocks, then the start of row 1's.
+            step.load_blocks(layer, blocks * pair - 6 * P, 12 * P)(part)
+            tiles = [kv, *step.open_keys(layer), step.load_scales("sliding_k_scale", layer), part,
+                     step.load_scales("global_scale", layer), ops.load(step.of_row("global_open", layer, 1))]
+            out = [nl.ndarray(t.shape, dtype=t.dtype, buffer=nl.shared_hbm) for t in tiles]
+            for dst, src in zip(out, tiles):
+                ops.nisa.dma_copy(dst=dst, src=src)
+            return tuple(out)
+
+        got = [np.asarray(g, np.float32) for g in simulate_kernel(nki.jit(kernel), (row, *tensors.values()), {})]
+        of_rows = {name: x[layer, of] for name, x in by_slot.items()}
+
+        def beside(name):
+            return of_rows[name].swapaxes(0, 1).reshape(P, -1)
+
+        want = [beside("sliding_kv"), beside("sliding_open"), beside("sliding_k_scale"),
+                beside("global_kv")[:, blocks * pair - 6 * P:blocks * pair + 6 * P],
+                of_rows["global_scale"].transpose(1, 2, 0, 3).reshape(P, -1), by_slot["global_open"][layer, of[3]]]
+        for g, w in zip(got, want, strict=True):
+            np.testing.assert_allclose(g, w, rtol=1e-2)
 
 
 if __name__ == "__main__":

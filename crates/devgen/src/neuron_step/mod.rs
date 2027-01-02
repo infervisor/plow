@@ -48,7 +48,7 @@ const MAX_CONTEXT: u32 = 16384;
 
 #[derive(Clone, Debug)]
 pub struct StepSpec {
-    /// One rung per entry. They share the weights and keep their own caches.
+    /// One rung per entry, ascending. They share the weights, and the caches of the widest.
     pub rows: Vec<u32>,
     /// Positions a global layer holds per row.
     pub context: u32,
@@ -114,6 +114,8 @@ pub(crate) struct Step {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Chip {
     pub(crate) rows: u32,
+    /// Sequences its caches hold: as many, or more.
+    pub(crate) slots: u32,
     pub(crate) cores: u32,
     pub(crate) cores_per_stack: u32,
     pub(crate) cores_per_half: u32,
@@ -121,7 +123,13 @@ pub(crate) struct Chip {
 }
 
 impl Chip {
-    fn new(level: IsaLevel, cfg: &Cfg, rows: u32, context: u32) -> Result<Chip, String> {
+    fn new(
+        level: IsaLevel,
+        cfg: &Cfg,
+        rows: u32,
+        slots: u32,
+        context: u32,
+    ) -> Result<Chip, String> {
         let target = level.arch_flag();
         let map = level.neuron().and_then(|isa| isa.hbm);
         let map = map.ok_or_else(|| format!("{target} has no measured HBM map to place by"))?;
@@ -179,6 +187,7 @@ impl Chip {
         let global_layers = cfg.is_full.iter().filter(|g| **g).count() as u32;
         Ok(Chip {
             rows,
+            slots,
             cores,
             cores_per_stack: map.cores_per_stack,
             cores_per_half: map.cores_per_half,
@@ -190,6 +199,8 @@ impl Chip {
                 ring_blocks: cfg.window / BLOCK + 1,
                 global_blocks: context / BLOCK / map.cores_per_half,
                 group: rows.min(GROUP),
+                slots,
+                slot_group: slots.min(GROUP),
                 open_rows: rows.div_ceil(map.cores_per_half),
                 mlp: (cfg.inter / cores).div_ceil(PARTITIONS),
                 experts: cfg.n_exp,
@@ -639,7 +650,8 @@ fn decode(
     };
     let counted = matches!(experts, Experts::Listed(slots) if slots.limit(chip).is_some());
     let first = layers.first().ok_or("no layers")?;
-    plan.push(None, Op::StepInputs, &[])?;
+    let by_slot = chip.rows < chip.slots;
+    plan.push(None, Op::StepInputs { by_slot }, &[])?;
     let table = format!("{}embed_tokens.weight", cfg.prefix);
     let embedding = Op::Embedding {
         scale: cfg.emb_scale,
@@ -686,7 +698,7 @@ fn decode(
                 &[],
             )?;
             plan.stages.push(vec![]);
-            plan.push(None, Op::StepInputs, &[])?;
+            plan.push(None, Op::StepInputs { by_slot }, &[])?;
             plan.push(Some(next.index), inputs, &[])?;
             plan.push(Some(next.index), Op::Receive { values }, &[])?;
         }
@@ -714,21 +726,13 @@ pub fn lower(
     spec: &StepSpec,
 ) -> Result<NeuronStep, String> {
     let cfg = config::gemma4(config)?;
-    let rungs = spec
-        .rows
-        .iter()
-        .map(|rows| Chip::new(level, &cfg, *rows, spec.context))
-        .collect::<Result<Vec<_>, _>>()?;
-    let chip = match rungs[..] {
-        [chip] => chip,
-        [one, more] if one.rows == 1 && more.rows > 1 => one,
-        _ => {
-            return Err(format!(
-                "one rung, or 1 row and a wider one: {:?}",
-                spec.rows
-            ))
-        }
+    let ascending = spec.rows.windows(2).all(|w| w[0] < w[1]);
+    let Some(&widest) = spec.rows.last().filter(|_| ascending) else {
+        return Err(format!("not ascending rungs: {:?}", spec.rows));
     };
+    let rung = |rows: &u32| Chip::new(level, &cfg, *rows, widest, spec.context);
+    let rungs = spec.rows.iter().map(rung).collect::<Result<Vec<_>, _>>()?;
+    let chip = rungs[0];
     let mut pack = Packing::default();
     let (mut sliding, mut global) = (0, 0);
     let layers: Vec<Layer> = (0..cfg.layers)

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tile_program::dtype_name;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +18,7 @@ pub struct StepPlan {
     /// `IsaLevel::arch_flag()`.
     pub target: String,
     pub cores: u32,
-    /// Sequences the step runs, and its caches hold.
+    /// Sequences the step runs.
     pub rows: u32,
     /// Positions the caches hold per row.
     pub context: u32,
@@ -47,8 +47,11 @@ pub struct ModelShape {
     pub ring_blocks: u32,
     /// Sealed blocks of 128 positions a core holds of a global layer, per row.
     pub global_blocks: u32,
-    /// Rows whose sliding caches lie together and load at once.
+    /// Rows that attend over their sliding caches together.
     pub group: u32,
+    /// Sequences the caches hold, and of those the ones that lie together in the sliding caches.
+    pub slots: u32,
+    pub slot_group: u32,
     /// Rows whose open global block a core attends over, from the row `rank` names.
     pub open_rows: u32,
     /// Hidden tiles of the dense MLP.
@@ -123,24 +126,16 @@ pub struct Reader {
 /// exchanged queries, the same in its key tiles, and its first open row.
 pub const RANK_COLUMNS: u32 = 3;
 
-/// Elements of a cache one sequence owns in each of `count` partitions: `width` of them from element
-/// `at`, `step` apart. `row` is the column of `slot_row` with the sequence's row; without it there is one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Span {
-    pub tensor: String,
-    pub at: u32,
-    pub step: u32,
-    pub row: Option<u32>,
-}
-
 /// An op on named SBUF values, `[128, tiles, rows]` unless said otherwise. `hidden` is the residual
 /// stream; `branches` holds the dense MLP's output, then the experts'.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// Load what the host wrote for these positions, `position` and `cache_row`, and `rank`.
-    StepInputs,
+    /// `by_slot`: the rows are fewer than the slots, and the caches of each are where the host says.
+    StepInputs {
+        by_slot: bool,
+    },
     /// Values of the stage before, and for the one after.
     Receive {
         values: Vec<String>,
@@ -303,13 +298,6 @@ pub enum Op {
     /// `ln(value scale)` per block.
     Truncate {
         slot: u32,
-    },
-    /// Copy a sequence's part of a cache between caches of different numbers of rows.
-    CopySlot {
-        from: Span,
-        to: Span,
-        count: u32,
-        width: u32,
     },
 }
 

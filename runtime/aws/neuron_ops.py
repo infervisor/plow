@@ -121,7 +121,7 @@ class Ops:
     """The kernels, with the tiles they share."""
 
     def __init__(self, shape, cores, rows):
-        self.shape, self.rows = shape, rows
+        self.shape, self.rows, self.slots = shape, rows, shape["slots"]
         self.half = half = cores // 2
         # `RANK_COLUMNS` of the plan schema.
         self.first_routed = 3
@@ -208,9 +208,11 @@ class Ops:
         self.products(x, outputs, weights, emit)
         return out
 
-    def embedding(self, table, token, scale):
+    def embedding(self, table, token, slot, scale):
+        """`slot [rows, 1]`: where each row's id is in `token`."""
         rows, hidden = self.rows, self.shape["hidden"]
-        ids = copied(load(token), UINT32)
+        ids = sbuf(rows, 1, dtype=UINT32)
+        nisa.dma_copy(dst=ids, src=token.ap([[1, rows], [1, 1]], vector_offset=slot, indirect_dim=0))
         picked = sbuf(rows, hidden * P, dtype=BF16)
         nisa.dma_copy(dst=picked, src=table.ap([[hidden * P, rows], [1, hidden * P]],
                                                vector_offset=ids, indirect_dim=0))
@@ -549,7 +551,7 @@ class Ops:
         blocks = self.shape["ring_blocks"]
         keys = self.feature_rows(key)
         codes, scale, _ = self.quantized(self.feature_rows(value))
-        first = slot * P * self.rows
+        first = slot * P * self.slots
         self.write_rows(open_keys, first, row[:, 0:1], keys)
         self.write_rows(kv, first * 2 * blocks, row[:, 1:2], codes)
         self.write_rows(v_scale, first * blocks, row[:, 2:3], scale)
@@ -559,7 +561,7 @@ class Ops:
         both = sbuf(self.rows, 2 * tiles * P, dtype=BF16)
         for i, x in enumerate((key, value)):
             nisa.tensor_copy(dst=both[:, i * tiles * P:(i + 1) * tiles * P], src=self.feature_rows(x))
-        self.write_rows(open_block, slot * P * self.rows, row[:, 3:4], both)
+        self.write_rows(open_block, slot * P * self.slots, row[:, 3:4], both)
 
     # Experts: each HBM stack holds a share of every expert's hidden features, 176 of 704.
 
@@ -941,13 +943,6 @@ class Ops:
         """`a` where `condition` is one, `b` where it is zero."""
         return binary(binary(a, condition), binary(b, scaled(condition, nl.multiply, -1.0, nl.add, 1.0)), nl.add)
 
-    def live_rows(self, live, new, old):
-        """`new [rows, 1]` where `live [128, rows]` is one, `old` where it is zero. FP32 and exact for ids."""
-        by_row = psum(self.rows, P, dtype=FP32)
-        nisa.nc_transpose(dst=by_row, data=live)
-        change = binary(binary(new, old, nl.subtract), copied(by_row[:, :1]))
-        return binary(old, change, nl.add)
-
     # Cache upkeep for one sequence. A `row` is a register with the sequence's row in the tensor.
 
     def position_columns(self, codes, tiles):
@@ -966,8 +961,8 @@ class Ops:
 
     def seal_sliding(self, slot, rows, open_keys, kv, k_scale):
         """`rows`: of the open block, its ring block in `kv`, and there in `k_scale` and the block after."""
-        blocks, tiles, group = self.shape["ring_blocks"], self.shape["sliding_head"], self.shape["group"]
-        first = slot * P * self.rows
+        blocks, tiles, group = self.shape["ring_blocks"], self.shape["sliding_head"], self.shape["slot_group"]
+        first = slot * P * self.slots
         block = load(self.block_rows(open_keys, first, group, rows[0]))
         codes, scale, _ = self.quantized(block, BF16)
         nisa.dma_copy(dst=self.block_rows(kv, first * 2 * blocks, group * 2 * blocks, rows[1]),
@@ -975,14 +970,14 @@ class Ops:
         empty = sbuf(P, 1)
         nisa.memset(empty, 0.0)
         for row, tile in ((rows[2], scale), (rows[3], empty)):
-            nisa.dma_copy(dst=self.block_rows(k_scale, first * blocks, self.rows * blocks, row), src=tile)
+            nisa.dma_copy(dst=self.block_rows(k_scale, first * blocks, self.slots * blocks, row), src=tile)
 
     def seal_global(self, slot, rows, open_block, kv, scales):
         """`rows`: of the open block, the block in `kv` and in a plane of `scales`. A core that does not hold
         the block has rows past the end, which write nothing."""
         blocks, half = self.shape["global_blocks"], self.shape["global_head"] * P
-        first, planes = slot * P * self.rows, self.rows * blocks
-        block = load(self.block_rows(open_block, first, self.rows, rows[0]))
+        first, planes = slot * P * self.slots, self.slots * blocks
+        block = load(self.block_rows(open_block, first, self.slots, rows[0]))
         keys, k_scale, _ = self.quantized(block[:, :half], BF16)
         values, v_scale, inverse = self.quantized(block[:, half:], BF16)
         both = sbuf(P, 2 * half, dtype=FP8)
@@ -1000,6 +995,6 @@ class Ops:
     def truncate(self, slot, row, keep, scales):
         """`ln(value scale)` of each of a sequence's blocks times `keep`'s first half, plus its second."""
         blocks = self.shape["global_blocks"]
-        planes = self.rows * blocks
+        planes = self.slots * blocks
         place = span(scales, P, blocks, at=(slot * P * 3 + 1) * planes, step=3 * planes, row=row)
         nisa.dma_copy(dst=place, src=binary(binary(load(place), keep[:, :blocks]), keep[:, blocks:], nl.add))

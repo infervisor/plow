@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use plow_asset::neuron_packet::{Kind, Limit, Place, Role};
+use plow_asset::neuron_packet::{Kind, Limit, Place, PlacedTensor, Role};
 
 use super::*;
 
@@ -74,7 +74,7 @@ fn plan<'a>(step: &'a NeuronStep, name: &str) -> &'a StepPlan {
 
 fn chip(rows: u32, context: u32) -> (Cfg, Chip) {
     let cfg = config::gemma4(&config(|_| ())).unwrap();
-    let chip = Chip::new(IsaLevel::Trn2, &cfg, rows, context).unwrap();
+    let chip = Chip::new(IsaLevel::Trn2, &cfg, rows, rows, context).unwrap();
     (cfg, chip)
 }
 
@@ -115,10 +115,8 @@ fn every_layer_is_the_same_fused_ops_with_its_own_attention() {
         }
         assert!(plans.iter().all(|p| p.rows == rows));
     }
-    for rows in [1, 32] {
-        assert_eq!(plan(&step, &format!("seal_r{rows}_c2048")).ops.len(), 30);
-        assert_eq!(plan(&step, &format!("truncate_r{rows}_c2048")).ops.len(), 5);
-    }
+    assert_eq!(plan(&step, "seal_r32_c2048").ops.len(), 30);
+    assert_eq!(plan(&step, "truncate_r32_c2048").ops.len(), 5);
 }
 
 #[test]
@@ -246,35 +244,6 @@ fn the_rungs_share_one_copy_of_weights_that_every_core_reads_from_its_stack() {
 }
 
 #[test]
-fn every_rung_has_the_programs_that_keep_its_caches() {
-    let step = lowered(sites()).unwrap();
-    let programs = step.packet.programs.iter();
-    let of: Vec<_> = programs
-        .map(|p| {
-            (
-                p.role,
-                p.rows,
-                p.slots,
-                p.stages.iter().filter(|s| s.collective).count(),
-            )
-        })
-        .collect();
-    let (seal, truncate) = (Role::Seal { block: 128 }, Role::Truncate { block: 128 });
-    let want = [
-        (Role::Decode, 1, 1, 1),
-        (seal, 1, 1, 0),
-        (truncate, 1, 1, 0),
-        (Role::Decode, 32, 32, 2),
-        (Role::Decode, 32, 32, 2),
-        (seal, 1, 32, 0),
-        (truncate, 1, 32, 0),
-        (Role::Move { from: 1, to: 32 }, 1, 32, 0),
-        (Role::Move { from: 32, to: 1 }, 1, 32, 0),
-    ];
-    assert_eq!(of, want);
-}
-
-#[test]
 fn a_limited_program_is_followed_by_the_exact_one() {
     let limits = |rows: u32| {
         let step = lower(
@@ -393,62 +362,6 @@ fn the_listed_experts_are_dealt_to_the_slots_of_a_stack() {
     };
     assert_eq!(order(whole).len(), 46);
     assert_eq!(order(whole), order(limited));
-}
-
-/// Every cell of a sequence's caches goes to one cell of the other rung's, and none to another's.
-#[test]
-fn a_move_covers_a_sequence_and_nothing_else() {
-    let step = lowered(sites()).unwrap();
-    let (_, wide) = chip(32, 2048);
-    let to_wide = plan(&step, "move_r1_r32_c2048");
-    let elements = |name: &str| -> u64 {
-        let arg = to_wide.args.iter().find(|a| a.name == name).unwrap();
-        arg.shape.iter().map(|d| u64::from(*d)).product()
-    };
-    for name in [
-        "sliding_kv",
-        "sliding_open",
-        "sliding_v_scale",
-        "global_open",
-        "global_scale",
-    ] {
-        for slot in [0, 5, 31] {
-            let mut seen = std::collections::HashSet::new();
-            let row = tables::slot_row(&wide, 2, slot);
-            let width = to_wide.args.iter().find(|a| a.name == name).unwrap().shape[1];
-            for o in &to_wide.ops {
-                let Op::CopySlot {
-                    to,
-                    count,
-                    width: n,
-                    ..
-                } = &o.op
-                else {
-                    panic!()
-                };
-                if to.tensor != name {
-                    continue;
-                }
-                let first = to.at + row[to.row.unwrap() as usize] * width;
-                for p in 0..*count {
-                    // Runs are whole multiples of a tensor row, so their starts identify them.
-                    for at in (0..*n).step_by(width as usize) {
-                        assert!(seen.insert(first + p * to.step + at), "{name}");
-                    }
-                }
-            }
-            let cells = seen.len() as u64 * u64::from(width);
-            assert_eq!(
-                cells,
-                elements(&format!("from_{name}")),
-                "{name} slot {slot}"
-            );
-            assert!(
-                seen.iter().all(|at| u64::from(*at) < elements(name)),
-                "{name}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -594,7 +507,7 @@ fn cache_rows_follow_the_cache_rules() {
     let (_, one) = chip(1, 2048);
     assert_eq!(
         tables::cache_row(&one, 0, 0, Some(1500)),
-        [92, 185 * 9 + 2, 92 * 9 + 2, 92]
+        [92, 185 * 9 + 2, 92 * 9 + 2, 92, 0, 0]
     );
     assert_eq!(tables::seal_row(&one, 3, 0, 11), [0, 0, 2, 2, 3, 2, 2]);
     assert_eq!(
@@ -614,6 +527,8 @@ fn cache_rows_follow_the_cache_rules() {
             (group * 2 + 92 * 8 + 2 * row + 1) * 9 + 2,
             (92 * 32 + 6) * 9 + 2,
             92 * 32 + (6 + 32 - 8),
+            6,
+            6,
         ]
     );
     assert_eq!(tables::cache_row(&many, 0, 6, Some(1500))[3], 92 * 32 + 6);
@@ -645,6 +560,7 @@ fn cache_rows_follow_the_cache_rules() {
         let arg = plan(&step, "decode_r32_c2048_1").arg(name).unwrap();
         assert_eq!(row, arg.shape[0], "{name}");
     }
+    assert_eq!(past[4..], [6, 32], "it reads a token and writes none");
     assert_eq!(tables::rank(&many, 6)[..3], [128, 64, 16]);
 }
 
@@ -664,6 +580,68 @@ fn a_step_that_keeps_its_hidden_state_is_the_same_otherwise() {
         assert_eq!(p.args.pop().unwrap().name, "final");
     }
     assert!(plain.plans == kept.plans);
+}
+
+#[test]
+fn a_narrow_rung_finds_the_caches_of_any_slot() {
+    let (cfg, wide) = chip(32, 2048);
+    let narrow = Chip::new(IsaLevel::Trn2, &cfg, 8, 32, 2048).unwrap();
+    for position in [Some(0), Some(1500), None] {
+        assert_eq!(
+            tables::cache_row(&narrow, 2, 9, position),
+            tables::cache_row(&wide, 2, 9, position)
+        );
+    }
+    let table = tables::load_row(&narrow, 2, String::new(), 2048);
+    let file: Vec<u8> = (0..64)
+        .flat_map(|i| tables::slot_row(&wide, 2, i % 32))
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut row = vec![0xff; 4 * tables::load_columns(&narrow) as usize];
+    let slots = [30, 9, 2, 17, 21, 6, 0, 0];
+    for (n, slot) in (0..).zip(slots) {
+        let at = Place::row(slot, if n < 6 { 700 } else { 2048 });
+        table.place(&file, n, &at, &mut row).unwrap();
+    }
+    let row: Vec<u32> = (row.chunks_exact(4))
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let at = |slot: u32| tables::slot_row(&wide, 2, slot);
+    for (n, slot) in slots.into_iter().enumerate() {
+        assert_eq!(row[n], at(slot)[0]);
+        assert_eq!(row[8 + n], slot);
+    }
+    // The third core of a half attends over the open blocks of rows 4 and 5.
+    assert_eq!(row[16..], [at(21)[1], at(6)[1]]);
+}
+
+#[test]
+fn rungs_share_the_caches_of_the_widest() {
+    let rows = [1, 8, 16, 32];
+    let step = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec(&rows, 2048)).unwrap();
+    let programs = step.packet.programs.iter();
+    let of: Vec<_> = programs
+        .map(|p| {
+            let collective = p.stages.iter().filter(|s| s.collective).count();
+            (p.role, p.rows, p.slots, p.limit, collective)
+        })
+        .collect();
+    let limit = |most, exact| Some(Limit { most, exact });
+    let want = [
+        (Role::Decode, 1, 32, None, 1),
+        (Role::Decode, 8, 32, None, 1),
+        (Role::Decode, 16, 32, limit(92, 3), 1),
+        (Role::Decode, 16, 32, None, 2),
+        (Role::Decode, 32, 32, limit(116, 5), 2),
+        (Role::Decode, 32, 32, None, 2),
+        (Role::Seal { block: 128 }, 1, 32, None, 0),
+        (Role::Truncate { block: 128 }, 1, 32, None, 0),
+    ];
+    assert_eq!(of, want);
+    let caches = |t: &&PlacedTensor| t.kind.is_state() || t.kind == Kind::NextToken;
+    let caches = step.packet.tensors.iter().filter(caches);
+    assert!(caches.clone().all(|t| t.name.contains(".r32.")));
+    assert_eq!(caches.count(), 8 * 8);
 }
 
 #[test]

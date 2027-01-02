@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tile_program::{dtype_name, Io};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The packet's file in a model bundle; every file it names is beside it.
 pub const BUNDLE_PATH: &str = "neuron/packet.json";
@@ -228,19 +228,14 @@ pub enum Role {
     Truncate {
         block: u32,
     },
-    /// Copies a sequence and its next token from the caches of `from` slots to those of `to` slots.
-    /// One of the two holds a single sequence; the run's slot is in the other.
-    Move {
-        from: u32,
-        to: u32,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub role: Role,
-    /// Sequences a run steps. If its caches hold no more, row `i` is slot `i`.
+    /// Sequences a run steps. If its caches hold no more, row `i` is slot `i`; else each row works for
+    /// whatever slot the host gives it.
     pub rows: u32,
     /// Sequences its caches hold. Programs with equal `slots` share them.
     pub slots: u32,
@@ -260,8 +255,8 @@ pub struct Program {
 #[serde(deny_unknown_fields)]
 pub struct Limit {
     pub most: u32,
-    /// Index in [`NeuronPacket::programs`] of a decode on the same caches without a limit. It is no rung
-    /// of its own.
+    /// Index in [`NeuronPacket::programs`] of a decode of as many rows on the same caches, without a
+    /// limit. It is no rung of its own.
     pub exact: u32,
 }
 
@@ -362,8 +357,7 @@ impl NeuronPacket {
                 let same = |e: &&Program| {
                     e.role == Role::Decode
                         && e.limit.is_none()
-                        && (e.slots, e.context) == (p.slots, p.context)
-                        && e.rows >= p.rows
+                        && (e.rows, e.slots, e.context) == (p.rows, p.slots, p.context)
                 };
                 let exact = self.programs.get(limit.exact as usize).filter(same);
                 if p.role != Role::Decode || exact.is_none() {
@@ -399,8 +393,6 @@ impl NeuronPacket {
         let block = match p.role {
             Role::Decode => 1,
             Role::Prefill { block } | Role::Seal { block } | Role::Truncate { block } => block,
-            Role::Move { from, to } if from.min(to) == 1 && from.max(to) == p.slots => 1,
-            Role::Move { .. } => 0,
         };
         let rows = match p.role {
             Role::Decode => p.slots,
@@ -499,10 +491,6 @@ impl NeuronPacket {
                 (Kind::Dropped, _) => {
                     let why = "must come from a stage that every prefill run has";
                     return Err(format!("{} {why}", t.name));
-                }
-                (Kind::NextToken, Role::Move { from, to }) => {
-                    let source = b.io == Io::In && !b.arg.ends_with(IN_PLACE);
-                    [to, from][usize::from(source)]
                 }
                 (Kind::NextToken, _) => p.slots,
                 _ => continue,
@@ -1113,9 +1101,6 @@ mod tests {
         assert!(refused(|p| p.programs[0].role = Role::Seal { block: 128 }).contains("not 0"));
         assert!(refused(|p| p.programs[0].role = Role::Seal { block: 100 }).contains("4096"));
         assert!(refused(|p| p.programs[0].rows = 2).contains("does not fit"));
-        assert!(
-            refused(|p| p.programs[0].role = Role::Move { from: 2, to: 4 }).contains("does not")
-        );
     }
 
     #[test]

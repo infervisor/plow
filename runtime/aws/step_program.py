@@ -19,9 +19,11 @@ import neuron_ops as ops
 import tile_program
 from neuron_ops import BF16, FP8, P, UINT32
 
-VERSION = 4
+VERSION = 5
 # Column of `slot_row` with a sequence's row in the global caches.
-SLOT_GLOBAL = 4
+SLOT_GLOBAL = 2
+# Columns of `cache_row` with a row's place in `token`, to read and to write.
+TOKEN_READ, TOKEN_WRITE = 4, 5
 
 
 class Counted:
@@ -102,6 +104,7 @@ class Step:
         self.plan, self.mem, self.shape = plan, mem, plan["shape"]
         self.ops = ops.Ops(self.shape, plan["cores"], plan["rows"])
         self.values, self.returned, self.slot_rows = {}, [], {}
+        self.narrow = plan["rows"] < self.shape["slots"]
 
     def run(self):
         loads = [(op["layer"], item) for op in self.plan["ops"] for item in self.loads(op)]
@@ -132,12 +135,17 @@ class Step:
             at = op["weight"]["at"]
             return [self.load_range(self.mem["dense"], (at + c) * P, n * P)
                     for c, n in self.chunks(op["weight"])]
+        if kind == "attention_sliding" and self.narrow:
+            return [self.load_slots("sliding_kv", op["slot"], first) for first in self.groups_of_rows()]
         if kind == "attention_sliding":
             n = self.shape["group"] * 2 * self.shape["ring_blocks"] * self.shape["sliding_head"] * P
             return [self.load_range(group, 0, n) for group in self.groups("sliding_kv", op["slot"], n)]
         if kind == "attention_global":
             blocks, n = self.shape["global_blocks"], 2 * self.shape["global_head"] * P
             total = self.plan["rows"] * blocks * n
+            if self.narrow:
+                most = self.plan["load_tiles"] * P // n * n
+                return [self.load_blocks(op["slot"], c, min(most, total - c)) for c in range(0, total, most)]
             layer = self.mem["global_kv"].reshape((self.shape["global_layers"], P, total))[op["slot"]]
             most = self.plan["load_tiles"] * P // n * n
             return [self.load_range(layer, c, min(most, total - c)) for c in range(0, total, most)]
@@ -148,6 +156,60 @@ class Step:
         groups = self.plan["rows"] // self.shape["group"]
         layers = self.mem[name].reshape((self.shape["sliding_layers"], groups, P, width))
         return [layers[slot, g] for g in range(groups)]
+
+    # A run of fewer rows than slots: `load_row` has the place of each row's caches.
+
+    def groups_of_rows(self):
+        return range(0, self.plan["rows"], self.shape["group"])
+
+    def of_row(self, name, layer, row, at=0, n=None):
+        """`n` elements from `at` on of what `row`'s slot has per partition in a layer of a cache."""
+        ring, blocks, slots = self.shape["ring_blocks"], self.shape["global_blocks"], self.shape["slots"]
+        key, pair = self.shape["sliding_head"] * P, 2 * self.shape["global_head"] * P
+        rows, grouped = self.plan["rows"], name in ("sliding_kv", "sliding_open")
+        layers = self.shape["sliding_layers" if name.startswith("sliding") else "global_layers"]
+        width = {"sliding_kv": 2 * ring * key, "sliding_open": key, "global_kv": blocks * pair,
+                 "global_open": pair}.get(name, ring)
+        column = row if grouped else 2 * rows + row if name == "global_open" else rows + row
+        place, = self.registers("load_row", [column])
+        tensor = self.mem[name].reshape((layers * P * slots, width))
+        together = self.shape["slot_group"] if grouped else slots
+        return ops.span(tensor, P, width if n is None else n, at=layer * P * slots * width + at,
+                        step=together * width, row=place)
+
+    def load_slots(self, name, layer, first):
+        """The caches of a group of rows from `first` on, side by side."""
+        def issue(buffer):
+            for i in range(self.shape["group"]):
+                source = self.of_row(name, layer, first + i)
+                n = source.shape[1]
+                ops.nisa.dma_copy(dst=buffer[:, i * n:(i + 1) * n], src=source)
+        return issue
+
+    def load_blocks(self, layer, at, n):
+        """`n` columns from `at` on of the rows' sealed global blocks."""
+        width = self.shape["global_blocks"] * 2 * self.shape["global_head"] * P
+
+        def issue(buffer):
+            for row in range(at // width, (at + n - 1) // width + 1):
+                first, end = max(at, row * width), min(at + n, (row + 1) * width)
+                ops.nisa.dma_copy(dst=buffer[:, first - at:end - at],
+                                  src=self.of_row("global_kv", layer, row, first - row * width, end - first))
+        return issue
+
+    def load_scales(self, name, layer):
+        """`[128, rows x blocks]` of a sliding cache, or three such planes of the global ones."""
+        rows, slots, sliding = self.plan["rows"], self.shape["slots"], name != "global_scale"
+        blocks = self.shape["ring_blocks" if sliding else "global_blocks"]
+        planes, layers = (1, self.shape["sliding_layers"]) if sliding else (3, self.shape["global_layers"])
+        tile = ops.sbuf(P, planes * rows * blocks)
+        tensor = self.mem[name].reshape((layers * P * planes * slots, blocks))
+        for row, place in enumerate(self.registers("load_row", range(rows, 2 * rows))):
+            at, partition = layer * P * planes * slots * blocks, planes * slots * blocks
+            source = tensor.ap([[partition, P], [slots * blocks, planes], [1, blocks]], offset=at,
+                               scalar_offset=place, indirect_dim=0)
+            ops.nisa.dma_copy(dst=ops.view(tile, (rows * blocks, planes), (1, blocks), at=row * blocks), src=source)
+        return tile
 
     def experts_of(self, experts):
         return [self.mem[f"experts_{way}_{experts['tensor']}"] for way in ("in", "out")]
@@ -222,7 +284,8 @@ class Step:
             ops.nisa.dma_copy(dst=self.mem[name], src=self.values[name])
 
     def embedding(self, op):
-        self.values["hidden"] = self.ops.embedding(self.mem["embedding"], self.mem["token"], op["scale"])
+        self.values["hidden"] = self.ops.embedding(
+            self.mem["embedding"], self.mem["token"], self.cache_row[:, TOKEN_READ:TOKEN_READ + 1], op["scale"])
 
     def layer_inputs(self, op):
         self.load_columns(op["columns"])
@@ -231,6 +294,8 @@ class Step:
         inputs = {"router": ops.load(self.mem["router"][op["router"]])}
 
         def of_layer(name, layers, width):
+            if self.narrow:
+                return self.load_scales(name, slot)
             return ops.load(self.mem[name].reshape((layers, P, width))[slot])
 
         if kind == "sliding":
@@ -249,18 +314,36 @@ class Step:
     def open_keys(self, slot):
         """The open block of each group of rows of a sliding layer."""
         width = self.shape["group"] * self.shape["sliding_head"] * P
-        return map(ops.load, self.groups("sliding_open", slot, width))
+        if not self.narrow:
+            return map(ops.load, self.groups("sliding_open", slot, width))
+
+        def loaded(first):
+            tile = ops.sbuf(P, width, dtype=BF16)
+            self.load_slots("sliding_open", slot, first)(tile)
+            return tile
+        return map(loaded, self.groups_of_rows())
 
     def open_blocks(self, slot):
         """The open block of each row this core attends over in a global layer, loaded a few rows ahead."""
         rows, held = self.plan["rows"], self.shape["open_rows"]
         width, most = 2 * self.shape["global_head"] * P, min(4, held)
-        layer = self.mem["global_open"].reshape((self.shape["global_layers"], P, rows * width))[slot]
+        if not self.narrow:
+            layer = self.mem["global_open"].reshape((self.shape["global_layers"], P, rows * width))[slot]
         if not hasattr(self, "open_buffers"):
             self.open_buffers = [ops.sbuf(P, most * width, dtype=BF16, name=f"open{i}")
                                  for i in range(min(2, held // most))]
-        stream = Stream(self.open_buffers, [self.load_range(layer, c * width, most * width)
-                                            for c in range(0, held, most)])
+
+        def load(c):
+            if not self.narrow:
+                return self.load_range(layer, c * width, most * width)
+
+            def issue(buffer):
+                for n in range(most):
+                    ops.nisa.dma_copy(dst=buffer[:, n * width:(n + 1) * width],
+                                      src=self.of_row("global_open", slot, c + n))
+            return issue
+
+        stream = Stream(self.open_buffers, [load(c) for c in range(0, held, most)])
         stream.start()
         return (buffer[:, n * width:(n + 1) * width] for buffer in stream for n in range(most))
 
@@ -437,10 +520,9 @@ class Step:
             *self.best, self.core[:, :cores], self.core[:, cores:], ops.load(self.mem["draw"]), op["softcap"],
             op["top_k"], self.ops.nan_rows(self.head_x), needed)
         sampled = ops.nl.ndarray((rows + op["counted"], 1), dtype=UINT32, buffer=ops.nl.shared_hbm)
-        # A row that runs for no sequence keeps its next token.
-        token = self.ops.live_rows(self.live, token, ops.copied(ops.load(self.mem["token"])))
-        ops.nisa.dma_copy(dst=self.mem["token"], src=ops.copied(token, UINT32))
         ops.nisa.dma_copy(dst=sampled[:rows], src=self.ops.flagged(token, nan, op["nan"]))
+        self.ops.write_rows(self.mem["token"], 0, self.cache_row[:, TOKEN_WRITE:TOKEN_WRITE + 1],
+                            ops.copied(token, UINT32))
         if op["counted"]:
             ops.nisa.dma_copy(dst=sampled[rows:], src=most)
         self.returned.append(sampled)
@@ -463,13 +545,6 @@ class Step:
             self.values["keep"] = ops.load(self.mem["keep"])
         row, = self.registers("slot_row", [SLOT_GLOBAL])
         self.ops.truncate(op["slot"], row, self.values["keep"], self.mem["global_scale"])
-
-    def copy_slot(self, op):
-        def place(of):
-            row = None if of["row"] is None else self.registers("slot_row", [of["row"]])[0]
-            return ops.span(self.mem[of["tensor"]], op["count"], op["width"], of["at"], of["step"], row)
-
-        ops.nisa.dma_copy(dst=place(op["to"]), src=ops.load(place(op["from"])))
 
     def registers(self, name, columns):
         """Columns of a row of places, each read once per program."""

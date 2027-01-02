@@ -134,59 +134,68 @@ struct Place {
     global: u32,
 }
 
-/// A core keeps the open blocks it attends over first. Sliding caches lie in groups of rows that load
-/// together.
+/// A core keeps first the open blocks it attends over when every slot is stepped. Sliding caches lie in
+/// groups of slots, which then load together.
 fn place(chip: &Chip, group_rank: u32, slot: u32) -> Place {
-    let s = &chip.shape;
-    let (group, row) = (slot / s.group, slot % s.group);
+    let (s, slots) = (&chip.shape, chip.slots);
+    let (group, row) = (slot / s.slot_group, slot % s.slot_group);
+    let open = group * BLOCK * s.slot_group + row;
+    let first = match slots {
+        1 => 0,
+        _ => group_rank * slots / chip.cores_per_half,
+    };
     Place {
-        open: group * BLOCK * s.group + row,
-        kv: (group * BLOCK * s.group * 2 + 2 * row) * s.ring_blocks,
+        open,
+        kv: open * 2 * s.ring_blocks,
         scale: slot * s.ring_blocks,
-        global_open: (slot + chip.rows - first_open_row(chip, group_rank)) % chip.rows,
+        global_open: (slot + slots - first) % slots,
         global: slot * s.global_blocks,
     }
 }
 
-/// Columns of `slot_row`: [`Place`], then the slot.
+/// Columns of `slot_row`: parts of [`Place`], then the slot.
 #[derive(Clone, Copy)]
 pub(super) enum SlotColumn {
     Open,
-    Kv,
-    Scale,
     GlobalOpen,
     Global,
     Slot,
 }
-pub(super) const SLOT_COLUMNS: u32 = 6;
+pub(super) const SLOT_COLUMNS: u32 = 4;
 
 /// `slot_row [1, SLOT_COLUMNS]` of one slot.
 pub(super) fn slot_row(chip: &Chip, group_rank: u32, slot: u32) -> [u32; SLOT_COLUMNS as usize] {
     let p = place(chip, group_rank, slot);
-    [p.open, p.kv, p.scale, p.global_open, p.global, slot]
+    [p.open, p.global_open, p.global, slot]
 }
 
-/// A row of `cache_row [rows, 4]`: where a token's sliding key, value and value scale and its global key
-/// and value go. Past the end for a row that runs for no sequence.
+/// Columns of `cache_row`.
+pub(super) const CACHE_COLUMNS: u32 = 6;
+
+/// A row of `cache_row [rows, CACHE_COLUMNS]`: where a token's sliding key, value and value scale and its
+/// global key and value go, where its id is, and where the next one goes. What a row that runs for no
+/// sequence writes goes past the end.
 pub(super) fn cache_row(
     chip: &Chip,
     group_rank: u32,
     slot: u32,
     position: Option<u32>,
-) -> [u32; 4] {
-    let (s, at) = (&chip.shape, place(chip, group_rank, slot));
+) -> [u32; CACHE_COLUMNS as usize] {
+    let (s, slots, at) = (&chip.shape, chip.slots, place(chip, group_rank, slot));
     let Some(position) = position else {
         let (sliding, global) = (s.sliding_layers * BLOCK, s.global_layers * BLOCK);
-        let ring = sliding * chip.rows * s.ring_blocks;
-        return [sliding * chip.rows, 2 * ring, ring, global * chip.rows];
+        let ring = sliding * slots * s.ring_blocks;
+        return [sliding * slots, 2 * ring, ring, global * slots, slot, slots];
     };
     let (within, block) = (position % BLOCK, position / BLOCK % s.ring_blocks);
     let ring = s.ring_blocks;
     [
-        within * s.group + at.open,
-        (within * s.group * 2 + 1) * ring + at.kv + block,
-        within * chip.rows * ring + at.scale + block,
-        within * chip.rows + at.global_open,
+        within * s.slot_group + at.open,
+        (within * s.slot_group * 2 + 1) * ring + at.kv + block,
+        within * slots * ring + at.scale + block,
+        within * slots + at.global_open,
+        slot,
+        slot,
     ]
 }
 
@@ -199,7 +208,7 @@ pub(super) fn seal_row(chip: &Chip, group_rank: u32, slot: u32, block: u32) -> [
     let (s, at) = (&chip.shape, place(chip, group_rank, slot));
     let ring = block % s.ring_blocks;
     let own = block % chip.cores_per_half == group_rank;
-    let end = s.global_layers * BLOCK * chip.rows * s.global_blocks;
+    let end = s.global_layers * BLOCK * chip.slots * s.global_blocks;
     let (data, scale) = match own {
         true => (
             at.global + block / chip.cores_per_half,
@@ -216,6 +225,34 @@ pub(super) fn seal_row(chip: &Chip, group_rank: u32, slot: u32, block: u32) -> [
         data,
         scale,
     ]
+}
+
+/// Integers of `load_row`: a run of fewer rows than slots finds its caches by them.
+pub(super) fn load_columns(chip: &Chip) -> u32 {
+    2 * chip.rows + chip.shape.open_rows
+}
+
+/// `load_row [1, load_columns]` from the file of `slot_row`: each row's place in the sliding caches and its
+/// slot, then the place of the open global block of each row this core attends over one for.
+pub(super) fn load_row(chip: &Chip, group_rank: u32, file: String, every: u32) -> Table {
+    let whole = by_slot(file, chip.slots, chip.rows, SLOT_COLUMNS, every);
+    let n = chip.rows;
+    let part = |column: SlotColumn, to: u32| Part {
+        bytes: 4,
+        from: u64::from(4 * column as u32),
+        to: u64::from(4 * to),
+        to_row: 4,
+        ..whole.parts[0].clone()
+    };
+    let open = Part {
+        first_row: first_open_row(chip, group_rank),
+        rows: chip.shape.open_rows,
+        ..part(SlotColumn::GlobalOpen, 2 * n)
+    };
+    Table {
+        parts: vec![part(SlotColumn::Open, 0), part(SlotColumn::Slot, n), open],
+        ..whole
+    }
 }
 
 /// A table of `columns` integers per slot, and as many rows of them as the run has.
