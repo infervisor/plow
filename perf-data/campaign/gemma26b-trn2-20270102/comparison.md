@@ -224,10 +224,22 @@ run follows the one before, a few seconds in all:
 
   The FP32 gate passes both in three orders and does not see the loss. It is plain rounding: in three layers the MLP adds 1.05% in
   quadrature on the chip and 1.03% in ideal arithmetic.
-- **Order of accesses, repaired.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
+- **Order of accesses, first repair.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
   programs with layers; in the traced runs every pair came in the right order. They came from tiles made anew in the loop over the
   experts' outputs. With one set of tiles none are left: plowc's packet with runs of 256, 512 and 2,048 rows in three reaches passes,
-  48 of 48 programs. The check does not look at HBM.
+  48 of 48 programs.
+- **That check was incomplete, so its verdicts on packets with prefills do not count.** It lost some copies inside a core's memory and
+  did not look at HBM. The corrected one reports pairs that nothing enforces in every packet with prefills so far, those served above
+  included. In the traced runs all of them came in the right order, so times and answers measured with these packets stand.
+
+  | what is not waited for | where | nearest |
+  |---|---|---|
+  | all but the last of the copies that read the tile of zeros | 2 and 4 blocks | 0.9 us |
+  | the zeros in the experts' store, before sums are written there | 2 and 4 blocks, HBM | 278 us |
+  | all but the last of the transposes of the experts' input rows, one tile for all blocks | 2, 4 and 16 blocks | 1.1 us |
+  | one cache write that reads a tile | 16 blocks at 4,096 reach | 21 us |
+
+  8c12defb4 cures the first two, the others are in work. 14 of 15 decode and store programs are read and have none.
 - **Four single rows, explained.** In 7 runs of a real prompt this packet differs from the one before in four rows, each time the same. It also
   adds the weights of sealed blocks in another order. Each core rounds its sum of the weights to BF16 before it sends it, and in all four
   cases one sum of the row's 64 lies within 1e-7 of the middle of two BF16 values, so it goes up in one packet and down in the other. NumPy
