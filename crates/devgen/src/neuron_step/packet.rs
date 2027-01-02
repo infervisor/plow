@@ -775,7 +775,10 @@ fn skipped(chip: &Chip, run: Option<&Run>) -> Vec<(&'static str, u64)> {
 /// A copy that is done stays inside its tensor. To a row that is to be skipped the program adds where the layer and
 /// the partition start, which is less than the tensor. An error if an address could wrap, or if such a row were one
 /// of the tensor's.
-fn reaches(tensors: &[PlacedTensor], skipped: &[(&str, u64)]) -> Result<Vec<Reach>, String> {
+pub(super) fn reaches(
+    tensors: &[PlacedTensor],
+    skipped: &[(&str, u64)],
+) -> Result<Vec<Reach>, String> {
     let mut seen = BTreeSet::new();
     let mut out = vec![];
     for t in tensors {

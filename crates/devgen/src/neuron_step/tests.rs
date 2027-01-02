@@ -331,7 +331,7 @@ fn the_listed_experts_are_dealt_to_the_slots_of_a_stack() {
                         .unwrap();
                     assert_eq!(number.sum::<f32>(), held[j].map_or(0.0, |e| e as f32));
                     let load = p + 128 * c;
-                    if place < 1e6 {
+                    if place < tables::PAST as f32 {
                         // Row `load` lands on partition `load / columns`.
                         assert!(seen.insert((j, place as usize), load).is_none());
                     }
@@ -948,19 +948,15 @@ fn a_prefill_changes_nothing_in_the_decode() {
 /// An address wraps at 4 GiB, so a row that is not to be copied must not lie too far past the end.
 #[test]
 fn no_address_wraps() {
-    let build = |context, entries, prefill: bool| {
-        let prefill = prefill.then(|| PrefillSpec {
+    let spec = StepSpec {
+        entries: 96,
+        prefill: Some(PrefillSpec {
             tiles: 4,
             reach: vec![],
-        });
-        let spec = StepSpec {
-            entries,
-            prefill,
-            ..spec(&[1, 32], context)
-        };
-        lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec)
+        }),
+        ..spec(&[1, 32], 16384)
     };
-    let step = build(16384, 96, true).unwrap();
+    let step = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec).unwrap();
     let most = |tensor: &str, skipped: bool| {
         let of = step
             .reaches
@@ -988,14 +984,28 @@ fn no_address_wraps() {
             "{name}"
         );
     }
-    let refused = |context, entries, prefill| match build(context, entries, prefill) {
-        Ok(_) => panic!("{context} positions, {entries} entries"),
-        Err(e) => assert!(e.contains("would wrap"), "{e}"),
-    };
     // At twice the context a decode's seals still do not wrap, but what a prefill does not seal does.
-    build(32768, 0, false).unwrap();
-    refused(32768, 0, true);
-    refused(16384, 224, false);
+    let larger = |name: &str, times: u64| -> Vec<_> {
+        let of = step
+            .packet
+            .tensors
+            .iter()
+            .filter(|t| t.name.starts_with(name));
+        let larger = of.cloned().map(|mut t| {
+            t.shape[0] *= times;
+            t
+        });
+        larger.collect()
+    };
+    let twice = larger("global_kv.", 2);
+    let rows = twice[0].shape[0];
+    let skipping = |row| packet::reaches(&twice, &[("global_kv", row)]);
+    assert!(skipping(rows).is_ok());
+    assert!(skipping(3 * rows).unwrap_err().contains("would wrap"));
+    assert!(skipping(rows - 1).unwrap_err().contains("exists"));
+    // A store of 192 entries fits, one of 288 would not.
+    assert!(packet::reaches(&larger("kept_global_kv.", 2), &[]).is_ok());
+    assert!(packet::reaches(&larger("kept_global_kv.", 3), &[]).is_err());
 }
 
 #[test]
