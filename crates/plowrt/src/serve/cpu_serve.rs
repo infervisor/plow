@@ -538,6 +538,8 @@ impl CpuServe {
         let from = self.store.as_mut().and_then(|s| s.reject(slot));
         let rows = from.map_or(0, |(_, rows)| rows);
         (self.pos[slot], self.pf_pos[slot]) = (0, rows);
+        // The rings have moved on, so the last sequence's rows are no beginning either.
+        self.kept[slot] = 0;
         self.resumed[slot] = rows;
         match from {
             Some((place, rows)) => self.eng.restore(place, slot, rows),
@@ -837,10 +839,14 @@ impl CpuServe {
     }
 
     /// Start `slot`'s next prefill over the rows its last sequence left: the first `rows`, at
-    /// most those a prefill wrote. Returns the rows kept (0 = cold).
+    /// most those a prefill wrote. Returns the rows kept (0 = cold). A store finds them itself, and has to
+    /// see the prompt's beginning to keep the rest.
     pub fn resume_slot(&mut self, slot: usize, rows: usize) -> usize {
         let rows = rows.min(self.pfilled.get(slot).map_or(0, |&p| p as usize));
+        let whole = |block| (rows as u32).is_multiple_of(block);
         let ok = slot < self.batch
+            && self.store.is_none()
+            && self.block.is_none_or(whole)
             && !self.live[slot]
             && self.pf_pos[slot] == 0
             && rows > 0
@@ -1682,6 +1688,45 @@ pub(crate) mod tests {
             assert_eq!((ids[0], &ids[1..]), (FIRST, &alone(len, ids.len() - 1)[..]));
         }
         assert_eq!(ids.map(|ids| ids.len()), [4, 6, 0, 9]);
+    }
+
+    /// A session's next prompt in the same slot, where the engine takes whole blocks.
+    #[test]
+    fn a_resume_keeps_whole_blocks_or_nothing() {
+        let plain = || Queue {
+            block: Some(16),
+            ..Queue::default()
+        };
+        let text: Vec<u32> = (100..200).collect();
+        for (rows, kept) in [(16, 16), (17, 0), (32, 32)] {
+            let (mut serve, log) = crowd(plain(), &[]);
+            request(&mut serve, &log, 0, &text[..rows], false);
+            assert_eq!(serve.resume_slot(0, rows), kept, "{rows} rows");
+        }
+        // The store finds the same rows, and has to know the prompt to keep the next ones.
+        let (mut serve, log) = crowd(keeping(4), &[]);
+        request(&mut serve, &log, 0, &text[..32], false);
+        assert_eq!(serve.resume_slot(0, 32), 0);
+    }
+
+    #[test]
+    fn a_prompt_that_starts_over_has_no_rows_to_resume() {
+        let engine = Queue {
+            block: Some(16),
+            crowded: vec![(0, 2)],
+            ..Queue::default()
+        };
+        let (mut serve, log) = crowd(engine, &[]);
+        let text: Vec<u32> = (100..200).collect();
+        request(&mut serve, &log, 0, &text[..16], false);
+        assert_eq!(serve.resume_slot(0, 16), 16);
+        serve
+            .prepare_packed_prefill_slot(0, &text[..48], 64)
+            .unwrap();
+        run(&mut serve, &[(0, text[..48].to_vec())]);
+        assert_eq!(tokens(&mut serve), [], "block 2 dropped rows");
+        // The mux sees a prompt at row 0 that had rows to resume, and asks again.
+        assert_eq!(serve.resume_slot(0, 16), 0);
     }
 
     #[test]
