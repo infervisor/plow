@@ -1133,16 +1133,20 @@ fn every_row_of_a_run_has_a_core_and_its_last_token_one() {
 #[test]
 fn a_pass_takes_the_next_piece_of_its_lane() {
     let (_, chip) = chip(32, 16384);
-    let run = Run::new(chip, 4).unwrap();
-    let numbers = run.piece_numbers(1);
-    let row = &numbers[3 * run.number_columns() as usize..][..run.number_columns() as usize];
-    assert_eq!(row[..5], [3.0, 4.0, 1.0, 1.0, 0.0]);
-    let pieces: Vec<u32> = row[13..13 + 84].iter().map(|v| *v as u32).collect();
-    let mut all = pieces.clone();
-    all.sort_unstable();
-    assert_eq!(all, (0..84).collect::<Vec<_>>());
-    for (pass, piece) in pieces.iter().enumerate().skip(6) {
-        assert_eq!(*piece, pieces[pass - 6] + 1, "pass {pass}");
+    for (tiles, passes) in [(4, 78)] {
+        let run = Run::new(chip, tiles).unwrap();
+        let (columns, pieces) = (run.number_columns() as usize, 5 + 2 * tiles as usize);
+        let numbers = run.piece_numbers(1);
+        let row = &numbers[3 * columns..][..columns];
+        assert_eq!(row[..5], [3.0, 4.0, 1.0, 1.0, 0.0]);
+        let of_pass = row[pieces..pieces + passes].iter();
+        let pieces: Vec<u32> = of_pass.map(|v| *v as u32).collect();
+        let mut all = pieces.clone();
+        all.sort_unstable();
+        assert_eq!(all, (0..passes as u32).collect::<Vec<_>>());
+        for (pass, piece) in pieces.iter().enumerate().skip(6) {
+            assert_eq!(*piece, pieces[pass - 6] + 1, "pass {pass}");
+        }
     }
 }
 

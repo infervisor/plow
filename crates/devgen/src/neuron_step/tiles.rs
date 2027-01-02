@@ -34,9 +34,10 @@ pub(super) const INDEX_COLUMNS: u32 = 12;
 
 impl Run {
     pub(super) fn new(chip: Chip, tiles: u32) -> Result<Run, String> {
-        // Measured: enough for each of 85,000 recorded runs. The rest are refused and run again.
+        // The rows that find no pass are refused, and their prompt starts over with one block a run: 78 always hold
+        // all of that.
         let passes = match tiles {
-            4 => 84,
+            4 => 78,
             _ => return Err(format!("the prefill does not cover {tiles} blocks a run")),
         };
         Ok(Run {
