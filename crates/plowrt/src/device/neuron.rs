@@ -144,16 +144,25 @@ fn c_name(name: &str) -> Result<CString> {
 /// launch of a program that runs across cores waits on the host for the other cores' launches, so one
 /// thread could not launch them all. The cores' first meeting needs an address of its own per process.
 pub fn set_runtime_env() -> Result<()> {
-    let set = |key: &str, value: String| {
-        if std::env::var_os(key).is_none() {
-            std::env::set_var(key, value);
-        }
-    };
-    set("NEURON_RT_DISABLE_EXECUTION_BARRIER", "1".into());
-    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
-    let port = port.map_err(|e| RuntimeError::Device(format!("no local port: {e}")))?;
-    set("NEURON_RT_ROOT_COMM_ID", port.to_string());
+    for (key, value) in missing_env(|key| std::env::var_os(key).is_some())? {
+        std::env::set_var(key, value);
+    }
     Ok(())
+}
+
+fn missing_env(has: impl Fn(&str) -> bool) -> Result<Vec<(&'static str, String)>> {
+    const BARRIER: &str = "NEURON_RT_DISABLE_EXECUTION_BARRIER";
+    const MEETING: &str = "NEURON_RT_ROOT_COMM_ID";
+    let mut missing = Vec::new();
+    if !has(BARRIER) {
+        missing.push((BARRIER, "1".into()));
+    }
+    if !has(MEETING) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
+        let port = port.map_err(|e| RuntimeError::Device(format!("no local port: {e}")))?;
+        missing.push((MEETING, port.to_string()));
+    }
+    Ok(missing)
 }
 
 /// The first core of a `NEURON_RT_VISIBLE_CORES`, which libnrt only takes as one run of cores.
@@ -744,6 +753,18 @@ mod tests {
         assert!(failed.is_err());
         drop(open().unwrap());
         assert_eq!(OPENED.load(Relaxed), CLOSES.load(Relaxed));
+    }
+
+    #[test]
+    fn only_settings_that_are_missing_are_made() {
+        let keys = |has: &[&str]| {
+            let missing = missing_env(|key| has.contains(&key)).unwrap();
+            missing.iter().map(|m| m.0).collect::<Vec<_>>()
+        };
+        let all = keys(&[]);
+        assert_eq!(all.len(), 2);
+        assert_eq!(keys(&all[..1]), all[1..]);
+        assert_eq!(keys(&all[1..]), all[..1]);
     }
 
     #[test]

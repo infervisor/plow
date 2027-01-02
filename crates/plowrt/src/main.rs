@@ -1092,7 +1092,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let asset_defaults = apply_asset_env_defaults();
     pin_group_rank0();
     #[cfg(feature = "neuron")]
-    plowrt::device::neuron::set_runtime_env()?;
+    if matches!(Cli::try_parse().map(|c| c.cmd), Ok(Cmd::Serve { .. })) {
+        plowrt::device::neuron::set_runtime_env()?;
+    }
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
