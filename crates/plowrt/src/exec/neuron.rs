@@ -92,6 +92,7 @@ struct Loaded {
     /// The last position a row can have.
     last: u32,
     limit: Option<Limit>,
+    never_drops: bool,
     stages: Vec<Code>,
     /// By copy of the host's tensors, then stage and core.
     bound: Vec<Vec<Vec<Arc<Bound>>>>,
@@ -292,6 +293,7 @@ impl NeuronPrograms {
                 context: p.context,
                 last: p.last(),
                 limit: p.limit,
+                never_drops: p.never_drops,
                 stages,
                 running: bound.iter().map(|_| (0, Vec::new())).collect(),
                 bound,
@@ -492,10 +494,16 @@ impl Loaded {
             memory[t][copy].write(0, &ids)?;
         }
         for &t in &self.pairs {
-            let Kind::TilePairs { seen, hidden } = tensors[t].kind else {
+            let Kind::TilePairs {
+                seen,
+                hidden,
+                group,
+            } = tensors[t].kind
+            else {
                 unreachable!("filtered at load");
             };
-            let values = tile_pairs(tiles).map(|sees| if sees { seen } else { hidden });
+            let groups = tiles.chunks(group.unwrap_or(self.rows) as usize);
+            let values = (groups.flat_map(tile_pairs)).map(|sees| if sees { seen } else { hidden });
             let row: Vec<u8> = values.flat_map(f32::to_le_bytes).collect();
             memory[t][copy].write(0, &row.repeat(PARTITIONS as usize))?;
         }
@@ -693,12 +701,20 @@ struct Prefill {
     program: usize,
     tiles: u32,
     block: u32,
+    never_drops: bool,
 }
 
 /// The narrowest of `prefills`, which are ascending, that holds `tiles`, or the widest.
 fn narrowest(prefills: &[Prefill], tiles: usize) -> Option<Prefill> {
     let holds = |p: &&Prefill| p.tiles as usize >= tiles;
     prefills.iter().find(holds).or(prefills.last()).copied()
+}
+
+/// The widest of `prefills`, which are ascending, that `tiles` fill by more than a half, or the narrowest.
+fn worth(prefills: &[Prefill], tiles: u32) -> Option<Prefill> {
+    let filled = |p: &&Prefill| tiles > p.tiles / 2;
+    let widest = prefills.iter().rfind(filled);
+    widest.or(prefills.first()).copied()
 }
 
 /// How many of the oldest runs to read before `program` uses `copy` of its tensors again. Programs count
@@ -922,6 +938,7 @@ impl NeuronEngine {
                 program,
                 tiles: p.rows,
                 block,
+                never_drops: p.never_drops,
             }),
             _ => None,
         });
@@ -1556,6 +1573,12 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
     fn pack_rows(&self) -> Option<u32> {
         self.prefills.last().map(|p| p.tiles * p.block)
     }
+    fn run_blocks(&self, waiting: u32) -> u32 {
+        worth(&self.prefills, waiting).map_or(0, |p| p.tiles)
+    }
+    fn has_room(&self) -> bool {
+        self.prefills.last().is_some_and(|p| p.never_drops)
+    }
     fn prefill_packed(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
         self.prefill(members)?;
         Ok(Vec::new())
@@ -1635,13 +1658,15 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
 mod tests {
     use super::*;
     use crate::device::neuron::fake;
-    use crate::serve::cpu_serve::SlotEngine;
+    use crate::serve::cpu_serve::{CpuServe, SlotEngine};
+    use crate::serve::engine::SeqEngine;
     use plow_asset::neuron_packet::{Binding, NeuronPacket};
 
     const FOUR: Prefill = Prefill {
         program: 0,
         tiles: 4,
         block: 128,
+        never_drops: false,
     };
 
     #[test]
@@ -1770,6 +1795,7 @@ mod tests {
             slots: SLOTS,
             context: 4096,
             limit: None,
+            never_drops: false,
             stages,
         };
         let sampled = tensor("sampled".into(), SLOTS, Kind::Sampled);
@@ -1780,12 +1806,26 @@ mod tests {
             let tokens = own("tokens", tiles * 128, Kind::Tokens);
             let dropped = own("dropped", tiles, Kind::Dropped);
             let sampled = own("sampled", tiles, Kind::Sampled);
-            let io = vec![tokens("tokens", Io::In), dropped("dropped", Io::Out)];
+            let (seen, hidden) = (1.0, 0.0);
+            let group = Some(4).filter(|_| tiles == WIDE);
+            let kind = Kind::TilePairs {
+                seen,
+                hidden,
+                group,
+            };
+            let pairs = own("pairs", 128 * tiles * group.unwrap_or(tiles), kind);
+            let io = vec![
+                tokens("tokens", Io::In),
+                pairs("pairs", Io::In),
+                dropped("dropped", Io::Out),
+            ];
             let layers = stage(format!("layers{tiles}"), io);
             let io = vec![tokens("tokens", Io::In), sampled("ids", Io::Out)];
             let head = stage(format!("head{tiles}"), io);
             let role = Role::Prefill { block: 128 };
-            programs.push(program(role, tiles, vec![layers, head]));
+            let mut prefill = program(role, tiles, vec![layers, head]);
+            prefill.never_drops = tiles == WIDE;
+            programs.push(prefill);
         }
         if entries > 0 {
             let copies = tensor("copies".into(), entries, Kind::Copies);
@@ -1810,11 +1850,17 @@ mod tests {
 
     const SLOTS: u32 = 8;
 
+    /// A prefill of so many tiles takes them in groups of four, and says that it never drops rows.
+    const WIDE: u32 = 16;
+
     /// A tile that starts with this token drops a row in the prefill of two tiles.
     const CROWDED: u32 = 77;
 
     /// A tile that starts with this token computes NaN.
     const BROKEN: u32 = 78;
+
+    /// A tile that starts with this token drops a row in every prefill.
+    const ALWAYS_CROWDED: u32 = 79;
 
     /// The token after a tile is the one it starts with plus 1,000.
     fn mock_run(neff: &str, io: &fake::Bindings) {
@@ -1829,7 +1875,11 @@ mod tests {
             };
             io.write("ids", &starts.map(id).collect::<Vec<_>>());
         } else {
-            let count = |s| u32::from(s == CROWDED && neff == "layers2");
+            let count = |s| match s {
+                CROWDED => u32::from(neff == "layers2"),
+                ALWAYS_CROWDED => 1,
+                _ => 0,
+            };
             io.write("dropped", &starts.map(count).collect::<Vec<_>>());
         }
     }
@@ -1958,7 +2008,6 @@ mod tests {
 
     #[test]
     fn a_shared_run_is_as_wide_as_all_its_blocks() {
-        use crate::serve::{cpu_serve::CpuServe, engine::SeqEngine};
         let _alone = fake::ALONE.lock();
         let engine = Box::new(mock_engine(&[2, 4]));
         let mut serve = CpuServe::from_engine(engine, Path::new("none")).unwrap();
@@ -1995,6 +2044,7 @@ mod tests {
             program,
             tiles,
             block: 128,
+            never_drops: false,
         };
         tiles.iter().enumerate().map(of).collect()
     }
@@ -2010,6 +2060,115 @@ mod tests {
         assert_eq!(widths(&[2, 4, 6]), [2, 2, 4, 4, 6, 6, 6]);
         assert_eq!(widths(&[4]), [4; 7]);
         assert!(narrowest(&[], 1).is_none());
+    }
+
+    #[test]
+    fn a_run_is_wide_if_more_than_half_of_it_is_used() {
+        let widths = |of: &[u32], most| -> Vec<u32> {
+            let all = prefills(of);
+            (1..=most).map(|n| worth(&all, n).unwrap().tiles).collect()
+        };
+        assert_eq!(widths(&[2, 4], 6), [2, 2, 4, 4, 4, 4]);
+        assert_eq!(widths(&[2, 4, 16], 9), [2, 2, 4, 4, 4, 4, 4, 4, 16]);
+        assert_eq!(widths(&[2, 4, 8, 16], 9), [2, 2, 4, 4, 8, 8, 8, 8, 16]);
+        assert_eq!(widths(&[4], 5), [4; 5]);
+        assert!(worth(&[], 1).is_none());
+    }
+
+    #[test]
+    fn a_tile_sees_the_earlier_ones_of_its_prompt_in_its_group() {
+        let _alone = fake::ALONE.lock();
+        let prompt = vec![1; 1024];
+        let members = [(0, 5), (1, 2), (2, 4)].map(|(slot, blocks)| PackMember {
+            slot,
+            c0: 0,
+            rows: &prompt[..blocks * 128],
+            sample: true,
+        });
+        let mut engine = mock_engine(&[4, WIDE]);
+        engine.prefill_packed(&members).unwrap();
+        let wide = &engine.set.programs[engine.prefills[1].program];
+        let mut bytes = vec![0; 128 * 16 * 4 * 4];
+        let pairs = &engine.set.memory[wide.pairs[0]][0];
+        pairs.read(0, &mut bytes).unwrap();
+        let table = words(&bytes);
+        assert_eq!(table[..64], table[127 * 64..]);
+        let seen = |tile: usize| -> Vec<usize> {
+            let row = &table[tile * 4..][..4];
+            (0..4).filter(|&j| row[j] != 0).collect()
+        };
+        let first = [vec![], vec![0], vec![0, 1], vec![0, 1, 2]];
+        // The end of the first prompt, the second one, and the start of the third.
+        let second = [vec![], vec![], vec![1], vec![]];
+        let third = [vec![], vec![0], vec![0, 1], vec![]];
+        let want = [first, second, third, Default::default()].concat();
+        assert_eq!((0..16).map(seen).collect::<Vec<_>>(), want);
+    }
+
+    fn serve(widths: &[u32]) -> CpuServe {
+        CpuServe::from_engine(Box::new(mock_engine(widths)), Path::new("none")).unwrap()
+    }
+
+    /// Prefill what fits of `prompts` in one run: the blocks each of them has in it, and the widths that ran.
+    fn next_run(serve: &mut CpuServe, prompts: &[(usize, Vec<u32>)]) -> (Vec<u32>, Vec<u32>) {
+        for (slot, prompt) in prompts {
+            (serve.prepare_packed_prefill_slot(*slot, prompt, u32::MAX)).unwrap();
+        }
+        let blocks = |slot| {
+            let span = serve.packable_prefill_span(slot, u32::MAX)?;
+            Some(span.n_rows.div_ceil(128))
+        };
+        let run = prompts.iter().filter_map(|p| Some((p, blocks(p.0)?)));
+        let (run, blocks): (Vec<_>, _) = run.unzip();
+        let members: Vec<_> = run.iter().map(|p| (p.0, &p.1[..])).collect();
+        widths_run();
+        serve.advance_packed_prefill(&members).unwrap();
+        (blocks, widths_run())
+    }
+
+    #[test]
+    fn eight_waiting_blocks_go_in_two_runs_and_nine_in_one() {
+        let _alone = fake::ALONE.lock();
+        let mut serve = serve(&[2, 4, WIDE]);
+        let prompts = [(0, vec![5; 5 * 128]), (1, vec![6; 3 * 128])];
+        assert_eq!(next_run(&mut serve, &prompts), (vec![1, 3], vec![4]));
+        assert_eq!(next_run(&mut serve, &prompts[..1]), (vec![4], vec![4]));
+        let prompts = [(2, vec![5; 5 * 128]), (3, vec![6; 3 * 128 + 1])];
+        assert_eq!(next_run(&mut serve, &prompts), (vec![5, 4], vec![WIDE]));
+        // A prompt that runs alone.
+        for (blocks, ran) in [(8, vec![4, 4]), (9, vec![WIDE]), (22, vec![WIDE, 4, 2])] {
+            let prompt = vec![7; blocks * 128];
+            for _ in &ran {
+                serve.prefill_chunk(4, &prompt, u32::MAX).unwrap();
+            }
+            assert_eq!(widths_run(), ran, "{blocks} blocks");
+            let firsts = SeqEngine::first_tokens(&mut serve).unwrap();
+            assert!(firsts.iter().any(|f| f.0 == 4));
+            SeqEngine::release(&mut serve, 4);
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_starts_over_shares_a_wide_run() {
+        let _alone = fake::ALONE.lock();
+        let mut serve = serve(&[2, 4, WIDE]);
+        let prompts = [
+            (0, vec![CROWDED; 130]),
+            (1, vec![ALWAYS_CROWDED; 3]),
+            (2, vec![6; 64]),
+        ];
+        let tokens = |serve: &mut CpuServe| -> Vec<_> {
+            let firsts = SeqEngine::first_tokens(serve).unwrap().into_iter();
+            firsts.map(|(slot, token)| (slot, token.ok())).collect()
+        };
+        assert_eq!(next_run(&mut serve, &prompts[..1]), (vec![2], vec![2]));
+        assert_eq!(tokens(&mut serve), []);
+        assert_eq!(next_run(&mut serve, &prompts), (vec![2, 1, 1], vec![WIDE]));
+        // One of them drops rows even there: the second time it fails, and nobody else.
+        let others = [(0, Some(CROWDED + 1000)), (2, Some(1006))];
+        assert_eq!(tokens(&mut serve), others);
+        assert_eq!(next_run(&mut serve, &prompts[1..2]), (vec![1], vec![WIDE]));
+        assert_eq!(tokens(&mut serve), [(1, None)]);
     }
 
     #[test]
@@ -2084,6 +2243,7 @@ mod tests {
             slots: 1,
             context: 128,
             limit: None,
+            never_drops: false,
             stages: Vec::new(),
         };
         let mut packet = NeuronPacket {

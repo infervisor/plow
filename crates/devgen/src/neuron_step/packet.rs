@@ -497,7 +497,11 @@ impl Builder<'_> {
             }
             "tile_pairs" => {
                 let (seen, hidden) = (0.0, tables::MASKED);
-                let pairs = Kind::TilePairs { seen, hidden };
+                let pairs = Kind::TilePairs {
+                    seen,
+                    hidden,
+                    group: None,
+                };
                 host(Fp32, &[p, tiles * tiles], pairs)
             }
             "tile_index" | "own_index" => {
@@ -723,6 +727,7 @@ impl Builder<'_> {
         self.programs.push(Program {
             role: spec.role,
             limit,
+            never_drops: false,
             rows: spec.rows,
             slots: chip.slots,
             context: self.context,

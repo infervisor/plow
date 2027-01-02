@@ -39,7 +39,7 @@ pub enum SlotStep {
 pub enum First {
     Token(u32),
     /// These blocks of it were computed wrongly, for want of room in the runs they shared. The prompt has to
-    /// start over, with each of them in a run of its own.
+    /// start over, with each of them in a run of its own unless the engine [`SlotEngine::has_room`].
     Dropped(Vec<u32>),
     /// Its values became NaN. In a prefill that spreads to every prompt of a run, so another one of them may
     /// have caused it.
@@ -154,6 +154,14 @@ pub trait SlotEngine: Send {
     /// [`CpuEngine::pack_rows`]: the widest packed launch, `None` = no packed prefill.
     fn pack_rows(&self) -> Option<u32> {
         None
+    }
+    /// The blocks that the next packed launch holds if `waiting` of them could go: it picks its width.
+    fn run_blocks(&self, _waiting: u32) -> u32 {
+        u32::MAX
+    }
+    /// Its widest launch never gives [`First::Dropped`], and a prompt that starts over goes there.
+    fn has_room(&self) -> bool {
+        false
     }
     /// [`CpuEngine::prefill_packed`].
     fn prefill_packed(&mut self, _members: &[PackMember<'_>]) -> Result<Vec<u32>> {
@@ -281,8 +289,10 @@ pub struct CpuServe {
     unread: Vec<usize>,
     /// For the token after a prompt's first, by slot.
     second_draw: Vec<Draw>,
-    /// By slot, the blocks of its prompt that may not share a run: [`First::Dropped`].
+    /// By slot, the blocks of its prompt that were [`First::Dropped`]. They may not share a run, unless the
+    /// engine has room for any.
     lone: Vec<Vec<u32>>,
+    has_room: bool,
     store: Option<PrefixStore>,
     /// Counts each slot's sequences, so a queued step's token cannot reach the slot's next one.
     sequence: Vec<u64>,
@@ -356,7 +366,7 @@ impl CpuServe {
             }
             _ => (Vec::new(), 0),
         };
-        let places = eng.places();
+        let (places, has_room) = (eng.places(), eng.has_room());
         let store = (block.filter(|_| places > 0)).map(|b| PrefixStore::new(places, batch, b));
         tracing::info!(
             max_ctx,
@@ -405,6 +415,7 @@ impl CpuServe {
             unread: Vec::new(),
             second_draw: vec![Draw::GREEDY; batch],
             lone: vec![Vec::new(); batch],
+            has_room,
             store,
             sequence: vec![0; batch],
             dirty: vec![false; batch],
@@ -511,8 +522,9 @@ impl CpuServe {
         self.start_kept(slot, prompt)?;
         let mut ch = next_chunk(&self.buckets, n, self.pf_pos[slot], cap.max(1));
         if let Some(block) = self.block {
-            let blocks = self.before_lone(slot, block).max(1);
             let rows = self.stop(slot, n) - self.pf_pos[slot];
+            let blocks = self.before_lone(slot, block).max(1);
+            let blocks = blocks.min(self.run_blocks(&[slot], rows.div_ceil(block)));
             ch.clen = ch.clen.min(blocks.saturating_mul(block)).min(rows);
         }
         if let Err(e) = self.eng.prefill_slot_chunk(slot, prompt, ch) {
@@ -588,12 +600,16 @@ impl CpuServe {
         at.unwrap_or(rows)
     }
 
-    /// Prefill `slot` again from where it started, with `blocks` in runs of their own. What a queued step
-    /// samples for it is dropped.
+    /// Prefill `slot` again from where it started, now with room for `blocks`. What a queued step samples for
+    /// it is dropped.
     fn start_over(&mut self, slot: usize, blocks: Vec<u32>) -> Result<()> {
-        if let Some(block) = blocks.iter().find(|b| self.lone[slot].contains(b)) {
+        let had_room = |b: &&u32| match self.has_room {
+            true => !self.lone[slot].is_empty(),
+            false => self.lone[slot].contains(b),
+        };
+        if let Some(block) = blocks.iter().find(had_room) {
             return Err(RuntimeError::Device(format!(
-                "block {block} of the prompt dropped rows in a run of its own"
+                "block {block} of the prompt dropped rows in a run with room for it"
             )));
         }
         self.lone[slot].extend(blocks);
@@ -678,9 +694,21 @@ impl CpuServe {
 
     /// How many blocks of `slot` come before the next one that may not share a run.
     fn before_lone(&self, slot: usize, block: u32) -> u32 {
+        if self.has_room {
+            return u32::MAX;
+        }
         let next = self.pf_pos[slot] / block;
         let ahead = self.lone[slot].iter().filter_map(|b| b.checked_sub(next));
         ahead.min().unwrap_or(u32::MAX)
+    }
+
+    /// The blocks that the next run may take, with `waiting` of them in `slots`. A prompt that starts over gets
+    /// the widest one.
+    fn run_blocks(&self, slots: &[usize], waiting: u32) -> u32 {
+        match slots.iter().all(|&s| self.lone[s].is_empty()) {
+            true => self.eng.run_blocks(waiting),
+            false => u32::MAX,
+        }
     }
 
     /// Embed `id` at the slot's position and return the greedy next token
@@ -893,7 +921,10 @@ impl CpuServe {
             true => 0,
             false => self.stop(s, self.pend[s]).saturating_sub(self.pf_pos[s]),
         };
-        let run = widest / block;
+        let mut waiting: Vec<_> = (0..self.batch).filter(|&s| left(s) > 0).collect();
+        waiting.sort_unstable_by_key(|&s| self.pend_seq[s]);
+        let blocks = waiting.iter().map(|&s| left(s).div_ceil(block)).sum();
+        let run = (widest / block).min(self.run_blocks(&waiting, blocks));
         // Blocks it takes, and the room it leaves.
         let take = |room: u32, s: usize| {
             let together = self.before_lone(s, block);
@@ -906,8 +937,6 @@ impl CpuServe {
                 blocks => (blocks, room - blocks),
             }
         };
-        let mut waiting: Vec<_> = (0..self.batch).filter(|&s| left(s) > 0).collect();
-        waiting.sort_unstable_by_key(|&s| self.pend_seq[s]);
         let rest = |s: usize| (self.pend[s] - self.pf_pos[s]).div_ceil(block);
         let shares = |s: usize| !self.alone[s] && self.before_lone(s, block) > 0;
         let (mut room, mut passed) = (run, Vec::new());

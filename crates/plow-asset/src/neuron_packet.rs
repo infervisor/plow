@@ -65,7 +65,7 @@ pub enum Kind {
     Sampled,
     /// UINT32 `[rows]` of a prefill run, for the host: how often a row of each tile found no place on one of
     /// its experts. Such a tile is wrong, and only it. A tile that has a run of the packet's widest prefill to
-    /// itself always finds room.
+    /// itself always finds room, and if that one is [`Program::never_drops`], so does every tile in it.
     Dropped,
     /// Written by the host before a run, from the position and the slot of each of its rows, so the
     /// runtime needs no rope, mask or cache address rule.
@@ -73,9 +73,15 @@ pub enum Kind {
     /// INT32 `[rows, block]` of a prefill run, written by the host: the tokens of its tiles, zero where a
     /// tile has none.
     Tokens,
-    /// FP32 `[partitions, rows, rows]` of a prefill run, written by the host: `seen` at `[_, i, j]` if tile
-    /// `j` holds an earlier block of tile `i`'s prompt, else `hidden`.
-    TilePairs { seen: f32, hidden: f32 },
+    /// FP32 `[partitions, rows, group]` of a prefill run, written by the host: `seen` at `[_, i, j]` if tile
+    /// `j` of tile `i`'s group holds an earlier block of its prompt, else `hidden`. Without `group` all
+    /// tiles are one.
+    TilePairs {
+        seen: f32,
+        hidden: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<u32>,
+    },
     /// FP32 `[rows, 4]` of a decode or a prefill run, written by the host: 1 / temperature (0: the most likely
     /// token), a uniform draw in [0, 1), top_p, and top_k. The program keeps at most `top_k` ids of a
     /// row, or all it holds when the row asks for more than that and for no top_p.
@@ -261,6 +267,9 @@ pub struct Program {
     /// Only of a decode: its result may be wrong.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<Limit>,
+    /// Only of a prefill: whatever its tiles are, no row of them is [`Kind::Dropped`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never_drops: bool,
     /// Run in order.
     pub stages: Vec<Stage>,
 }
@@ -434,6 +443,9 @@ impl NeuronPacket {
                     return Err(format!("{}: no decode can stand in for it", name()));
                 }
             }
+            if p.never_drops && !matches!(p.role, Role::Prefill { .. }) {
+                return Err(format!("{}: only a prefill can drop rows", name()));
+            }
             if let Role::Prefill { block } = p.role {
                 if *blocks.entry(p.slots).or_insert(block) != block {
                     return Err(format!("{}: another prefill takes other blocks", name()));
@@ -585,8 +597,12 @@ impl NeuronPacket {
                     continue;
                 }
                 (Kind::Tokens, Role::Prefill { block }) => rows * u64::from(block),
-                (Kind::TilePairs { .. }, Role::Prefill { .. }) => {
-                    u64::from(PARTITIONS) * rows.saturating_mul(rows)
+                (Kind::TilePairs { group, .. }, Role::Prefill { .. }) => {
+                    let group = group.unwrap_or(p.rows);
+                    if group == 0 || !p.rows.is_multiple_of(group) {
+                        return Err(format!("{}: {rows} tiles in groups of {group}", t.name));
+                    }
+                    u64::from(PARTITIONS) * rows.saturating_mul(group.into())
                 }
                 (Kind::Tokens | Kind::TilePairs { .. }, role) => {
                     return Err(format!("{}: {role:?} has no tiles", t.name));
@@ -822,6 +838,7 @@ mod tests {
                 slots: 1,
                 context: 4096,
                 limit: None,
+                never_drops: false,
                 stages: vec![Stage {
                     neff: "decode_r1.neff".into(),
                     short: Vec::new(),
@@ -1222,6 +1239,7 @@ mod tests {
             let pairs = Kind::TilePairs {
                 seen: 0.0,
                 hidden: -1e9,
+                group: None,
             };
             let sample = tiles.stages[0].cores.iter_mut().map(|c| vec![c.remove(3)]);
             let last = Stage {
@@ -1286,6 +1304,36 @@ mod tests {
             }
         })
         .contains("does not hold 8589934592 values"));
+
+        let grouped = |of: u32, values| {
+            let mut p = p.clone();
+            let pairs = p.tensors.last_mut().expect("the tiles' pairs");
+            let Kind::TilePairs { group, .. } = &mut pairs.kind else {
+                panic!("{}", pairs.name);
+            };
+            *group = Some(of);
+            pairs.shape = vec![values];
+            let cores = p.programs[1].stages[0].cores.iter_mut().flatten();
+            let bound = cores.filter(|b| b.arg == "pair");
+            bound.for_each(|b| b.bytes = 4 * values);
+            p.check(&NEURONCORE_V3)
+        };
+        grouped(2, 128 * 4).unwrap();
+        grouped(1, 128 * 2).unwrap();
+        assert!(grouped(1, 128 * 4)
+            .unwrap_err()
+            .contains("does not hold 256 values"));
+        for of in [0, 3, 4] {
+            let why = grouped(of, 128 * 4).unwrap_err();
+            assert!(why.contains("2 tiles in groups of"), "{why}");
+        }
+        let sure = |program: usize| {
+            let mut p = p.clone();
+            p.programs[program].never_drops = true;
+            p.check(&NEURONCORE_V3)
+        };
+        sure(1).unwrap();
+        assert!(sure(0).unwrap_err().contains("only a prefill"));
 
         let short = |reaches: &[u32]| {
             let form = |reach: &u32| Short {

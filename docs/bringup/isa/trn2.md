@@ -512,13 +512,14 @@ longest one it begins with.
 - Check an emitted packet with `neuron_decode DIR --store` (an example of `plowrt`, one chip, no saved caches needed). It
   compares the bytes of prompts that go on from a copy and of one that was never copied.
 
-**Runs of the prefill.** A run takes up to 4 blocks of 128 positions, of one prompt or several. A packet may have a second
-prefill of 2 blocks, and plowrt takes the narrowest that holds what waits. Both write the same caches, so a prompt may
-go from one to the other.
+**Runs of the prefill.** A run takes up to 4 blocks of 128 positions, of one prompt or several. A packet may have
+prefills of other widths, and plowrt takes the widest that what waits fills by more than a half. All write the same
+caches, so a prompt may go from one to the other.
 
 - Each core has a fixed number of places for (expert, 64 rows). What finds none is left out and counted for its block, and
   the block is wrong. The prompt then starts over with such a block in a run of its own, on the widest prefill: only
-  there a lone block always has room.
+  there a lone block always has room. A prefill with room for any blocks says so in the packet (`never_drops`). If that is
+  the widest one, a prompt that starts over shares its runs.
 - **A run cannot be repeated in place.** It overwrites up to 3 blocks of the ring of 9 that its own first blocks need,
   and a repeat would read later blocks for them without any error. So the prompt starts over, from its first block or a
   copy.

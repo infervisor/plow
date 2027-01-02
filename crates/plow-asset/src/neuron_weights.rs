@@ -957,6 +957,7 @@ pub mod tiny {
             slots: 1,
             context: 1,
             limit: None,
+            never_drops: false,
             stages: vec![Stage {
                 neff: "decode.neff".into(),
                 short: vec![],
