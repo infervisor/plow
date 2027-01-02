@@ -341,7 +341,8 @@ class TileOps(ops.Ops):
             put(k_scale, first * ring, i, HIDE_SCALE, zero)
         for i, block in enumerate(blocks):
             half = block.keys.shape[1]
-            codes, scale = block.codes.reshape((P, 2 * half)), binary(block.k_scale, full[:, i:i + 1])
+            codes = copied(block.codes.reshape((P, 2 * half)), FP8)  # as in `keep_global`
+            scale = binary(block.k_scale, full[:, i:i + 1])
             for j in range(2):
                 put(kv, (first * 2 + j) * ring, i, WRITE_KV, codes[:, j * half:(j + 1) * half])
             put(open_keys, first, i, WRITE_OPEN, block.keys)
@@ -349,7 +350,9 @@ class TileOps(ops.Ops):
             put(k_scale, first * ring, i, WRITE_SCALE, scale)
 
     def keep_global(self, slot, blocks, places, kv, open_blocks, scales):
-        """Every block as the open one, and a full one sealed on the core that holds it."""
+        """Every block as the open one, and a full one sealed on the core that holds it. What the attention still reads
+        is copied first: what takes the place of a tile waits for its last reader, and not for an indexed write before
+        that one."""
         sealed, first = self.shape["global_blocks"], slot * P * self.slots
         for i, block in enumerate(blocks):
             half = block.keys.shape[1]
@@ -359,10 +362,10 @@ class TileOps(ops.Ops):
 
             put(open_blocks, first, WRITE_GLOBAL_OPEN, block.keys)
             put(open_blocks, first, WRITE_GLOBAL_OPEN, block.values, half)
-            put(kv, first * sealed, WRITE_GLOBAL, block.codes.reshape((P, 2 * half)))
+            put(kv, first * sealed, WRITE_GLOBAL, copied(block.codes.reshape((P, 2 * half)), FP8))
             over_v_scale = sbuf(P, 1)
             nisa.reciprocal(dst=over_v_scale, data=block.v_scale)
-            for plane, tile in enumerate((block.k_scale, block.ln_v_scale, over_v_scale)):
+            for plane, tile in enumerate((copied(block.k_scale), copied(block.ln_v_scale), over_v_scale)):
                 put(scales, (first * 3 + plane * self.slots) * sealed, "scale", tile)
 
     # Attention. A block of the run sees the cached blocks of its prompt, then those before it in the run and

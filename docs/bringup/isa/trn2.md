@@ -686,6 +686,9 @@ Write these down before code. They are what reviewers and the next agent check.
   than 1 us before that write.
   - Cure: no `dge_mode.none` for a copy out of SBUF, as what follows one on the listed queue waits for each. A transpose
     within SBUF has no other queue: give each a tile of its own (`neuron_ops.turned`).
+* **What takes the place of a tile waits for its last reader, and not always for an indexed write to HBM before that**
+  [plow measured]. One of 188 such writes whose tile an engine read again was not waited for, and none of 566 whose tile
+  nobody did. Cure: write from a copy.
 
 **Runtime addressing**
 * Treat a runtime offset as **not bounds-checked**. The scalar page says `scalar_offset` reads other
