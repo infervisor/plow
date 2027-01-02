@@ -120,8 +120,10 @@ single-request row:
   one-row decode is another program, and prompts that share a prefill run round differently. To be measured again with the
   BF16 prefill.
 - A run holds up decoding for its whole length, which is the 47.8 ms between tokens.
-- Requests with a temperature above zero, or with none where the checkpoint's default is above zero, get a 400: the packet has
-  no sampling yet. Nothing is reused between requests.
+- This packet only returns the most likely token: a request with a temperature above zero, or with none where the checkpoint's
+  default is above zero, gets a 400. A packet whose heads sample (`docs/bringup/isa/trn2.md`) was checked over HTTP: 2,400 draws
+  at temperature 0.5 follow the squared frequencies of 2,400 at 1.0, `top_k` 1 equals temperature 0, `top_k` and `top_p` are
+  never crossed, and a seeded request repeats. The head costs 0.07 to 0.09 ms per step. Nothing is reused between requests.
 
 ### How full plowrt keeps the chip
 
@@ -215,8 +217,8 @@ tokens each, 2,048-position cache, one chip:
 - When prompts come and go around a single one, a queued step changes rung one step later than a waited one, and the two rungs
   round differently. Replayed step by step the tokens are equal.
 
-These are the `f2` kernels. The faster ones of the first tables are not in plowc yet, and there is no prefill and only greedy
-sampling.
+These are the `f2` kernels. The faster ones of the first tables are not in plowc yet, and there is no prefill. Later
+packets also sample.
 
 ### vLLM-Neuron, for reference
 
