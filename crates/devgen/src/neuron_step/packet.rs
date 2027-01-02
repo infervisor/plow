@@ -115,6 +115,7 @@ fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
             return (weights.into_iter().chain(with).collect(), vec![]);
         }
         Op::NextToken { .. } => (vec!["draw"], vec!["token"]),
+        Op::KeepHidden { .. } => (vec![], vec!["final"]),
         Op::SealSliding { .. } => (
             vec!["sliding_open", "seal_row"],
             vec!["sliding_kv", "sliding_k_scale"],
@@ -349,7 +350,7 @@ impl Builder<'_> {
                 Some(used(&tensor, Fp32, &[n, 4], Share::Core, kind))
             }
             "hidden" => Some(scratch(Fp32, &[PARTITIONS, chip.shape.hidden, n])),
-            "normed" => Some(scratch(Bf16, &[PARTITIONS, chip.shape.hidden, n])),
+            "normed" | "final" => Some(scratch(Bf16, &[PARTITIONS, chip.shape.hidden, n])),
             "needed" => Some(scratch(Fp32, &[PARTITIONS, 1])),
             _ => match name.strip_prefix(FROM) {
                 Some(cache) => spec.from.and_then(|from| self.cache(cache, from)),

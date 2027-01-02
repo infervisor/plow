@@ -287,6 +287,10 @@ pub enum Op {
         counted: bool,
         nan: u32,
     },
+    /// Store `x` in `final` for a test that scores it. Changes nothing else.
+    KeepHidden {
+        x: String,
+    },
     /// Quantize a sequence's full open block of keys and zero the scale of the block the ring opens next.
     SealSliding {
         slot: u32,

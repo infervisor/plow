@@ -444,6 +444,9 @@ class Step:
             ops.nisa.dma_copy(dst=sampled[rows:], src=most)
         self.returned.append(sampled)
 
+    def keep_hidden(self, op):
+        ops.nisa.dma_copy(dst=self.mem["final"], src=self.value(op["x"]))
+
     def seal_sliding(self, op):
         open_row, _, kv, scale, after = self.registers("seal_row", range(5))
         self.ops.seal_sliding(op["slot"], (open_row, kv, scale, after), self.mem["sliding_open"],

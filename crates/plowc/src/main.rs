@@ -168,6 +168,11 @@ struct Cli {
     #[arg(long)]
     neuron_python: Option<PathBuf>,
 
+    /// Trainium devblob only: the decode steps also store each row's final hidden state, for a test that
+    /// scores the packet's logits.
+    #[arg(long)]
+    neuron_keep_hidden: bool,
+
     /// devblob only: target executor (SM/CU) count. 0 = use the `--gpu`
     /// spec's `sm_count`.
     #[arg(long, default_value_t = 0)]
@@ -1249,6 +1254,7 @@ fn run_neuron_step(
             out: out.unwrap_or_else(|| PathBuf::from("plow-out").join(slug)),
             batch: &cli.batch,
             context: cli.max_ctx,
+            keep_hidden: cli.neuron_keep_hidden,
             rewrite: cli.emit_cfg.emit_rewrite,
             neuron_python: cli.neuron_python.as_deref().filter(|_| compile),
         },

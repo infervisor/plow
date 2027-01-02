@@ -52,6 +52,8 @@ pub struct StepSpec {
     pub rows: Vec<u32>,
     /// Positions a global layer holds per row.
     pub context: u32,
+    /// A decode also stores every row's final hidden state, normed, in the scratch tensors `final.*`.
+    pub keep_hidden: bool,
 }
 
 /// The slots a core has for listed experts, in three groups: those a batch usually fills, then up to those
@@ -754,7 +756,15 @@ pub fn lower(
         let step = |experts: Experts| -> Result<Step, String> {
             let stages = |cuts: &[u32]| decode(sites, &cfg, chip, experts, &layers, &head, cuts);
             let whole = stages(&[])?.concat();
-            let stages = stages(&cuts(chip, &whole))?;
+            let mut stages = stages(&cuts(chip, &whole))?;
+            if let Some(last) = stages.last_mut().filter(|_| spec.keep_hidden) {
+                let x = "normed".into();
+                last.push(StepOp {
+                    layer: None,
+                    fused: vec![],
+                    op: Op::KeepHidden { x },
+                });
+            }
             Ok(Step { experts, stages })
         };
         let experts = match chip.rows {

@@ -55,6 +55,7 @@ fn spec(rows: &[u32], context: u32) -> StepSpec {
     StepSpec {
         rows: rows.into(),
         context,
+        keep_hidden: false,
     }
 }
 
@@ -628,6 +629,24 @@ fn cache_rows_follow_the_cache_rules() {
         assert_eq!(row, arg.shape[0], "{name}");
     }
     assert_eq!(tables::rank(&many, 6)[..3], [128, 64, 16]);
+}
+
+#[test]
+fn a_step_that_keeps_its_hidden_state_is_the_same_otherwise() {
+    let lower = |keep_hidden| {
+        let spec = StepSpec {
+            keep_hidden,
+            ..spec(&[32], 2048)
+        };
+        lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec).unwrap()
+    };
+    let (plain, mut kept) = (lower(false), lower(true));
+    let last = ["decode_listed_r32_c2048_1", "decode_r32_c2048_1"];
+    for p in kept.plans.iter_mut().filter(|p| last.contains(&&*p.name)) {
+        assert_eq!(name(&p.ops.pop().unwrap().op), "keep_hidden");
+        assert_eq!(p.args.pop().unwrap().name, "final");
+    }
+    assert!(plain.plans == kept.plans);
 }
 
 #[test]
