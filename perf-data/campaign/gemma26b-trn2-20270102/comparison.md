@@ -48,8 +48,7 @@ Limits of these tables:
 ### Prefill
 
 A whole-model prototype packet, 32 slots, 16,384-position cache, 512 tokens per run as 4 tiles of 128 that may belong to
-different prompts. It is the packet of plowc's decode programs plus a prefill program, run by a host script: plowrt cannot load
-the prefill yet.
+different prompts. It is the packet of plowc's decode programs plus a prefill program that plowc does not emit yet.
 
 | Tokens per run | H100 ms | Trainium2 ms |
 |---|---|---|
@@ -67,6 +66,28 @@ the prefill yet.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
   overflows to NaN. This packet had no such write in the same 56 passes.
+
+### Through plowrt serve
+
+`plowrt serve` on one chip, HTTP, streamed chat requests, greedy, the checkpoint's own template. 32 slots, 16,384-position
+caches, the `f2` decode kernels and the prefill packet above. Times at the client, on the same host; 4 requests per
+single-request row:
+
+| Case | Prompt tokens | First token ms, p50 / max | Between tokens ms, p50 / p90 |
+|---|---|---|---|
+| 1 request at a time | 950 | 94 / 94 | 4.0 / 5.5 |
+| 1 request at a time | 5,950 | 537 / 538 | 3.9 / 5.5 |
+| 1 request at a time | 11,950 | 1,069 / 1,070 | 3.8 / 6.0 |
+| 1 request, 200 tokens | 22 | 49 | 3.8 / 4.0 |
+| 32 at once, 200 tokens each | 23 to 24 | 309 / 570 | 20.8 / 24.7 |
+| 8 at once | 5,950 | 2,733 / 4,347 | 6.7 / 47.8 |
+
+- A fact placed in the middle of the text was answered right in 20 of 20 long prompts.
+- First-token time is the number of 512-token runs times 44.8 ms. The H100 takes 76.2 ms for 4,096 tokens in one run, 18.6 us
+  per token against 87.5 here, so the gap at long prompts is 4.7x and not the 2.3x of a 512-token run.
+- A run holds up decoding for its whole length, which is the 47.8 ms between tokens.
+- Requests with a temperature above zero, or with none where the checkpoint's default is above zero, get a 400: the packet has
+  no sampling yet. Nothing is reused between requests.
 
 ## Whole model on one chip
 
