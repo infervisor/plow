@@ -332,7 +332,11 @@ The same with a prompt of 119 to 212 tokens every 120 ms:
 - One stage at a time is the setting for a packet with wide runs. Rule set before: 1 if it is more than 15 ms better than 2 for the short
   prompts' p90. With runs up to 512 rows alone it makes long prompts 43% slower, so plowrt's default stays 0.
 - Tokens and cache bytes with 1 and 2 stages at a time are those of whole runs (`neuron_decode --split`).
-- Without the 2,048-row form 36 of 36 answers equal today's packet, with it 28. The others part after 35 characters or more.
+- Without the 2,048-row form 36 of 36 answers equal today's packet, with it 28. At the token where the other eight part, FP32 prefers
+  today's token in three and the wide run's in five. Only one answer differs in content, and there FP32 gives the wide run's word 0.75 and
+  today's 0.15.
+- Without a longer queue plowrt refuses requests (429) from 64 at a time on, at 1,024 and at 4,096 tokens in: twice its 32 slots. At 56 at a
+  time and 4,096 tokens none is refused, but the first token takes 19 to 20 s at p50 with runs up to 512 rows.
 - Prompts alone from 24 clients for five minutes: a chip slows down after about three minutes, by 1.3. With decode between, by at most 1.05.
 
 ### Conversations, before prefix reuse
