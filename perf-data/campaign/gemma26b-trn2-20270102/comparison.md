@@ -89,6 +89,12 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   Generated tokens come from a build of the 32-row decode that also returns its last hidden state; the head is computed on the
   host. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
   of 38 other texts (0.34% of all row and expert pairs).
+- **Not safe to serve yet: text that repeats itself can stop the chip, or give wrong results silently.** Each expert rank has a
+  fixed number of places for rows. Nothing keeps a row beyond them out of the next rank's places, and then two rows share one:
+  the load that follows reads a wrong row, or runs out of bounds and ends with `NRT_EXEC_OOB`. Shown on a chip in both builds: 17
+  rows for 16 places in layer 1 under a conversation load (FP8), and 173 for 128 in layer 3 with one prompt that repeats 2 tokens
+  (BF16). Ordinary text did not come near: at most 21 of 32 places in 4,500 runs of random prompts. A build that refuses such
+  rows and reports them to the host is in work.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
