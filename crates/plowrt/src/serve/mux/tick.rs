@@ -68,9 +68,10 @@ pub(super) fn run_one_tick(
     obs.pd_import_work = false;
     let model_metrics = state.model_metrics(slug);
     let bucket = key.and_then(|k| bundle.bucket(k));
-    for slot in slots.iter_mut() {
-        if slot.as_ref().is_some_and(|s| s.parked_at.is_some()) {
-            flush_parked(slot, &arena);
+    let mut left = smallvec::SmallVec::<[usize; 8]>::new();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if slot.as_ref().is_some_and(|s| s.parked_at.is_some()) && flush_parked(slot, &arena) {
+            left.push(i);
         }
     }
     let mut tokens_this_tick = 0usize;
@@ -1388,6 +1389,8 @@ pub(super) fn run_one_tick(
             e.bind_engine_thread();
             let stop = Arc::clone(e.stop_ids());
             let b = e.batch();
+            // CUDA retires every free slot after its tick; here only who frees one says so.
+            left.iter().filter(|&&i| i < b).for_each(|&i| e.release(i));
             let mut pd_exports = if slots.iter().flatten().any(|s| s.export.is_some()) {
                 slots
                     .iter()

@@ -4896,3 +4896,102 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
         128
     ));
 }
+
+/// Whole ticks on a slot engine that has one step queued ahead.
+#[cfg(feature = "cpu")]
+mod queued_ahead {
+    use super::*;
+    use crate::serve::cpu_serve::tests::queue;
+
+    const SLUG: &str = "queue";
+
+    fn state() -> AppState {
+        let backend: Arc<dyn crate::device::Backend> =
+            Arc::new(crate::device::cpu::CpuBackend::new(1));
+        let execset = Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
+        let state = AppState::new(crate::orch::Registry::new(), execset);
+        let engine = crate::serve::engine::ServeEngine::Cpu(queue().0);
+        state.install_gpu_engine(SLUG.into(), engine);
+        state
+    }
+
+    fn bundle() -> &'static ModelBundle {
+        static BUNDLE: std::sync::OnceLock<ModelBundle> = std::sync::OnceLock::new();
+        BUNDLE.get_or_init(|| prefill_test_bundle("queued-ahead"))
+    }
+
+    fn tick(state: &AppState, slots: &mut Vec<Option<Slot>>) -> Option<crate::DeviceErrorInfo> {
+        #[cfg(feature = "cuda")]
+        let cut = QuantumCut { turn: None };
+        #[cfg(not(feature = "cuda"))]
+        let cut = QuantumCut;
+        let out = run_one_tick(
+            state,
+            SLUG,
+            bundle(),
+            None,
+            0,
+            std::mem::take(slots),
+            None,
+            RunObserver::new(false, 64),
+            None,
+            0..0,
+            1,
+            false,
+            false,
+            cut,
+            std::time::Duration::from_secs(1),
+            crate::serve::policy::PolicyState::new(crate::serve::policy::Objective::Latency),
+        );
+        *slots = out.0;
+        out.5
+    }
+
+    fn request(rows: usize, tokens: usize) -> (Option<Slot>, crate::serve::stream::ChunkReceiver) {
+        let (mut slot, rx) = prefill_test_slot();
+        let s = slot.as_mut().unwrap();
+        (s.prompt_ids, s.pf_pos, s.raw_tokens) = (vec![1; rows], 0, true);
+        (s.gen.max_tokens, s.gen.params.temperature) = (tokens, 0.0);
+        (slot, rx)
+    }
+
+    /// The tokens of a request in slot 0.
+    fn answer(state: &AppState, slots: &mut Vec<Option<Slot>>, rows: usize) -> Vec<u32> {
+        let (slot, mut rx) = request(rows, 4);
+        slots[0] = slot;
+        let mut ids = Vec::new();
+        for _ in 0..20 {
+            assert!(tick(state, slots).is_none());
+            while let Ok(chunk) = rx.try_recv() {
+                match chunk {
+                    StreamChunk::Token { id, .. } => ids.push(id),
+                    StreamChunk::Done { .. } => return ids,
+                    StreamChunk::Err(e) => panic!("{e}"),
+                }
+            }
+        }
+        panic!("no end after {ids:?}")
+    }
+
+    fn empty() -> Vec<Option<Slot>> {
+        (0..4).map(|_| None).collect()
+    }
+
+    /// A client stops reading and leaves while a step is queued for it. Whatever the length of the next
+    /// prompt in its slot, that step is not its answer.
+    #[test]
+    fn a_parked_client_that_leaves_frees_its_slot_on_the_engine() {
+        for rows in 1..16 {
+            let alone = answer(&state(), &mut empty(), rows);
+            let (state, mut slots) = (state(), empty());
+            let (slot, rx) = request(6, 30);
+            slots[0] = slot;
+            (0..6).for_each(|_| assert!(tick(&state, &mut slots).is_none()));
+            slots[0].as_mut().unwrap().parked_at = Some(Instant::now());
+            drop(rx);
+            tick(&state, &mut slots);
+            assert!(slots[0].is_none());
+            assert_eq!(answer(&state, &mut slots, rows), alone, "{rows} rows");
+        }
+    }
+}

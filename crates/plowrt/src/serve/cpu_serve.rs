@@ -1309,7 +1309,7 @@ impl SeqEngine for CpuServe {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn shares(waiting: &[(usize, u32, u64)], cap: u32) -> Vec<u32> {
@@ -1567,7 +1567,7 @@ mod tests {
         }
     }
 
-    fn queue() -> (CpuServe, Arc<std::sync::Mutex<String>>) {
+    pub(crate) fn queue() -> (CpuServe, Arc<std::sync::Mutex<String>>) {
         let engine = Queue::default();
         let log = engine.log.clone();
         let serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
