@@ -57,6 +57,9 @@ pub enum Kind {
     NextToken,
     /// Token ids a run sampled, one per row, for the host. From [`NAN_ID`] on: the row's values were NaN.
     Sampled,
+    /// UINT32 `[rows]` of a prefill run, for the host: how often a row of each tile found no place on one of
+    /// its experts. Such a tile is wrong, and only it. A tile that has a run to itself always finds room.
+    Dropped,
     /// Written by the host before a run, from the position and the slot of each of its rows, so the
     /// runtime needs no rope, mask or cache address rule.
     ByPosition(Table),
@@ -178,6 +181,7 @@ impl Kind {
             | Kind::Scratch
             | Kind::NextToken
             | Kind::Sampled
+            | Kind::Dropped
             | Kind::Tokens
             | Kind::Draw { .. }
             | Kind::TilePairs { .. } => None,
@@ -191,7 +195,7 @@ impl Kind {
 
     /// Each run has its own content, which the host writes before it or reads after it.
     pub fn is_per_run(&self) -> bool {
-        self.is_host_written() || matches!(self, Kind::Sampled)
+        self.is_host_written() || matches!(self, Kind::Sampled | Kind::Dropped)
     }
 
     pub fn is_host_written(&self) -> bool {
@@ -469,7 +473,9 @@ impl NeuronPacket {
     /// What the host writes before the run and reads after it.
     fn check_host_io(&self, p: &Program, core: usize) -> Result<(), String> {
         let mut sampled = 0;
-        for b in p.stages.iter().flat_map(|s| &s.cores[core]) {
+        let last = p.stages.len().saturating_sub(1);
+        let stages = p.stages.iter().enumerate();
+        for (stage, b) in stages.flat_map(|(i, s)| s.cores[core].iter().map(move |b| (i, b))) {
             let t = self.tensor(b)?;
             let values = match (&t.kind, p.role) {
                 (Kind::ByPosition(table), _) => {
@@ -488,6 +494,11 @@ impl NeuronPacket {
                 (Kind::Sampled, _) => {
                     sampled += u32::from(b.io == Io::Out);
                     p.rows + u32::from(p.limit.is_some())
+                }
+                (Kind::Dropped, Role::Prefill { .. }) if stage < last => p.rows,
+                (Kind::Dropped, _) => {
+                    let why = "must come from a stage that every prefill run has";
+                    return Err(format!("{} {why}", t.name));
                 }
                 (Kind::NextToken, Role::Move { from, to }) => {
                     let source = b.io == Io::In && !b.arg.ends_with(IN_PLACE);
@@ -1045,6 +1056,28 @@ mod tests {
             });
         };
         assert!(refused(only_decode).contains("does not sample like the others"));
+        // A stage that only counts, before the one that samples.
+        let count = |p: &mut NeuronPacket, stage: usize| {
+            let mut counts = p.programs[1].stages[0].clone();
+            let dropped = bind("dropped", Io::Out, p.tensors.len() as u32, 0, 8);
+            counts.cores.iter_mut().for_each(|c| c.truncate(1));
+            p.programs[1].stages.insert(0, counts);
+            p.programs[1].stages[stage].cores[0].push(dropped);
+            p.tensors.push(PlacedTensor {
+                dtype: Dtype::Uint32,
+                shape: vec![2],
+                ..tensor("dropped", 0, Kind::Dropped)
+            });
+        };
+        let mut p = packet();
+        prefill(&mut p);
+        count(&mut p, 0);
+        p.check(&NEURONCORE_V3).unwrap();
+        let mut p = packet();
+        prefill(&mut p);
+        count(&mut p, 1);
+        let e = p.check(&NEURONCORE_V3).unwrap_err();
+        assert!(e.contains("every prefill run has"), "{e}");
         assert!(refused(|p| p.programs[1].role = Role::Decode).contains("does not fit"));
         assert!(refused(|p| p.programs[1].stages[0].cores[2][2].io = Io::In).contains("in place"));
     }

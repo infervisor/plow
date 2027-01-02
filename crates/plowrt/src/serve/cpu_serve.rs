@@ -33,6 +33,15 @@ pub enum SlotStep {
 /// one batched decode step on the narrowest rung. The CPU worker-pool and Metal engines load through
 /// [`CpuModel`]; the Trainium engine keeps its state on the device. One serve engine and one mux
 /// tick body cover them.
+/// What came of a queued prompt.
+#[derive(Debug, PartialEq)]
+pub enum First {
+    Token(u32),
+    /// These blocks of it were computed wrongly, for want of room in the runs they shared. The prompt has to
+    /// start over, with each of them in a run of its own.
+    Dropped(Vec<u32>),
+}
+
 pub trait SlotEngine: Send {
     fn prefill_buckets(&self) -> Vec<(usize, u32)>;
     /// The rows of a prompt that a prefill takes together: a chunk starts at a multiple of it, ends at one
@@ -91,7 +100,7 @@ pub trait SlotEngine: Send {
     /// With a [`Self::lookahead`] a prefill is only queued too, and its tokens are left out of
     /// what it returns. This waits for them: the first token of each prompt that ended since the last
     /// call. A step queued before it may feed them already, as the token of the step before.
-    fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
+    fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
         Ok(Vec::new())
     }
     /// Row `row` of the last program's softcapped logits as f32; `false` = not available.
@@ -228,6 +237,8 @@ pub struct CpuServe {
     unread: Vec<usize>,
     /// For the token after a prompt's first, by slot.
     second_draw: Vec<Draw>,
+    /// By slot, the blocks of its prompt that may not share a run: [`First::Dropped`].
+    lone: Vec<Vec<u32>>,
     /// Counts each slot's sequences, so a queued step's token cannot reach the slot's next one.
     sequence: Vec<u64>,
 }
@@ -334,6 +345,7 @@ impl CpuServe {
             queued: VecDeque::new(),
             unread: Vec::new(),
             second_draw: vec![Draw::GREEDY; batch],
+            lone: vec![Vec::new(); batch],
             sequence: vec![0; batch],
         })
     }
@@ -422,7 +434,11 @@ impl CpuServe {
                 "this packet has no prefill program: it cannot take a prompt".into(),
             ));
         }
-        let ch = next_chunk(&self.buckets, n, self.pf_pos[slot], cap.max(1));
+        let mut ch = next_chunk(&self.buckets, n, self.pf_pos[slot], cap.max(1));
+        if let Some(block) = self.block {
+            let blocks = self.before_lone(slot, block).max(1);
+            ch.clen = ch.clen.min(blocks.saturating_mul(block));
+        }
         if let Err(e) = self.eng.prefill_slot_chunk(slot, prompt, ch) {
             self.pf_pos[slot] = 0;
             return Err(e);
@@ -444,6 +460,30 @@ impl CpuServe {
     fn admit_unread(&mut self, slot: usize, prompt: &[u32]) {
         self.admit_prefilled(slot, prompt, 0);
         self.unread.push(slot);
+    }
+
+    /// Prefill `slot` again from the start, with `blocks` in runs of their own. What a queued step
+    /// samples for it is dropped.
+    fn start_over(&mut self, slot: usize, blocks: Vec<u32>) -> Result<()> {
+        if let Some(block) = blocks.iter().find(|b| self.lone[slot].contains(b)) {
+            return Err(RuntimeError::Device(format!(
+                "block {block} of the prompt dropped rows in a run of its own"
+            )));
+        }
+        self.lone[slot].extend(blocks);
+        self.sequence[slot] += 1;
+        self.live[slot] = false;
+        self.pend[slot] = self.pos[slot];
+        (self.pos[slot], self.pf_pos[slot]) = (0, 0);
+        self.resumed[slot] = 0;
+        Ok(())
+    }
+
+    /// How many blocks of `slot` come before the next one that may not share a run.
+    fn before_lone(&self, slot: usize, block: u32) -> u32 {
+        let next = self.pf_pos[slot] / block;
+        let ahead = self.lone[slot].iter().filter_map(|b| b.checked_sub(next));
+        ahead.min().unwrap_or(u32::MAX)
     }
 
     /// Embed `id` at the slot's position and return the greedy next token
@@ -630,6 +670,7 @@ impl CpuServe {
             };
             self.live[slot] = false;
             self.unread.retain(|&s| s != slot);
+            self.lone[slot].clear();
             self.sequence[slot] += 1;
             self.pos[slot] = 0;
             self.pf_pos[slot] = 0;
@@ -645,10 +686,23 @@ impl CpuServe {
             true => 0,
             false => self.pend[s].saturating_sub(self.pf_pos[s]),
         };
-        let before = (0..self.batch).filter(|&s| self.pend_seq[s] < self.pend_seq[slot]);
-        let taken: u32 = before.map(|s| left(s).div_ceil(block)).sum();
-        let room = (widest / block).checked_sub(taken)?;
-        Some(left(slot).min(room * block)).filter(|&rows| rows > 0)
+        let run = widest / block;
+        // Blocks it takes, and the room it leaves.
+        let take = |room: u32, s: usize| match (left(s).div_ceil(block), self.before_lone(s, block))
+        {
+            (0, _) => (0, room),
+            (_, 0) if room == run => (1, 0),
+            (_, 0) => (0, room),
+            (blocks, together) => {
+                let blocks = blocks.min(together).min(room);
+                (blocks, room - blocks)
+            }
+        };
+        let earlier = |s: &usize| left(*s) > 0 && self.pend_seq[*s] < self.pend_seq[slot];
+        let mut before: Vec<_> = (0..self.batch).filter(earlier).collect();
+        before.sort_unstable_by_key(|&s| self.pend_seq[s]);
+        let room = before.into_iter().fold(run, |room, s| take(room, s).1);
+        Some(left(slot).min(take(room, slot).0 * block)).filter(|&rows| rows > 0)
     }
 
     /// Rows `[0, n)` of `slot` that hold its `hist`, that a prefill wrote, and that no ring has
@@ -806,15 +860,26 @@ impl SeqEngine for CpuServe {
         self.second_draw[slot] = draws[1];
     }
 
-    fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
+    fn first_tokens(&mut self) -> Result<Vec<(usize, Result<u32>)>> {
         let unread = std::mem::take(&mut self.unread);
         if unread.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tokens = self.eng.first_tokens()?;
-        tokens.retain(|(slot, _)| unread.contains(slot));
-        for &(slot, token) in &tokens {
-            self.next_id[slot] = token;
+        let mut tokens = Vec::with_capacity(unread.len());
+        for (slot, first) in self.eng.first_tokens()? {
+            if !unread.contains(&slot) {
+                continue;
+            }
+            match first {
+                First::Token(token) => {
+                    self.next_id[slot] = token;
+                    tokens.push((slot, Ok(token)));
+                }
+                First::Dropped(blocks) => {
+                    let again = self.start_over(slot, blocks);
+                    tokens.extend(again.err().map(|e| (slot, Err(e))));
+                }
+            }
         }
         Ok(tokens)
     }
@@ -1226,6 +1291,24 @@ mod tests {
         block: Option<u32>,
         /// Prompts that ended and were not asked for.
         ended: Vec<usize>,
+        /// Slots and blocks that drop rows in a run that holds other blocks too, or in any.
+        crowded: Vec<(usize, u32)>,
+        broken: Vec<(usize, u32)>,
+        dropped: Vec<(usize, u32)>,
+    }
+
+    impl Queue {
+        fn run_blocks(&mut self, members: &[PackMember<'_>], block: u32) {
+            let tiles = members.iter().flat_map(|m| {
+                let first = m.c0 / block;
+                (first..first + (m.rows.len() as u32).div_ceil(block)).map(|b| (m.slot, b))
+            });
+            let tiles: Vec<_> = tiles.collect();
+            let shared = tiles.len() > 1;
+            let drops =
+                |t: &&(usize, u32)| self.broken.contains(t) || shared && self.crowded.contains(t);
+            self.dropped.extend(tiles.iter().filter(drops));
+        }
     }
 
     /// The token every prompt ends with.
@@ -1279,6 +1362,8 @@ mod tests {
                 self.next[m.slot] = FIRST;
                 self.ended.push(m.slot);
             }
+            drop(log);
+            self.run_blocks(members, self.block.unwrap());
             Ok(Vec::new())
         }
         fn prefill_slot(&mut self, _: usize, _: &[u32]) -> Result<u32> {
@@ -1295,9 +1380,22 @@ mod tests {
         fn last_token(&self) -> Result<u32> {
             unreachable!("its prefills are queued")
         }
-        fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
+        fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
             self.log.lock().unwrap().push('f');
-            Ok(self.ended.drain(..).map(|slot| (slot, FIRST)).collect())
+            let mut firsts = Vec::new();
+            for slot in std::mem::take(&mut self.ended) {
+                let of = |t: &&(usize, u32)| t.0 == slot;
+                let blocks: Vec<_> = self.dropped.iter().filter(of).map(|t| t.1).collect();
+                self.dropped.retain(|t| t.0 != slot);
+                firsts.push((
+                    slot,
+                    match blocks.is_empty() {
+                        true => First::Token(FIRST),
+                        false => First::Dropped(blocks),
+                    },
+                ));
+            }
+            Ok(firsts)
         }
         fn decode_step_batched_at(
             &mut self,
@@ -1380,20 +1478,112 @@ mod tests {
             let run: Vec<_> = run.iter().map(|p| (p.0, &p.1[..])).collect();
             serve.advance_packed_prefill(&run).unwrap();
             assert!(serve.take_packed_tokens().is_empty());
-            done.push(serve.first_tokens().unwrap());
+            done.push(tokens(&mut serve));
         }
         assert_eq!(*log.lock().unwrap(), "2:0+40. 0:0+16 f0:16+4. 1:0+16. f");
         assert_eq!(done, [vec![(2, FIRST)], vec![(0, FIRST), (1, FIRST)]]);
         assert!((0..4).all(|slot| serve.packable_prefill_span(slot, 64).is_none()));
     }
 
+    fn tokens(serve: &mut CpuServe) -> Vec<(usize, u32)> {
+        let firsts = serve.first_tokens().unwrap();
+        firsts.into_iter().map(|(s, t)| (s, t.unwrap())).collect()
+    }
+
     /// The first token of a prompt of `len` tokens.
     fn first(serve: &mut CpuServe, slot: usize, len: usize) -> u32 {
         assert_eq!(serve.prefill_chunk(slot, &vec![1; len], 64).unwrap(), None);
-        let firsts = serve.first_tokens().unwrap();
+        let firsts = tokens(serve);
         assert_eq!(firsts.len(), 1);
         assert_eq!(firsts[0].0, slot);
         firsts[0].1
+    }
+
+    /// Queue one run with what fits of `prompts`.
+    fn run(serve: &mut CpuServe, prompts: &[(usize, Vec<u32>)]) {
+        let fits = |p: &&(usize, Vec<u32>)| serve.packable_prefill_span(p.0, 64).is_some();
+        let members: Vec<_> = prompts.iter().filter(fits).collect();
+        let members: Vec<_> = members.iter().map(|p| (p.0, &p.1[..])).collect();
+        serve.advance_packed_prefill(&members).unwrap();
+    }
+
+    fn crowd(
+        engine: Queue,
+        prompts: &[(usize, Vec<u32>)],
+    ) -> (CpuServe, Arc<std::sync::Mutex<String>>) {
+        let log = engine.log.clone();
+        let mut serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+        for (slot, prompt) in prompts {
+            serve
+                .prepare_packed_prefill_slot(*slot, prompt, 64)
+                .unwrap();
+        }
+        (serve, log)
+    }
+
+    #[test]
+    fn a_prompt_that_dropped_rows_starts_over_and_those_blocks_run_alone() {
+        let engine = Queue {
+            block: Some(16),
+            crowded: vec![(0, 1)],
+            ..Queue::default()
+        };
+        let prompts = [(3, 8), (0, 40), (1, 20)].map(|(slot, n)| (slot, vec![1; n]));
+        let (mut serve, log) = crowd(engine, &prompts[..1]);
+        run(&mut serve, &prompts[..1]);
+        let mut ids = [vec![], vec![], vec![], vec![]];
+        ids[3].push(tokens(&mut serve)[0].1);
+        for turn in 0..8 {
+            if turn == 1 {
+                for (slot, prompt) in &prompts[1..] {
+                    serve
+                        .prepare_packed_prefill_slot(*slot, prompt, 64)
+                        .unwrap();
+                }
+            }
+            if serve.packable_prefill_span(0, 64).is_some() {
+                run(&mut serve, &prompts[1..]);
+            }
+            let live = (0..4).filter(|&s| !ids[s].is_empty());
+            let feeds: Vec<_> = live
+                .map(|s| ahead(&serve, s, *ids[s].last().unwrap(), true))
+                .collect();
+            for (slot, id) in serve.step_batch_ahead(&feeds).unwrap() {
+                ids[slot].push(id);
+            }
+            for (slot, id) in tokens(&mut serve) {
+                ids[slot].push(id);
+            }
+        }
+        // The step queued after the first `0:0+40.` has fed slot 0 a token that came of wrong rows.
+        assert_eq!(
+            *log.lock().unwrap(),
+            "3:0+8. f++-0:0+40. 1:0+16 +-f0:0+16 1:16+4. +-f0:16+16 +-0:32+8. +-f+-+-+-"
+        );
+        for (slot, len) in [(0, 40), (1, 20), (3, 8)] {
+            let ids = &ids[slot];
+            assert_eq!((ids[0], &ids[1..]), (FIRST, &alone(len, ids.len() - 1)[..]));
+        }
+        assert_eq!(ids.map(|ids| ids.len()), [4, 6, 0, 9]);
+    }
+
+    #[test]
+    fn a_prompt_that_drops_rows_on_its_own_fails_alone() {
+        let engine = Queue {
+            block: Some(16),
+            broken: vec![(0, 0)],
+            ..Queue::default()
+        };
+        let prompts = [(0, 16), (1, 16)].map(|(slot, n)| (slot, vec![1; n]));
+        let (mut serve, _) = crowd(engine, &prompts);
+        run(&mut serve, &prompts);
+        assert_eq!(tokens(&mut serve), [(1, FIRST)]);
+        assert_eq!(serve.prefill_frontier(0), Some(0));
+        run(&mut serve, &prompts[..1]);
+        let failed = serve.first_tokens().unwrap();
+        assert!(matches!(failed[..], [(0, Err(_))]));
+        serve.release(0);
+        assert!(serve.lone[0].is_empty());
     }
 
     /// `n` tokens of a prompt of `len` tokens decoded alone.
@@ -1479,7 +1669,7 @@ mod tests {
         let got = serve.step_batch_ahead(&[feed]).unwrap();
         assert_eq!(got.len(), 1);
         ids.push(got[0].1);
-        assert_eq!(serve.first_tokens().unwrap(), [(1, FIRST)]);
+        assert_eq!(tokens(&mut serve), [(1, FIRST)]);
         assert_eq!(*log.lock().unwrap(), "pf++-p+-f");
 
         // The step queued in between has fed slot 1 already.
@@ -1505,7 +1695,7 @@ mod tests {
         assert_eq!(serve.prefill_chunk(1, &[1; 9], 64).unwrap(), None);
         let feed = ahead(&serve, 0, ids[0], true);
         ids.push(serve.step_batch_ahead(&[feed]).unwrap()[0].1);
-        assert_eq!(serve.first_tokens().unwrap(), [(1, FIRST)]);
+        assert_eq!(tokens(&mut serve), [(1, FIRST)]);
         assert_eq!(*log.lock().unwrap(), "pfp++-f");
         let mut late = vec![FIRST];
         while late.len() < 4 {

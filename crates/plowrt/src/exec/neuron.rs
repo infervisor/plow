@@ -18,7 +18,7 @@ use plow_asset::tile_program::Io;
 
 use crate::device::neuron::{Bound, Nrt, Program, Queued, Tensor};
 use crate::exec::cpu::engine::{Chunk, PackMember};
-use crate::serve::cpu_serve::SlotStep;
+use crate::serve::cpu_serve::{First, SlotStep};
 use crate::text::sample::{Draw, SamplingLimit};
 use crate::{Result, RuntimeError};
 
@@ -75,8 +75,9 @@ struct Loaded {
     pairs: Vec<usize>,
     /// The tensors that take a run's draws.
     draws: Vec<usize>,
-    /// The tensor the host reads after a run.
+    /// The tensors the host reads after a run.
     sampled: Option<usize>,
+    dropped: Option<usize>,
     /// The next-token tensors it updates.
     next_ids: Vec<usize>,
 }
@@ -237,6 +238,7 @@ impl NeuronPrograms {
                 draws: uses(|k| matches!(k, Kind::Draw { .. })),
                 // Every core samples the same ids.
                 sampled: uses(|k| matches!(k, Kind::Sampled)).first().copied(),
+                dropped: uses(|k| matches!(k, Kind::Dropped)).first().copied(),
                 next_ids: uses(|k| matches!(k, Kind::NextToken)),
             });
         }
@@ -282,7 +284,7 @@ impl NeuronPrograms {
             match t.kind {
                 Kind::State | Kind::Scratch | Kind::NextToken => self.memory[i][0].zero()?,
                 Kind::StateFrom { .. } => self.memory[i][0].write(0, &self.initial[&i])?,
-                Kind::Weight { .. } | Kind::Sampled => {}
+                Kind::Weight { .. } | Kind::Sampled | Kind::Dropped => {}
                 Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. } | Kind::Draw { .. } => {
                 }
             }
@@ -314,9 +316,8 @@ impl NeuronPrograms {
         self.launches += 1;
         let number = self.launches;
         p.running[copy].0 = number;
-        let ends = |t: &Place| matches!(t.state, TileState::FullEnd | TileState::Open);
         let stages = match p.role {
-            Role::Prefill { .. } if !rows.iter().any(ends) => p.stages.len() - 1,
+            Role::Prefill { .. } if !rows.iter().any(ends_prompt) => p.stages.len() - 1,
             _ => p.stages.len(),
         };
         for (cores, bound) in p.stages.iter().zip(&p.bound[copy]).take(stages) {
@@ -348,10 +349,28 @@ impl NeuronPrograms {
 
     /// What `run` sampled, once it is done: see [`ids_of`].
     fn sampled(&mut self, run: Launch) -> Result<(Vec<u32>, Option<u32>)> {
-        self.finish(run)?;
         let p = &self.programs[run.program];
         let t = p.sampled.expect("NeuronPacket::check found it");
-        ids_of(&self.memory[t][run.copy].read_queued()?.wait()?, p.limit)
+        let limit = p.limit;
+        ids_of(&self.read(run, t)?, limit)
+    }
+
+    /// What a prefill sampled, if it `ends` prompts, and the rows its tiles dropped, if it counts them.
+    fn prefilled(&mut self, run: Launch, ends: bool) -> Result<(Vec<u32>, Vec<u32>)> {
+        let sampled = match ends {
+            true => self.sampled(run)?.0,
+            false => Vec::new(),
+        };
+        let dropped = match self.programs[run.program].dropped {
+            Some(t) => words(&self.read(run, t)?),
+            None => Vec::new(),
+        };
+        Ok((sampled, dropped))
+    }
+
+    fn read(&mut self, run: Launch, t: usize) -> Result<Box<[u8]>> {
+        self.finish(run)?;
+        self.memory[t][run.copy].read_queued()?.wait()
     }
 }
 
@@ -419,6 +438,10 @@ impl Loaded {
     }
 }
 
+fn ends_prompt(t: &Place) -> bool {
+    matches!(t.state, TileState::FullEnd | TileState::Open)
+}
+
 /// An unused tile writes nothing, but it computes on its slot's cache, and that can change the last bits
 /// of the others. On a slot of the same run it makes no prompt depend on one outside the run.
 fn fill_up(tiles: &mut Vec<Place>, run: u32) {
@@ -438,10 +461,7 @@ fn tile_pairs(tiles: &[Place]) -> impl Iterator<Item = bool> + '_ {
 /// The ids a run put in its `Sampled` tensor, and how many experts it needed if that is more than its
 /// program has: then it has to run again. A compiler fault can turn a whole program's values into NaN.
 fn ids_of(sampled: &[u8], limit: Option<Limit>) -> Result<(Vec<u32>, Option<u32>)> {
-    let ids = sampled.chunks_exact(4);
-    let mut ids: Vec<u32> = ids
-        .map(|id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
-        .collect();
+    let mut ids = words(sampled);
     let over = limit.and_then(|limit| {
         let needed = ids.pop().expect("NeuronPacket::check sized it");
         (needed > limit.most).then_some(needed)
@@ -450,6 +470,13 @@ fn ids_of(sampled: &[u8], limit: Option<Limit>) -> Result<(Vec<u32>, Option<u32>
         Some(row) => device(format!("row {row} of a step computed NaN")),
         None => Ok((ids, over)),
     }
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    let words = bytes.chunks_exact(4);
+    words
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
 }
 
 /// Waits for every run, and reports the first that failed.
@@ -671,6 +698,13 @@ fn due_seal(sealed: &mut u32, position: u32, block: u32) -> Result<Option<u32>> 
     }
 }
 
+/// A queued prefill that ends prompts or counts dropped rows, until it is read.
+struct Prefilled {
+    run: Launch,
+    /// By row of the run.
+    tiles: Vec<(usize, Place)>,
+}
+
 /// The slots of one chip.
 pub struct NeuronEngine {
     set: NeuronPrograms,
@@ -682,10 +716,11 @@ pub struct NeuronEngine {
     slots: Vec<Slot>,
     /// Queued since the last step.
     pending: Vec<Launch>,
-    /// Prefills that end prompts, not yet read, with the row and the slot of each end.
-    ending: VecDeque<(Launch, Vec<(usize, usize)>)>,
+    prefilled: VecDeque<Prefilled>,
     /// What was read of them early, as a later prefill took the place of their result.
-    firsts: Vec<(usize, u32)>,
+    firsts: Vec<(usize, First)>,
+    /// By slot, the blocks of its prompt that dropped rows.
+    dropped: Vec<Vec<u32>>,
     /// By slot, for the first token of its prompt.
     first_draws: Vec<Draw>,
     steps: VecDeque<Step>,
@@ -770,8 +805,9 @@ impl NeuronEngine {
             prefill,
             slots: vec![Slot::EMPTY; slots as usize],
             pending: Vec::new(),
-            ending: VecDeque::new(),
+            prefilled: VecDeque::new(),
             firsts: Vec::new(),
+            dropped: vec![Vec::new(); slots as usize],
             first_draws: vec![Draw::GREEDY; slots as usize],
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
@@ -897,8 +933,8 @@ impl NeuronEngine {
             self.reruns += 1;
             self.settle(&[])?;
             // A token that a step took from a prefill is no longer on the device: the step replaced it.
-            while !self.ending.is_empty() {
-                self.read_first()?;
+            while !self.prefilled.is_empty() {
+                self.read_prefilled()?;
             }
             let exact = self.run_again(i, limit.exact as usize)?;
             ids = self.set.sampled(exact)?.0;
@@ -992,8 +1028,8 @@ impl NeuronEngine {
         tiles: &[(Place, &[u32])],
     ) -> Result<()> {
         let next = self.set.programs[p.program].turn;
-        while self.ending.front().is_some_and(|e| e.0.copy == next) {
-            self.read_first()?;
+        while self.prefilled.front().is_some_and(|p| p.run.copy == next) {
+            self.read_prefilled()?;
         }
         let mut before = Vec::new();
         for m in members {
@@ -1009,17 +1045,17 @@ impl NeuronEngine {
                 solo.guest = None;
             }
             self.truncate(m.slot, 0, &mut before)?;
-            // Nobody reads the last prompt's first token any more.
+            // Nobody reads what came of the slot's last prompt any more.
             self.firsts.retain(|f| f.0 != m.slot);
-            for (_, ended) in &mut self.ending {
-                ended.retain(|e| e.1 != m.slot);
+            self.dropped[m.slot].clear();
+            for p in &mut self.prefilled {
+                p.tiles.retain(|(_, t)| t.slot as usize != m.slot);
             }
         }
         let mut rows: Vec<_> = tiles.iter().map(|t| t.0).collect();
         fill_up(&mut rows, p.tiles);
         let tokens: Vec<_> = tiles.iter().map(|t| t.1).enumerate().collect();
-        let ends = |t: &Place| matches!(t.state, TileState::FullEnd | TileState::Open);
-        let draw = |t: &Place| match ends(t) {
+        let draw = |t: &Place| match ends_prompt(t) {
             true => self.first_draws[t.slot as usize],
             false => Draw::GREEDY,
         };
@@ -1037,25 +1073,40 @@ impl NeuronEngine {
                 },
             };
         }
-        let ended = rows.iter().enumerate().filter(|(_, t)| ends(t));
-        let ended: Vec<_> = ended.map(|(row, t)| (row, t.slot as usize)).collect();
-        if !ended.is_empty() {
-            self.ending.push_back((run, ended));
+        let counts = self.set.programs[p.program].dropped.is_some();
+        if counts || rows.iter().any(ends_prompt) {
+            let used = |(_, t): &(usize, Place)| t.state != TileState::Unused;
+            let tiles = rows.into_iter().enumerate().filter(used).collect();
+            self.prefilled.push_back(Prefilled { run, tiles });
         }
         Ok(())
     }
 
-    /// Wait for the oldest prefill that ended prompts.
-    fn read_first(&mut self) -> Result<()> {
-        let Some((run, ended)) = self.ending.pop_front() else {
+    /// Wait for the oldest of them. A prompt's first token counts only if none of its tiles dropped rows.
+    fn read_prefilled(&mut self) -> Result<()> {
+        let Some(Prefilled { run, tiles }) = self.prefilled.pop_front() else {
             return Ok(());
         };
-        let sampled = self.set.sampled(run);
-        self.failed |= sampled.is_err();
-        let (ids, _) = sampled?;
-        for (row, slot) in ended {
+        let block = self.prefill.expect("it ran").block;
+        let ends = tiles.iter().any(|(_, t)| ends_prompt(t));
+        let read = self.set.prefilled(run, ends);
+        self.failed |= read.is_err();
+        let (ids, dropped) = read?;
+        for (row, tile) in tiles {
+            let slot = tile.slot as usize;
+            if dropped.get(row).is_some_and(|&rows| rows > 0) {
+                self.dropped[slot].push(tile.first / block);
+            }
+            if !ends_prompt(&tile) {
+                continue;
+            }
             self.learn(slot, NextId::First(run.number), ids[row]);
-            self.firsts.push((slot, ids[row]));
+            let dropped = std::mem::take(&mut self.dropped[slot]);
+            let first = match dropped.is_empty() {
+                true => First::Token(ids[row]),
+                false => First::Dropped(dropped),
+            };
+            self.firsts.push((slot, first));
         }
         // No step took them over, so nobody else will ask whether they failed.
         let done = self.pending.iter().position(|r| r.number == run.number);
@@ -1239,12 +1290,15 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             self.prefill_slot_chunk(slot, prompt, Chunk { prog, c0, clen })?;
         }
         let firsts = self.first_tokens()?;
-        let first = firsts.iter().find(|f| f.0 == slot);
-        Ok(first.expect("its prompt ended").1)
+        match firsts.into_iter().find(|f| f.0 == slot) {
+            Some((_, First::Token(id))) => Ok(id),
+            _ => device("the prompt dropped rows"),
+        }
     }
-    fn first_tokens(&mut self) -> Result<Vec<(usize, u32)>> {
-        while !self.ending.is_empty() {
-            self.read_first()?;
+    fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
+        let ends = |p: &Prefilled| p.tiles.iter().any(|(_, t)| ends_prompt(t));
+        while self.prefilled.iter().any(ends) {
+            self.read_prefilled()?;
         }
         Ok(std::mem::take(&mut self.firsts))
     }

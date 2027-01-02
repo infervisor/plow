@@ -69,6 +69,8 @@ pub struct Metrics {
     pub slots_active: AtomicU64,
     /// Admissions the KV budget held back (memory, not slots).
     pub kv_budget_denials: AtomicU64,
+    /// Prompts prefilled again because a shared run had no room for all their rows.
+    pub prefill_restarts: AtomicU64,
     /// Engine slots the dispatcher can seat (set once at spawn); the DP router's load divisor.
     pub slots_capacity: AtomicU64,
     /// Admitted sequences' reserved KV rows over the KV budget, ×1000 (0 without a budget).
@@ -121,6 +123,10 @@ impl Metrics {
         );
         self.kv_budget_denials.fetch_add(
             other.kv_budget_denials.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefill_restarts.fetch_add(
+            other.prefill_restarts.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.shed_queue
@@ -292,6 +298,9 @@ impl Metrics {
              # HELP plowrt_kv_budget_denials_total Admissions held back by the KV budget (memory, not slots).\n\
              # TYPE plowrt_kv_budget_denials_total counter\n\
              plowrt_kv_budget_denials_total {}\n\
+             # HELP plowrt_prefill_restarts_total Prompts prefilled again because a shared run had no room for all their rows.\n\
+             # TYPE plowrt_prefill_restarts_total counter\n\
+             plowrt_prefill_restarts_total {}\n\
              # HELP plowrt_kv_used Admitted sequences' reserved KV rows over the KV budget; zero without a budget.\n\
              # TYPE plowrt_kv_used gauge\n\
              plowrt_kv_used {:.3}\n",
@@ -321,6 +330,7 @@ impl Metrics {
             g(&self.slots_active),
             g(&self.slots_capacity),
             g(&self.kv_budget_denials),
+            g(&self.prefill_restarts),
             g(&self.kv_used_milli) as f64 / 1000.0,
         )
     }

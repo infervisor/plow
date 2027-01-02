@@ -278,8 +278,10 @@ pub trait SeqEngine {
     /// The draws for the first token of the prompt that `slot` prefills next, and for the one after.
     fn first_draws(&mut self, _slot: usize, _draws: [crate::text::sample::Draw; 2]) {}
     /// The first tokens of the prompts whose prefill was queued since the last call, where the prefill
-    /// did not return them. Waits for them, so what is already finished should be sent out before.
-    fn first_tokens(&mut self) -> crate::Result<Vec<(usize, u32)>> {
+    /// did not return them. Waits for them, so what is already finished should be sent out before. A
+    /// prompt that is missing has to be prefilled again, from [`Self::prefill_frontier`]; one with an error
+    /// failed, and only it.
+    fn first_tokens(&mut self) -> crate::Result<Vec<(usize, crate::Result<u32>)>> {
         Ok(Vec::new())
     }
     /// The softcapped logits behind `slot`'s most recent token (host logprobs); `false` = the

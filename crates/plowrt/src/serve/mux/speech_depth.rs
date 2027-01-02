@@ -403,6 +403,7 @@ pub(super) fn seq_first_tokens(
     slots: &mut [Option<Slot>],
     arena: &Option<SharedKvState>,
     bundle: &ModelBundle,
+    metrics: &crate::obs::Metrics,
     stop: &[u32],
     tokens_this_tick: &mut usize,
     exports: &mut [Option<(Arc<crate::serve::pd::KvExport>, u32)>],
@@ -418,19 +419,29 @@ pub(super) fn seq_first_tokens(
                 if let Some(s) = slots[i].as_mut() {
                     s.first_due = false;
                 }
-                let stop = Some(stop);
-                handle_produced_token(
-                    &mut slots[i],
-                    arena,
-                    bundle,
-                    token,
-                    1,
-                    tokens_this_tick,
-                    stop,
-                );
+                match token {
+                    Ok(token) => {
+                        let (made, stop) = (&mut *tokens_this_tick, Some(stop));
+                        handle_produced_token(&mut slots[i], arena, bundle, token, 1, made, stop);
+                    }
+                    Err(err) => fail_slot(&mut slots[i], arena, err),
+                }
                 if slots[i].is_none() {
                     seq_release_slot(e, i, exports, tick_fault);
                 }
+            }
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let Some(s) = slot.as_mut().filter(|s| s.first_due) else {
+                    continue;
+                };
+                s.prefilled_to(e.prefill_frontier(i).unwrap_or(0), true);
+                crate::obs::Metrics::inc(&metrics.prefill_restarts);
+                let tokens = s.prompt_ids.len();
+                tracing::warn!(
+                    slot = i,
+                    tokens,
+                    "a shared prefill run dropped rows: the prompt starts over"
+                );
             }
         }
         Err(err) => {
