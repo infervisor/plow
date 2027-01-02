@@ -100,7 +100,8 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   Generated tokens come from a build of the 32-row decode that also returns its last hidden state; the head is computed on the
   host. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
   of 38 other texts (0.34% of all row and expert pairs).
-- **Not safe to serve yet: some prompts stop the chip, or could give wrong results silently.** Each expert rank has a fixed
+- **Prefill builds before the masked one are not safe to serve: some prompts stop the chip, or could give wrong results
+  silently.** Each expert rank has a fixed
   number of places for rows. Nothing keeps a row beyond them out of the next rank's places, and then two rows share one: the load
   that follows reads a wrong row, or runs out of bounds and ends with `NRT_EXEC_OOB`. All overflows run on a chip so far ended
   with the error; the silent case follows from the code and was not seen. Examples: 17 rows for 16 places in layer 1 under a
@@ -110,12 +111,14 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
     experts, and bring one rank to 134 rows. Sent alone the prompt is cut elsewhere and passes; packed behind a short prompt it
     failed on the first try through `plowrt`.
   - A build that refuses such rows and reports their number per tile runs all of these. Its 1,267 arrays in the three gate
-    batches equal the BF16 build's byte for byte, so the gate result above holds for it: 51.4 ms per run against 51.2. `plowrt`
-    does not read the number yet.
+    batches equal the BF16 build's byte for byte, so the gate result above holds for it: 51.4 ms per run against 51.2.
+    `plowrt` reads the number of every run, and starts a prompt with refused rows again, those tiles in runs of their own.
   - The next build leaves padding out of the routing and gives every row exactly eight experts when two tie. It passes the gate
     too: top-1 97.11%, trimmed KL 0.0867, against 97.91% and 0.0785 for the build before and 96.62% and 0.1242 for vLLM. 51.3 ms
     per run. Rows are still refused now and then, in 9 of 29,135 runs of mixed text without the mask, and 3 of 12,013 runs of
-    four tiles of one prompt with it, so the host has to repeat such prompts.
+    four tiles of one prompt with it, so the host has to repeat such prompts. With the gate's prompts packed in two other
+    orders, which only changes the rounding, 26 and 25 of 1,005 tokens are clearly wrong against 24 and 24 for the build
+    before, and 29 against 21 in the first order; vLLM has 34.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
@@ -210,6 +213,20 @@ With the BF16 prefill packet the first token takes 662 ms at p50 at 0.08 convers
 requests. The load asks for a fixed number of output tokens, so the model goes on after its end and sometimes repeats itself.
 The same conversations with the replies written down and sent again, one at a time, did not stop the chip: 168 of 168 passed.
 Alone, a prompt is always cut into runs at the same positions; packed with others it is not.
+
+**The masked BF16 prefill with `plowc`'s decode, and prompts that start over** (the package meant for serving, one chip each):
+
+| New conversations per second | Runs | Requests | Errors | First token ms, p50 | Good | Per token ms, p99 |
+|---|---|---|---|---|---|---|
+| 0.08 | 1 | 32 | 0 | 663 | 44% | 29 |
+| 0.15 | 1 | 51 | 0 | 684 | 35% | 37 |
+| 0.25 | 10 | 857 | 0 | 815 to 962 | 14 to 23% | 66 to 68 |
+
+- No run stopped and no prompt had to start over. The prompt that stopped the chip behind a short one passed 16 of 16 times.
+- Eight of the runs at 0.25 started together, with `NEURON_RT_EXEC_TIMEOUT=2`. All servers were ready after about 20 s.
+- While 6 prompts of 5,950 tokens arrive, 12 streams get a token every 69.1 / 70.0 / 70.3 ms (p50 / p90 / p95).
+- Requests fall into three groups: about 3.4 ms per token alone, 18 ms on the 32-row program, 45 to 60 ms while prompts are read.
+  In nine of the runs at 0.25, 28 to 44% were slower than 10 ms per token; in one, 68%. Not explained yet.
 
 ### How full plowrt keeps the chip
 
