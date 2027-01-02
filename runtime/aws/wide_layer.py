@@ -124,14 +124,20 @@ def stage(mem, plan, exact_norms=False):
                                  src=self.block.embedding(mem["embedding"], tokens, scale))
 
         def open_layer(self, layer):
-            """Starts the layer's weight loads. `self.weights` gives its tiles in order, `self.scale` its scales."""
+            """Starts to load the layer's weights, all but those of down, and loads the scales of all its products."""
             op = layer_ops(plan, layer)
             first, last = op["keys_values"], op["branches.mlp"]
+            self.open_weights(first, op["gated_linear"])
+            self.first_scale = first["scale"]["at"]
+            self.scale = load(mem["scales_by_row"][:, self.first_scale:last["scale"]["at"] + last["scale"]["n"]])
+
+        def open_weights(self, first, last):
+            """Starts the loads for the products `first` to `last`. `self.weights` gives their tiles in order."""
             begin, end = first["weight"]["at"], last["weight"]
             loads = -(-(end["at"] + end["outputs"] * end["inputs"] - begin) // load_tiles)
             assert begin % load_tiles == 0
             source = mem["dense_by_row"][begin // load_tiles:begin // load_tiles + loads]
-            held = [sbuf(P, load_tiles * P, dtype=FP8, name=f"weights{layer}_{i}") for i in range(buffers)]
+            held = [sbuf(P, load_tiles * P, dtype=FP8, name=f"weights{begin}_{i}") for i in range(buffers)]
 
             def start(i):
                 nisa.dma_copy(dst=held[i % buffers], src=source[i])
@@ -145,8 +151,6 @@ def stage(mem, plan, exact_norms=False):
             for i in range(buffers):
                 start(i)
             self.weights = tiles()
-            self.first_scale = first["scale"]["at"]
-            self.scale = load(mem["scales_by_row"][:, self.first_scale:last["scale"]["at"] + last["scale"]["n"]])
 
         def scale_at(self, op):
             """Where `self.scale` has the scales of the op's outputs."""
@@ -461,8 +465,8 @@ def stage(mem, plan, exact_norms=False):
                 nisa.tensor_copy(dst=scales[:, CORES * j:CORES * (j + 1)], src=view(every, (wide, CORES), at=own + j))
             yield routing, scales
 
-        def mlp(self, x, op, down, gain, between):
-            """Under its norm. `between` is called before every second product."""
+        def gated(self, x, op, between):
+            """The MLP before down. `between` is called before every second product."""
             tiles, at = op["weight"]["outputs"] // 2, self.scale_at(op)
             hidden, product = self.hidden_tiles, sbuf(P, tiles, own, dtype=BF16)
             for m in range(tiles):
@@ -480,8 +484,7 @@ def stage(mem, plan, exact_norms=False):
                         nisa.scalar_tensor_tensor(dst=product[:, m], data=result, op0=nl.multiply, operand0=scale,
                                                   op1=nl.multiply, operand1=gate)
                     at += 1
-            value, sums = self.under_norm(product, hidden, self.scale_at(down), gain)
-            return self.norms.by_row(value, self.norms.inverse(sums, hidden))
+            return product
 
         def expert_sums(self):
             """What all cores' experts add to the own rows, as one value a block `[1, 128, hidden x 128]` in HBM."""
@@ -565,7 +568,7 @@ def stage(mem, plan, exact_norms=False):
             routing, scales = next(route)
             del route
 
-            # The experts' plan, between the products of the MLP.
+            # The experts' plan, between the products of the MLP. Down comes later.
             experts = op["expert_turns"]["experts"]
 
             def plan_steps():
@@ -575,9 +578,7 @@ def stage(mem, plan, exact_norms=False):
                         self.table = load(mem["expert_table"][first:first + P])
                     yield
             steps = plan_steps()
-            norm = op["norm_pair_add"]
-            mlp = spilled(self.mlp(mlp_in, op["gated_linear"], op["branches.mlp"], of(norm["a_gain"]),
-                                   lambda: next(steps, None)))
+            product = spilled(self.gated(mlp_in, op["gated_linear"], lambda: next(steps, None)))
             del mlp_in
             for _ in steps:
                 pass
@@ -587,17 +588,24 @@ def stage(mem, plan, exact_norms=False):
                 whole.reshape((whole.shape[0] * whole.shape[1], whole.shape[2]))
                 for whole in (mem[f"experts_{way}_{experts['tensor']}"] for way in ("in", "out")))
             self.pieces.run(self.table, experts_in, experts_out, experts["at"])
-            of_next = self.constants_of(following)
+            of_next, norm, down = self.constants_of(following), op["norm_pair_add"], op["branches.mlp"]
+            summed_up = self.expert_sums()
+
+            # Down has its turn while the last of the sums are on their way.
+            self.open_weights(down, down)
+            product = load(product)
+            value, sums = self.under_norm(product, hidden, self.scale_at(down), of(norm["a_gain"]))
+            mlp = self.norms.by_row(value, self.norms.inverse(sums, hidden))
+            del product, value, sums
             if following["op"] == "layer_inputs":
                 self.open_layer(following["layer"])
-            summed_up = self.expert_sums()
 
             # Both branches, the residual, and the input of the next layer.
             branch = sbuf(P, hidden, own, dtype=BF16)
             for j, summed in enumerate(summed_up):
                 nisa.dma_copy(dst=view(branch, (own, hidden), (1, P), at=j * P),
                               src=summed[0].ap([[hidden * P, P], [P, hidden], [1, P]]))
-            self.hidden, mlp = load(residual), load(mlp)
+            self.hidden = load(residual)
             branch, sums = self.norms.taken(branch, of(norm["b_gain"]))
             norm = op["norm_residual_scale_norm"]
             self.hidden, self.normed = self.norms.out(
