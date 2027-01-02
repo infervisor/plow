@@ -100,9 +100,8 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   Generated tokens come from a build of the 32-row decode that also returns its last hidden state; the head is computed on the
   host. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
   of 38 other texts (0.34% of all row and expert pairs).
-- **Prefill builds before the masked one are not safe to serve: some prompts stop the chip, or could give wrong results
-  silently.** Each expert rank has a fixed
-  number of places for rows. Nothing keeps a row beyond them out of the next rank's places, and then two rows share one: the load
+- **The prefill packets above, which do not refuse rows, are not safe to serve: some prompts stop the chip, or could give wrong
+  results silently.** Each expert rank has a fixed number of places for rows. Nothing keeps a row beyond them out of the next rank's places, and then two rows share one: the load
   that follows reads a wrong row, or runs out of bounds and ends with `NRT_EXEC_OOB`. All overflows run on a chip so far ended
   with the error; the silent case follows from the code and was not seen. Examples: 17 rows for 16 places in layer 1 under a
   conversation load (FP8), 173 for 128 in layer 3 with a prompt that repeats 2 tokens (BF16).
