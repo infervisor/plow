@@ -251,6 +251,10 @@ with top-1 96.8%, trimmed KL 0.104 (vLLM 96.6% and 0.124), but with less room: 1
 97.4%, trimmed KL 0.087, 197 of 200 resamples. The hidden states are as far from FP32 as before, so read this as equal accuracy, not
 as better.
 
+**On hold.** After these runs, two builds of this kernel gave different closed global blocks and hidden states for prompts longer than
+one run. One of them is wrong, and the gate and the server did not show it. Read the times below, and not the accuracy, until that is
+explained.
+
 | | new expert block | q6a |
 |---|---|---|
 | First token ms, 950 / 5,950 / 11,950 tokens, one at a time | 78 / 445 / 886 | 76 / 442 / 880 |
@@ -262,6 +266,20 @@ as better.
 
 The counter of refused pairs stayed at zero in about 50,800 prefill runs with the new expert block, so at most about 1 run in 17,000
 needs a restart (95%). That count was not repeated with q6a, which decides by the same rule.
+
+**One chip at a light load.** 0.13 new conversations per second and chip for ten minutes, four chips with conversations of their own,
+each kept for itself. Package as in the table above (q6a), no prefix reuse. 1,552 requests, no error, no restart:
+
+| | chip 8 | chip 9 | chip 10 | chip 11 | all |
+|---|---|---|---|---|---|
+| Requests per second, as drawn | 0.51 | 0.68 | 0.82 | 0.94 | 0.73 |
+| First token p50 ms | 439 | 519 | 583 | 692 | 580 |
+
+- First token p90 over all: **1,561 ms**. 53% of the requests stay below 600 ms. Between tokens: 3.4 ms p50, 3.9 ms p90.
+- Half of it is waiting. From the prompt lengths (p50 5,562, p90 8,886 tokens) a request that never waits would take 414 ms at p50 and
+  671 ms at p90 [estimate: runs times 36.7 ms, plus 10]. 42% of the requests waited more than 100 ms for others.
+- So sharing the load over the chips is not enough: at p90 the prompts themselves take too long, and only prefix reuse or a faster
+  prefill changes that.
 
 ### How full plowrt keeps the chip
 
