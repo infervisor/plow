@@ -100,12 +100,18 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   Generated tokens come from a build of the 32-row decode that also returns its last hidden state; the head is computed on the
   host. The BF16 prefill is the one to serve: the FP8 one scales its experts by constants fitted to 32 prompts, which clip in 36
   of 38 other texts (0.34% of all row and expert pairs).
-- **Not safe to serve yet: text that repeats itself can stop the chip, or give wrong results silently.** Each expert rank has a
-  fixed number of places for rows. Nothing keeps a row beyond them out of the next rank's places, and then two rows share one:
-  the load that follows reads a wrong row, or runs out of bounds and ends with `NRT_EXEC_OOB`. Shown on a chip in both builds: 17
-  rows for 16 places in layer 1 under a conversation load (FP8), and 173 for 128 in layer 3 with one prompt that repeats 2 tokens
-  (BF16). Ordinary text did not come near: at most 21 of 32 places in 4,500 runs of random prompts. A build that refuses such
-  rows and reports them to the host is in work.
+- **Not safe to serve yet: some prompts stop the chip, or could give wrong results silently.** Each expert rank has a fixed
+  number of places for rows. Nothing keeps a row beyond them out of the next rank's places, and then two rows share one: the load
+  that follows reads a wrong row, or runs out of bounds and ends with `NRT_EXEC_OOB`. All overflows run on a chip so far ended
+  with the error; the silent case follows from the code and was not seen. Examples: 17 rows for 16 places in layer 1 under a
+  conversation load (FP8), 173 for 128 in layer 3 with a prompt that repeats 2 tokens (BF16).
+  - It does not take odd text. An ordinary made-up conversation of 4,231 tokens stops the BF16 build when its last run holds
+    positions 3,840 to 4,230: 121 of that run's rows are padding behind the last token. They are all alike, choose the same
+    experts, and bring one rank to 134 rows. Sent alone the prompt is cut elsewhere and passes; packed behind a short prompt it
+    failed on the first try through `plowrt`.
+  - A build that refuses such rows and reports their number per tile runs all of these. Its 1,267 arrays in the three gate
+    batches equal the BF16 build's byte for byte, so the gate result below holds for it: 51.4 ms per run against 51.2. `plowrt`
+    does not read the number yet. The next build leaves padding out of the routing.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
@@ -173,7 +179,7 @@ With the BF16 prefill packet the first token takes 662 ms at p50 at 0.08 convers
 0.25 three of four runs ended in `NRT_EXEC_OOB` (see Prefill above); the one that finished had 939 ms and 17% good over 84
 requests. The load asks for a fixed number of output tokens, so the model goes on after its end and sometimes repeats itself.
 The same conversations with the replies written down and sent again, one at a time, did not stop the chip: 168 of 168 passed.
-That does not show that no place overflowed, since an overflow can also read a wrong row without an error.
+Alone, a prompt is always cut into runs at the same positions; packed with others it is not.
 
 ### How full plowrt keeps the chip
 
