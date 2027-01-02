@@ -1569,7 +1569,8 @@ pub(super) fn qwen_light_route(
     qsa_pf: Option<KernelFn>,
     qsa_idx_pf: Option<KernelFn>,
     qsa_topk_pf: Option<KernelFn>,
-    pf_route_align: Option<[KernelFn; 2]>,
+    hc_up_mix_pf: Option<KernelFn>,
+    pf_route_align: Option<super::moe_lt::PrefillRouter>,
 ) -> LightRoute {
     let live: Vec<usize> = insts
         .iter()
@@ -1580,14 +1581,22 @@ pub(super) fn qwen_light_route(
     for launch in &mut route.launches {
         let d = &g.insts[launch.instruction as usize];
         launch.blocks = match DevOp::from_u16(d.op) {
-            Some(DevOp::MoeAlignGemmaPf)
-                if pf_route_align.is_some() && d.i[0] >= 128 && d.i[1] <= 512 =>
-            {
-                launch.function = pf_route_align.expect("checked")[1];
-                launch.block = 1024;
-                1
+            Some(DevOp::MoeAlignGemmaPf) => {
+                let args = packet::typed_abi::MoeAlignPfArgs::from_wire(d);
+                if let Some((kernels, align)) =
+                    pf_route_align.zip(args.filter(|a| a.rows >= 128 && a.n_exp <= 512))
+                {
+                    launch.function = kernels.align;
+                    launch.block = 1024;
+                    if kernels.parallel_align {
+                        u32::from(align.blocks)
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                }
             }
-            Some(DevOp::MoeAlignGemmaPf) => 1,
             Some(DevOp::MoeRouterTopkPf)
                 if pf_route_align.is_some()
                     && (d.i[3] & !16) == 2
@@ -1596,7 +1605,7 @@ pub(super) fn qwen_light_route(
                     && d.i[2] <= 8
                     && d.i[4] >= 128 =>
             {
-                launch.function = pf_route_align.expect("checked")[0];
+                launch.function = pf_route_align.expect("checked").topk;
                 launch.block = BLOCK;
                 d.i[4].div_ceil(8).clamp(1, be.sm_count())
             }
@@ -1605,6 +1614,20 @@ pub(super) fn qwen_light_route(
             Some(DevOp::Qwen4Hc) => match d.i[2] {
                 1 | 10 => (d.i[0].saturating_mul(d.i[3])).max(1).min(grid),
                 2 => d.i[0].max(1).min(grid),
+                7 if hc_up_mix_pf.is_some()
+                    && d.t[3] == packet::dev::TENSOR_NONE16
+                    && d.i[3] == 4
+                    && d.i[4] == 256
+                    && d.i[1] > 0
+                    && d.i[1] % 32 == 0 =>
+                {
+                    launch.function = hc_up_mix_pf.expect("checked");
+                    launch.block = BLOCK;
+                    d.i[0]
+                        .div_ceil(128)
+                        .saturating_mul(d.i[1] / 32)
+                        .clamp(1, be.sm_count() * 2)
+                }
                 8 => d.i[0].max(1).min(grid),
                 9 => (d.i[0].saturating_mul(16)).clamp(16, grid),
                 12 => (d.i[0].saturating_mul(8)).clamp(8, grid),
@@ -1743,7 +1766,7 @@ pub(super) fn add_qwen_light_routes(
             }
         }
         let mut route = qwen_light_route(
-            be, function, kernarg, g, insts, grid, None, None, None, None,
+            be, function, kernarg, g, insts, grid, None, None, None, None, None,
         );
         for launch in &mut route.launches {
             let d = &g.insts[launch.instruction as usize];

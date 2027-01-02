@@ -96,6 +96,8 @@ pub const GDN_PREFILL_ABI: &str = "plow_gdn_prefill_abi";
 /// The gated-delta-net conv, conv-prefill and gated-norm arms read a row-pitched source column
 /// (`j1` = pitch | column << 16; an N-concatenated qkv|z projection).
 pub const GDN_PITCHED_ABI: &str = "plow_gdn_pitched_abi";
+pub const GDN_CONV_QKV_ABI: &str = "plow_gdn_conv_qkv_abi";
+pub const HC_PROJECTION_ABI: &str = "plow_hc_projection_abi";
 /// CUDA recurrent convolution supports the optional residual operand.
 pub const CONV_RESIDUAL_OPERAND_ABI: &str = "plow_conv_residual_operand_abi";
 pub const RELATIVE_ATTENTION_ABI: &str = "plow_relative_attention_abi";

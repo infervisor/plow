@@ -36,6 +36,7 @@ nix develop --command env \
   PLOW_EMIT_MOE_PF_LT=1 \
   PLOW_EMIT_PACKED_PREFILL=1 \
   PLOW_EMIT_PREFILL_CUBLASLT=1 \
+  PLOW_EMIT_REWRITE=1 \
   PLOW_GEMMA_MOE_DEC_GROUP=1 \
   PLOW_NV_FA_RG_U=8 \
   PLOW_NV_FA_RG_WIDE=1 \
@@ -77,6 +78,7 @@ plowrt serve --model infervisor/qwen4-35b-a3b:sm90a-h100-tp1-fp8 --port 8080
 # Equivalently, from a locally built asset directory:
 nix develop --command env \
   PLOW_DECODE_PIPELINE=1 \
+  PLOW_LT_SPLIT_K_MAX_ROWS=32 \
   PLOW_PF_ADMIT_OVERLAP=1 \
   PLOW_PF_DEFER_DECODE=1 \
   PLOW_PREFIX_CACHE=1 \

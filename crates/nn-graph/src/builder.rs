@@ -74,7 +74,7 @@ impl Nn {
             .fp8_scale_binding(weight, scale, Shape::new(scale_dims), block_shape)
     }
 
-    fn emit(&mut self, op: Op, inputs: Vec<TensorId>) -> TensorId {
+    pub(crate) fn emit(&mut self, op: Op, inputs: Vec<TensorId>) -> TensorId {
         self.g.op(op, inputs, self.act_dtype)
     }
 
@@ -435,6 +435,18 @@ impl Nn {
         num_experts: u32,
         top_k: u32,
     ) -> TensorId {
+        self.moe_router_softmax(name, x, hidden, num_experts, top_k, false)
+    }
+
+    pub(crate) fn moe_router_softmax(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        hidden: i64,
+        num_experts: u32,
+        top_k: u32,
+        norm_topk: bool,
+    ) -> TensorId {
         let w = self.param(
             &format!("{name}.weight"),
             [Dim::stat(num_experts as i64), Dim::stat(hidden)],
@@ -445,7 +457,7 @@ impl Nn {
                 top_k,
                 group: None,
                 scoring: MoeScoring::Softmax,
-                norm_topk: false,
+                norm_topk,
                 route_scale: 1.0,
                 correction_bias: false,
                 logit_scale: 1.0,

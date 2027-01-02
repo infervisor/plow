@@ -417,6 +417,60 @@ impl Ctx<'_> {
                 Ok(x)
             }
 
+            Op::BlockSparseAttention {
+                index_heads,
+                index_kv_heads,
+                block_size,
+                budget,
+                ..
+            } => {
+                self.expect_arity(inputs, 6)?;
+                let q = self.input_shape(inputs, 0)?;
+                let k = self.input_shape(inputs, 1)?;
+                let v = self.input_shape(inputs, 2)?;
+                let idx = self.input_shape(inputs, 3)?;
+                let wq = self.input_shape(inputs, 4)?;
+                let wk = self.input_shape(inputs, 5)?;
+                if q.rank() != 4
+                    || k.rank() != 4
+                    || v != k
+                    || idx.rank() != 3
+                    || wq.rank() != 1
+                    || wk != wq
+                    || q.dim(3) != k.dim(3)
+                    || *index_heads == 0
+                    || *index_kv_heads == 0
+                    || *block_size == 0
+                    || *budget == 0
+                    || budget % block_size != 0
+                    || (0..2).any(|axis| q.dim(axis) != k.dim(axis) || q.dim(axis) != idx.dim(axis))
+                    || idx.dim(2).as_static()
+                        != wq
+                            .dim(0)
+                            .as_static()
+                            .map(|d| d * (i64::from(*index_heads) + i64::from(*index_kv_heads)))
+                {
+                    return Err(self.err("invalid block sparse attention geometry"));
+                }
+                Ok(q)
+            }
+            Op::PleGate { .. } => {
+                self.expect_arity(inputs, 3)?;
+                let k = self.input_shape(inputs, 0)?;
+                let q = self.input_shape(inputs, 1)?;
+                let v = self.input_shape(inputs, 2)?;
+                if k.rank() != 4
+                    || q != k
+                    || v.rank() != 3
+                    || v.dim(2) != q.dim(3)
+                    || (0..2).any(|i| q.dim(i) != v.dim(i))
+                {
+                    return Err(self.err(
+                        "expected matching [B,S,streams,H] keys and queries, [B,S,H] values",
+                    ));
+                }
+                Ok(q)
+            }
             Op::DsaIndexer {
                 num_heads,
                 head_dim,

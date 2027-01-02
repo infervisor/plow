@@ -1213,7 +1213,7 @@ impl GpuEngine {
             let mut fp8_kv = false;
             let mut moe_rows = Vec::new();
             let mut qwen_conv = Vec::new();
-            let mut qwen_rope = Vec::new();
+            let mut sequence_sites = Vec::new();
             for (ix, inst) in g.insts.iter().enumerate() {
                 if (inst.op == DevOp::QwenGdnConvPrefill as u16 && inst.i[2] == g.t)
                     || (inst.op == DevOp::Qwen4Ple as u16 && inst.i[5] == 2 && inst.i[2] == g.t)
@@ -1224,8 +1224,8 @@ impl GpuEngine {
                 {
                     qwen_conv.push(ix);
                 }
-                if inst.op == DevOp::QwenHeadNormRope as u16 && inst.i[4] != 0 {
-                    qwen_rope.push(ix);
+                if plow_asset::packed_prefill::has_sequence_binding(inst) {
+                    sequence_sites.push(ix);
                 }
                 if matches!(
                     DevOp::from_u16(inst.op),
@@ -1291,7 +1291,8 @@ impl GpuEngine {
                 let qsa_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_pf());
                 let qsa_idx_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_idx_pf());
                 let qsa_topk_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_topk_pf());
-                let pf_route_align = moe_lt.as_ref().and_then(|m| m.qwen4_pf_route_align());
+                let hc_up_mix_pf = moe_lt.as_ref().and_then(|m| m.qwen4_hc_up_mix_pf());
+                let pf_route_align = moe_lt.as_ref().and_then(|m| m.prefill_router);
                 for (seg, insts) in &qwen_light {
                     if light_routes.len() <= *seg {
                         light_routes.resize_with(seg + 1, || None);
@@ -1306,6 +1307,7 @@ impl GpuEngine {
                         qsa_pf,
                         qsa_idx_pf,
                         qsa_topk_pf,
+                        hc_up_mix_pf,
                         pf_route_align,
                     ));
                 }
@@ -1442,7 +1444,7 @@ impl GpuEngine {
                         .chain(&lmhead)
                         .chain(&merge)
                         .chain(&qwen_conv)
-                        .chain(&qwen_rope)
+                        .chain(&sequence_sites)
                         .copied(),
                 ),
                 rope_sites: rope,
@@ -1452,7 +1454,7 @@ impl GpuEngine {
                 moe_row_sites: moe_rows,
                 moe_rows: g.t,
                 qwen_conv_sites: qwen_conv,
-                qwen_rope_sites: qwen_rope,
+                sequence_sites,
                 qsa_dense_limit,
                 fp8_kv,
                 batch_patched: false,
@@ -1914,14 +1916,8 @@ impl GpuEngine {
             for &pc in &bucket.merge_sites {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
             }
-            for &pc in bucket.qwen_rope_sites.iter().chain(&bucket.qwen_conv_sites) {
+            for &pc in &bucket.sequence_sites {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
-            }
-            for inst in &mut bucket.h_inst {
-                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
-                {
-                    pack.bind_request(inst, false);
-                }
             }
             bucket.batch_patched = false;
         }
@@ -1985,7 +1981,9 @@ impl GpuEngine {
                 (self.devp[self.t_kvlen].base, &kvlen_bytes),
             ],
         )?;
-        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+        if let (Some(ple), Some(t_ple), Some(stage)) =
+            (self.ple.as_mut(), self.t_ple_emb, self.ple_stage.as_mut())
+        {
             if c0 == 0 {
                 ple.reset_slot(b);
             } else {
@@ -1998,17 +1996,12 @@ impl GpuEngine {
                 ple.restore_slot(b, [prev2, prev1]);
             }
             let ed = ple.table.embed_dim;
-            self.ple_buf.clear();
-            self.ple_buf.resize(tc * ed, 0);
-            ple.gather_slot_seq(b, &prompt[c0..c0 + real], &mut self.ple_buf[..real * ed]);
-            // SAFETY: self.ple_buf lives on self past the stream synchronize below.
-            unsafe {
-                self.be.memcpy_htod_async(
-                    self.devp[t_ple].base,
-                    bytemuck::cast_slice(&self.ple_buf),
-                    &self.stream,
-                )?;
+            let buf = stage.acquire_u16(&self.be, tc * ed)?;
+            ple.gather_slot_seq(b, &prompt[c0..c0 + real], &mut buf[..real * ed]);
+            if real < tc {
+                buf[real * ed..tc * ed].fill(0);
             }
+            stage.upload(&self.be, self.devp[t_ple].base, tc * ed, &self.stream)?;
         }
 
         let (ctr_base, ctr_bytes, mut arg) = {
@@ -3882,14 +3875,8 @@ impl GpuEngine {
             for &pc in &b.merge_sites {
                 pack.bind_request(&mut b.h_inst[pc], true);
             }
-            for &pc in b.qwen_rope_sites.iter().chain(&b.qwen_conv_sites) {
+            for &pc in &b.sequence_sites {
                 pack.bind_request(&mut b.h_inst[pc], true);
-            }
-            for inst in &mut b.h_inst {
-                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
-                {
-                    pack.bind_request(inst, true);
-                }
             }
             for &pc in &b.lmhead_sites {
                 b.h_inst[pc].i[4] = 0;
@@ -4195,31 +4182,20 @@ impl GpuEngine {
                 ]);
                 cur += r.tokens.len();
             }
-            if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            if let (Some(ple), Some(t_ple), Some(stage)) =
+                (self.ple.as_mut(), self.t_ple_emb, self.ple_stage.as_mut())
+            {
                 let ed = ple.table.embed_dim;
-                self.ple_buf.clear();
-                self.ple_buf.resize(tc * ed, 0);
-                let mut pcur = 0usize;
-                for r in reqs {
-                    if r.c0 == 0 {
-                        ple.reset_slot(r.slot);
-                    }
-                    let len = r.tokens.len();
-                    ple.gather_slot_seq(
-                        r.slot,
-                        r.tokens,
-                        &mut self.ple_buf[pcur * ed..(pcur + len) * ed],
-                    );
-                    pcur += len;
+                let buf = stage.acquire_u16(&self.be, tc * ed)?;
+                ple.gather_slot_batch(
+                    reqs.iter().map(|r| (r.slot, r.c0 == 0, r.tokens)),
+                    cur,
+                    &mut buf[..cur * ed],
+                );
+                if cur < tc {
+                    buf[cur * ed..tc * ed].fill(0);
                 }
-                // SAFETY: self.ple_buf lives on self past the synchronize below.
-                unsafe {
-                    self.be.memcpy_htod_async(
-                        self.devp[t_ple].base,
-                        bytemuck::cast_slice(&self.ple_buf),
-                        &self.stream,
-                    )?;
-                }
+                stage.upload(&self.be, self.devp[t_ple].base, tc * ed, &self.stream)?;
             }
             // Trailing pad rows continue the LAST request's positions (legacy
             // pad semantics: garbage KV past a frontier lands in rows that

@@ -146,6 +146,15 @@ impl GpuEngine {
         self.tensor_names.iter().position(|n| n == name)
     }
 
+    pub fn kv_cache_for(&self, name: &str) -> Option<&plow_asset::live_kv::Cache> {
+        let handle = u16::try_from(self.handle_of(name)?).ok()?;
+        self.kv_image
+            .as_ref()?
+            .caches
+            .iter()
+            .find(|cache| cache.pair.contains(&handle))
+    }
+
     /// DIAGNOSTIC (`PLOW_NV_DUMP_KV=<dir>`): write slot `b`'s KV to `<dir>/<n>-<tag>-s<b>.kv`
     /// with a JSON index: full-layer K/V and scales over rows `[0, rows)` per head (rows past it
     /// may be unmapped under VMM), the slot's whole sliding rings and ring scales.

@@ -46,11 +46,15 @@ def disassemble(path, plowrt):
     if path.is_file() and path.suffix == ".txt":
         return path.read_text(), None
     blob = path / "model.pkt" if path.is_dir() else path
-    out = subprocess.run([plowrt, "disasm", str(blob)], capture_output=True, text=True)
+    desc = blob.parent / "block.json"
+    desc = json.loads(desc.read_text()) if desc.is_file() else None
+    # Qwen4's expert scale tables and decode GLU shape are only in the raw operands.
+    flags = ["--format", "json", "--no-analysis", "--stream"] if desc and desc.get("arch") == "qwen4_moe" else []
+    out = subprocess.run([plowrt, "disasm", *flags, str(blob)], capture_output=True, text=True,
+                         env={**os.environ, "RUST_LOG": "error"} if flags else None)
     if out.returncode:
         sys.exit(out.stderr or out.stdout)
-    desc = blob.parent / "block.json"
-    return out.stdout, json.loads(desc.read_text()) if desc.is_file() else None
+    return out.stdout, desc
 
 
 def label(desc):
@@ -123,14 +127,20 @@ def packed_floor(progs, requests, rows, prior, riders, rider_ctx, ceil, wb, kvb,
     priced = op_roof.price(real, rider_ctx, wb, kvb, bw, tflops, fp8_tflops, router=router)
     total_ms = pad_ms = 0.0
     for idx, op, _, p in real[2]:
-        if op not in ATTENTION_PREFILL:
+        if op not in ATTENTION_PREFILL and not (op == "Qwen4Qsa" and p["mode"] in (2, 3, 4)):
             total_ms += priced[idx][3]
             pad_ms += padded[idx][3] - priced[idx][3]
             continue
+        op_bytes = op_flops = op_ms = 0
         for q, past in [(rows, prior)] * requests + [(1, rider_ctx)] * riders:
             one = dict(p, n_q=q, q_pos0=past, n_kv=past + q)
             nbytes, flops = op_roof.cost(op, one, q, past, wb, kvb)
-            total_ms += max(nbytes / (bw * 1e6), flops / (tflops * 1e9))
+            op_bytes += nbytes
+            op_flops += flops
+            op_ms += max(nbytes / (bw * 1e6), flops / (tflops * 1e9))
+        total_ms += op_ms
+        bound = "matrix" if op_flops / (tflops * 1e9) > op_bytes / (bw * 1e6) else "hbm"
+        priced[idx] = (priced[idx][0], op_bytes, op_flops, op_ms, bound)
     return total_ms, pad_ms, priced
 
 
@@ -163,7 +173,7 @@ def table(rows, have_vllm=False):
     out = [head, sep]
     for r in rows:
         t, f, cur = r["time_ms"], r["floor_ms"], r.get("current_ms")
-        pct = f"{100 * f / t:.0f}%" if t else "-"
+        pct = format(f / t, ".2%" if f < 0.01 * t else ".0%") if t else "-"
         delta = f"{t - cur:+.3f} ms ({100 * (t - cur) / cur:+.1f}%)" if t and cur else "-"
         line = f"| {r['block']}, {r['point']} | {f'{t:.3f} ms' if t else '-'} | {f:.3f} ms | {pct} | {delta} |"
         if have_vllm:

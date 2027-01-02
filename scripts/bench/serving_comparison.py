@@ -233,6 +233,11 @@ def temp_label(temperature, top_p):
     return f"sampled (T={temperature:g}" + (f", top_p={top_p:g}" if top_p is not None else "") + ")"
 
 
+def exact_lengths(d, target):
+    return (d.get("input_lens") == [target["isl"]] * d["num_prompts"]
+            and d.get("output_lens") == [target["osl"]] * d["num_prompts"])
+
+
 def single_run(root, tag, prov, errors):
     d = waterfall.bench(str(root), tag)
     if d is None:
@@ -242,6 +247,11 @@ def single_run(root, tag, prov, errors):
         errors.append(f"{root}: {tag} completed {d.get('completed')}/{d.get('num_prompts')}, failed {d.get('failed')}")
         return None
     ins, outs = d.get("input_lens"), d.get("output_lens")
+    target_path = root / f"{tag}.target"
+    target = json.loads(target_path.read_text()) if target_path.is_file() else None
+    if target is not None and not exact_lengths(d, target):
+        errors.append(f"{root}: {tag} differs from the requested token lengths")
+        return None
     if ins and outs and len(set(ins)) == 1 and len(set(outs)) == 1:
         io = f"{ins[0]} / {outs[0]} tokens"
     else:
@@ -249,7 +259,7 @@ def single_run(root, tag, prov, errors):
     kind = "greedy (T=0)" if tag[0] == "g" else f"sampled ({prov.get('sampled') or 'unrecorded'})"
     traffic = (f"{kind}, {d['num_prompts']} prompts, request rate {d['request_rate']} / "
                f"concurrency {d['max_concurrency']}")
-    return dict(io=io, io_key=io + json.dumps([ins, outs]), traffic=traffic,
+    return dict(io=io, io_key=io + json.dumps([ins, outs, target], sort_keys=True), traffic=traffic,
                 total_tok_s=(d["total_input_tokens"] + d["total_output_tokens"]) / d["duration"],
                 ttft_p99_ms=d.get("p99_ttft_ms"), tpot_p99_ms=d.get("p99_tpot_ms"),
                 peak_gib=read_peak(root, tag, errors), source=str(root / tag))
@@ -330,18 +340,39 @@ def prod_run(root, tag, errors):
                 peak_gib=read_peak(root, tag, errors), source=str(path), extra=extra)
 
 
+def replay_run(root, tag, errors):
+    path = root / f"{tag}.json"
+    d = json.loads(path.read_text())
+    c, o, rows = d["config"], d["overall"], d["requests"]
+    if not rows or o["errors"] or len(rows) != o["requests"] or any(r.get("error") for r in rows):
+        errors.append(f"{path}: incomplete chat replay")
+        return None
+    lengths = [(r["prompt_tokens"], r["completion_tokens"]) for r in rows]
+    replay = dict(workload=c["workload_sha256"], wall_s=o["wall_s"], requests=len(rows),
+                  ttft_p50_ms=o["ttft_p50_ms"], output_tokens=sum(n for _, n in lengths),
+                  truncated=sum(r["truncated"] for r in rows), empty=sum(not r["has_content"] for r in rows),
+                  max_lag_ms=max(r["lag_ms"] for r in rows))
+    stopping = "fixed per-request outputs" if c.get("fixed_lengths") else "natural stopping"
+    return dict(io=stopping, io_key=stopping + c["workload_sha256"] + json.dumps(lengths),
+                traffic=f"recorded arrivals over {c['duration']:g} s, streaming chat",
+                total_tok_s=sum(i + n for i, n in lengths) / o["wall_s"],
+                ttft_p99_ms=o["ttft_p99_ms"], tpot_p99_ms=o["tpot_p99_ms"],
+                peak_gib=read_peak(root, tag, errors), source=str(path),
+                lengths=lengths, replay=replay)
+
+
 def discover(root):
-    """{cell: {repeat: tag}} for single-turn g<c>/s<c>, agentic a<c>.g/a<c>.s and open-loop q<r>.g/q<r>.s results."""
+    """{cell: {repeat: tag}} for single-turn, agentic, open-loop and captured chat results."""
     cells = {}
     for p in root.iterdir():
-        m = re.fullmatch(r"([gs]\d+)\.r(\d+)", p.name) if p.is_dir() else re.fullmatch(r"([aq]\d+\.[gs])\.r(\d+)\.json", p.name)
+        m = re.fullmatch(r"([gs]\d+)\.r(\d+)", p.name) if p.is_dir() else re.fullmatch(r"([aq]\d+\.[gs]|r\d+)\.r(\d+)\.json", p.name)
         if m:
             cells.setdefault(m[1], {})[int(m[2])] = p.name.removesuffix(".json")
     return cells
 
 
 def cell_order(cell):
-    return ("gsaq".index(cell[0]) // 2 + (cell[0] == "q"), int(re.search(r"\d+", cell)[0]), cell)
+    return ("gsaqr".index(cell[0]) // 2 + (cell[0] == "q"), int(re.search(r"\d+", cell)[0]), cell)
 
 
 def arm(root, prov, cell, tags, errors):
@@ -350,6 +381,7 @@ def arm(root, prov, cell, tags, errors):
         try:
             r = (agentic_run(root, tags[rep], errors) if cell[0] == "a"
                  else prod_run(root, tags[rep], errors) if cell[0] == "q"
+                 else replay_run(root, tags[rep], errors) if cell[0] == "r"
                  else single_run(root, tags[rep], prov, errors))
         except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as e:
             errors.append(f"{root}: {tags[rep]} malformed result ({type(e).__name__}: {e})")
@@ -386,6 +418,12 @@ def arm(root, prov, cell, tags, errors):
         out["per_repeat"][key] = values
         out["mean"][key] = mean
         out["spread_pct"][key] = (max(values) - min(values)) / mean * 100 if mean else 0.0
+    if "lengths" in runs[0]:
+        out["replay"] = [r["replay"] for r in runs]
+        lengths = [pair for r in runs for pair in r["lengths"]]
+        ins, outs = zip(*lengths)
+        out["io"] = f"{sum(ins)/len(ins):.1f} / {sum(outs)/len(outs):.1f} tokens (mean, {runs[0]['io']})"
+        out["traffic"] += f", {len(ins)} requests across repeats"
     if "extra" in runs[0]:
         out["supplementary"] = {k: None if any(r["extra"][k] is None for r in runs)
                                 else sum(r["extra"][k] for r in runs) / len(runs) for k, _, _ in SUPPLEMENTARY}
@@ -476,6 +514,8 @@ def build_cell(cell, b, i, bprov, iprov, gate):
         rows.append((label, bs, is_))
     assert tuple(r[0] for r in rows) == LABELS
     extra = {}
+    if "replay" in b:
+        extra["replay"] = dict(baseline=b["replay"], infervisor=i["replay"])
     if "supplementary" in b:
         extra["supplementary"] = dict(baseline=b["supplementary"], infervisor=i["supplementary"])
     return dict(extra, cell=cell, matched=not mismatched, mismatched=mismatched, equivalent=gate["passed"],
@@ -505,6 +545,17 @@ def markdown(report):
         md += ["", f"Spread over {c['repeats']} repeats, (max - min) / mean, Baseline / Infervisor: {spreads}."]
         if c["spread_flagged"]:
             md += ["", "**FLAGGED: spread > 10%: " + "; ".join(c["spread_flagged"]) + ".**"]
+        if "replay" in c:
+            md += ["", "### Captured chat", "",
+                   "Elapsed time includes draining the queue. Empty counts streams without a content delta. "
+                   "They may contain reasoning. A length stop can also be empty.", "",
+                   "| Arm | Capture digest | Requests | Elapsed (s) | TTFT p50 (ms) | Output tokens | Length stops | Empty | Max send lag (ms) |",
+                   "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+            for side, runs in c["replay"].items():
+                for r in runs:
+                    md.append(f"| {side} | {r['workload'][:12]} | {r['requests']} | {r['wall_s']:.2f} | "
+                              f"{r['ttft_p50_ms']:.1f} | {r['output_tokens']} | {r['truncated']} | "
+                              f"{r['empty']} | {r['max_lag_ms']:.2f} |")
         if "supplementary" in c:
             b, i = c["supplementary"]["baseline"], c["supplementary"]["infervisor"]
             show = lambda v, f: "-" if v is None else f.format(v)

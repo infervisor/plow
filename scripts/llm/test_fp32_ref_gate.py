@@ -479,6 +479,36 @@ class ScaledTensorTests(unittest.TestCase):
                 self.assertIn(k, str(e.exception))
 
 
+class InklingReferenceTests(unittest.TestCase):
+    def test_eager_text_model_offload_weights(self):
+        try:
+            import torch
+            from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
+        except ImportError:
+            self.skipTest("torch and transformers with Inkling2Loop required")
+        cfg = Inkling2LoopTextConfig(
+            vocab_size=64, unpadded_vocab_size=60, eos_token_id=59, hidden_size=32, num_hidden_layers=3,
+            loop_layer_index_start=1, loop_layer_index_end=2, n_layers_per_attn_res_block=1,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=16, d_rel=4,
+            moe_intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2)
+        cfg._attn_implementation = "eager"
+        model = Inkling2LoopForCausalLM(cfg).eval()
+        with tempfile.TemporaryDirectory() as tmp:
+            model.save_pretrained(tmp, max_shard_size="64KB")
+            compact = {}
+            loaded, weights = g.load_fp32(tmp, "cpu", compact)
+            self.assertGreater(len(weights), 1)
+            self.assertEqual(loaded.config._attn_implementation, "eager")
+            self.assertEqual(set(compact), {n for n, _ in loaded.named_parameters() if n.startswith("model.layers.")})
+            for name, (w, scale) in compact.items():
+                self.assertIsNone(scale)
+                self.assertEqual(w.dtype, torch.float32)
+                torch.testing.assert_close(w, model.get_parameter(name))
+            tokens = torch.tensor([[1, 2, 3]])
+            with torch.inference_mode():
+                torch.testing.assert_close(loaded(input_ids=tokens).logits, model(input_ids=tokens).logits)
+
+
 class PreparedHeadTests(unittest.TestCase):
     def test_restricted_head_keeps_the_full_input_vocabulary(self):
         try:

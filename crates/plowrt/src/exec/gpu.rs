@@ -423,7 +423,7 @@ pub struct GpuEngine {
     qwen_prefill: Option<crate::device::cuda::qwen_gdn::NativeGdn>,
     ple: Option<crate::text::qwen4_ple::Qwen4PleState>,
     t_ple_emb: Option<usize>,
-    ple_buf: Vec<u16>,
+    ple_stage: Option<PleStage>,
     /// The packet carries `act.mm_span` (bidirectional media spans): chunks must not split them.
     mm_spans: bool,
     /// An encoder-mode packet (`act.enc_out`, bidirectional): a prompt is one launch, never split.

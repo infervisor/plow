@@ -389,8 +389,9 @@ pub const CUBLASLT_PREFILL_QWEN3_8_27B_SHAPES: [(u32, u32); 11] = [
 ];
 /// Qwen4-35B-A3B (qwen4_moe hybrid: hidden 2048, hc=4x2048=8192 lowrank 256, GDN 16k/32v x 128,
 /// QSA 16Q/2KV x 256 + indexer 640, 256-expert MoE + shared_inter 512, layer-1 PLE):
-pub const CUBLASLT_PREFILL_QWEN4_35B_SHAPES: [(u32, u32); 16] = [
+pub const CUBLASLT_PREFILL_QWEN4_35B_SHAPES: [(u32, u32); 17] = [
     (256, 8192),
+    (264, 8192),
     (8192, 256),
     (12352, 2048),
     (9856, 2048),

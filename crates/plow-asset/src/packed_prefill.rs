@@ -82,6 +82,34 @@ pub struct Manifest {
     pub maps: Vec<Map>,
     pub programs: Vec<String>,
 }
+
+enum SequenceBinding {
+    Slot(usize),
+    Request(usize),
+}
+
+fn sequence_binding(d: &DevInst64) -> Option<SequenceBinding> {
+    use SequenceBinding::{Request, Slot};
+    match DevOp::from_u16(d.op)? {
+        DevOp::QwenHeadNormRope if d.i[4] != 0 => Some(Slot(7)),
+        DevOp::QwenGdnConvPrefill => Some(Request(5)),
+        DevOp::Qwen4Ple if d.i[5] == 2 => Some(Request(5)),
+        DevOp::Qwen4Qsa if d.i[4] == 1 => match d.i[5] {
+            1 => Some(Request(7)),
+            2 => Some(Request(4)),
+            3 => Some(Request(3)),
+            4 => Some(Request(6)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Unstaged sequence operands must also be covered by the instruction upload.
+pub fn has_sequence_binding(d: &DevInst64) -> bool {
+    sequence_binding(d).is_some()
+}
+
 impl Manifest {
     pub fn validate_object(
         &self,
@@ -135,15 +163,6 @@ impl Manifest {
                     d.t[7] = slot;
                 }
             }
-            // Qwen3.5: the KV writer's per-row slot table, the conv prefill's request table.
-            Some(DevOp::QwenHeadNormRope) => d.t[7] = slot,
-            Some(DevOp::QwenGdnConvPrefill) => d.t[5] = request,
-            Some(DevOp::Qwen4Ple) if d.i[5] == 2 => d.t[5] = request,
-            Some(DevOp::Qwen4Qsa) if d.i[5] == 1 && d.i[4] == 1 => d.t[7] = request,
-            Some(DevOp::Qwen4Qsa) if (d.i[5] == 2 || d.i[5] == 3) && d.i[4] == 1 => {
-                d.t[4 - usize::from(d.i[5] == 3)] = request
-            }
-            Some(DevOp::Qwen4Qsa) if d.i[5] == 4 && d.i[4] == 1 => d.t[6] = request,
             Some(DevOp::FlashPrefill) => {
                 d.t[6] = request;
                 for map in &self.maps {
@@ -161,7 +180,11 @@ impl Manifest {
                 };
             }
             Some(DevOp::FlashMerge) => d.t[7] = request,
-            _ => {}
+            _ => match sequence_binding(d) {
+                Some(SequenceBinding::Slot(i)) => d.t[i] = slot,
+                Some(SequenceBinding::Request(i)) => d.t[i] = request,
+                None => {}
+            },
         }
     }
 
@@ -473,20 +496,8 @@ impl Manifest {
                     need(d.t[7] == TENSOR_NONE16, "existing slot map")?;
                     slot_writers += usize::from(d.i[4] != 0);
                 }
-                if op == DevOp::QwenGdnConvPrefill || (op == DevOp::Qwen4Ple && d.i[5] == 2) {
-                    need(d.t[5] == TENSOR_NONE16, "existing request table")?;
-                }
-                if op == DevOp::Qwen4Qsa && d.i[4] == 1 {
-                    let req_slot = match d.i[5] {
-                        1 => Some(7),
-                        2 => Some(4),
-                        3 => Some(3),
-                        4 => Some(6),
-                        _ => None,
-                    };
-                    if let Some(s) = req_slot {
-                        need(d.t[s] == TENSOR_NONE16, "existing QSA request table")?;
-                    }
+                if let Some(SequenceBinding::Request(i)) = sequence_binding(d) {
+                    need(d.t[i] == TENSOR_NONE16, "existing request table")?;
                 }
             }
             if pi < p.prefill_count {
@@ -1428,6 +1439,22 @@ mod tests {
             fj: [0; 3],
             t: [TENSOR_NONE16; 8],
             i: [0; 8],
+        }
+    }
+
+    #[test]
+    fn sequence_sites_include_sparse_attention_after_flash() {
+        let m = staged_manifest(None, 0);
+        for (mode, field) in [(1, 7), (2, 4), (3, 3), (4, 6)] {
+            let mut d = inst(DevOp::Qwen4Qsa);
+            d.i[5] = mode;
+            assert!(!has_sequence_binding(&d));
+            d.i[4] = 1;
+            assert!(has_sequence_binding(&d));
+            m.bind_request(&mut d, true);
+            assert_eq!(d.t[field], m.request);
+            m.bind_request(&mut d, false);
+            assert_eq!(d.t, [TENSOR_NONE16; 8]);
         }
     }
 

@@ -84,6 +84,41 @@ class AgenticTurnsTests(unittest.TestCase):
                                  "--out", str(out), *extra])
         return rc, json.loads(out.read_text())
 
+    def test_chat_capture_keeps_sampling_and_discards_text(self):
+        capture = Path(self.tmp.name) / "capture.jsonl"
+        out = Path(self.tmp.name) / "result.json"
+        body = dict(messages=[dict(role="user", content="private prompt")], model="original",
+                    stream=True, stream_options=dict(include_usage=True), temperature=0.4, max_tokens=3)
+        record = dict(method="POST", path="/v1/chat/completions", body=json.dumps(body))
+        capture.write_text("".join(json.dumps(dict(record, t=t, dst=dst)) + "\n"
+                                   for t, dst in [(0, "other"), (0.01, "one"), (1, "one")]))
+        args = ["--url", f"http://127.0.0.1:{self.server.port}", "--model", "local",
+                "--replay", str(capture), "--duration", "1", "--dst", "one", "--out", str(out)]
+        self.assertEqual(agentic_turns.main(args), 0)
+        self.assertEqual([b for _, b in self.server.requests], [dict(body, model="local")])
+        self.assertNotIn("private prompt", out.read_text())
+        self.assertNotIn("w1_0", out.read_text())
+        self.assertEqual(json.loads(out.read_text())["requests"][0]["due_s"], 0.01)
+        ref = Path(self.tmp.name) / "lengths.json"
+        result = json.loads(out.read_text())
+        result["requests"][0]["completion_tokens"] = 2
+        ref.write_text(json.dumps(result))
+        fixed_args = args + ["--replay-lengths", str(ref)]
+        self.assertEqual(agentic_turns.main(fixed_args), 0)
+        self.assertEqual(self.server.requests[-1][1], dict(body, model="local", ignore_eos=True, max_tokens=2))
+        self.assertTrue(json.loads(out.read_text())["config"]["fixed_lengths"])
+        self.assertNotIn("private prompt", out.read_text())
+        result["requests"][0]["prompt_tokens"] += 1
+        ref.write_text(json.dumps(result))
+        self.assertEqual(agentic_turns.main(fixed_args), 1)
+        result["config"]["workload_sha256"] = "another capture"
+        ref.write_text(json.dumps(result))
+        with self.assertRaisesRegex(ValueError, "same capture"):
+            agentic_turns.main(fixed_args)
+        self.server.fail_from = 1
+        self.assertEqual(agentic_turns.main(args), 1)
+        self.assertNotIn("device fault", out.read_text())
+
     def test_chat_history_replays_real_replies_with_a_session_header(self):
         rc, res = self.run_bench()
         self.assertEqual(rc, 0)
