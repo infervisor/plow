@@ -2,7 +2,7 @@
 //! decode steps read. Weights, norms and fused sites are the decode's.
 
 use plow_asset::neuron_packet::NAN_ID;
-use plow_asset::neuron_weights::{experts_of, EXPERT_LAYERS};
+use plow_asset::neuron_weights::experts_of;
 use plow_asset::step_plan::{Cache, Columns, Op, Reader, StepOp, Tiles};
 
 use super::tiles::{Run, LANES};
@@ -11,7 +11,7 @@ use crate::config::Cfg;
 use crate::rewrite_lower::Lowering;
 use crate::RewriteSites;
 
-/// The ops of a prefill by stage: `EXPERT_LAYERS` layers each, then the head alone, which a run that ends no
+/// The ops of a prefill by stage: `run.layers` layers each, then the head alone, which a run that ends no
 /// prompt leaves out. `reach`: positions of a prompt that the global layers read.
 pub(super) fn prefill(
     sites: &RewriteSites,
@@ -38,7 +38,7 @@ pub(super) fn prefill(
     };
     for (i, l) in layers.iter().enumerate() {
         let next = layers.get(i + 1);
-        let cut = next.filter(|n| n.index % EXPERT_LAYERS == 0);
+        let cut = next.filter(|n| n.index % run.layers == 0);
         let feeds = match (next, cut) {
             (None, _) => None,
             (Some(next), None) => Some(NextLayer::of_tiles(next)),

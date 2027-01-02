@@ -855,6 +855,13 @@ pub fn lower(
         for tiles in &p.tiles {
             prefills.push(prefill(p, *tiles)?);
         }
+        // There a prompt with refused rows starts over, with one block a run.
+        if prefills.last().is_some_and(|p| !p.run.holds_any_block()) {
+            return Err(format!(
+                "one block can need more passes than the widest of {:?} has",
+                p.tiles
+            ));
+        }
     }
     NeuronStep::new(level, cfg, rungs, spec, steps, prefills, pack)
 }

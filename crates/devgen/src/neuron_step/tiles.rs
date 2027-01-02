@@ -24,6 +24,8 @@ pub(crate) struct Run {
     pub(crate) tiles: u32,
     /// Passes of a core over pieces of its experts' rows.
     pub(crate) passes: u32,
+    /// Layers of a stage.
+    pub(crate) layers: u32,
 }
 
 /// Columns of `tile_index`: where a block's sliding keys and values are read, and its new ones go, quantized and
@@ -34,17 +36,27 @@ pub(super) const INDEX_COLUMNS: u32 = 12;
 
 impl Run {
     pub(super) fn new(chip: Chip, tiles: u32) -> Result<Run, String> {
-        // The rows that find no pass are refused, and their prompt starts over with one block a run: 78 always hold
-        // all of that.
-        let passes = match tiles {
-            4 => 78,
+        // The rows that find no pass are refused, and their prompt starts over with one block a run of the widest
+        // form: 78 always hold all of that.
+        let (passes, layers) = match tiles {
+            2 => (64, 15),
+            4 => (78, 10),
             _ => return Err(format!("the prefill does not cover {tiles} blocks a run")),
         };
         Ok(Run {
             chip,
             tiles,
             passes,
+            layers,
         })
+    }
+
+    /// Whether the rows of any one block find all their passes. A piece has the rows of one expert, and an expert
+    /// gets another one for every `PIECE` rows more.
+    pub(super) fn holds_any_block(&self) -> bool {
+        let (experts, chosen) = (self.chip.shape.experts, BLOCK * self.chip.shape.routed);
+        let most = experts + chosen.saturating_sub(experts) / PIECE;
+        self.chip.cores_per_stack * self.passes >= most
     }
 
     pub(super) fn rows(&self) -> u32 {

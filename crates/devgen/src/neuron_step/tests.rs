@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use plow_asset::neuron_packet::{Kind, Limit, Place, PlacedTensor, Role, TileState};
+use plow_asset::neuron_packet::{Kind, Limit, Place, PlacedTensor, Program, Role, TileState};
 use plow_asset::step_plan::Span;
 
 use super::*;
@@ -928,6 +928,40 @@ fn a_prefill_has_ten_layers_a_stage_and_its_head_alone() {
 }
 
 #[test]
+fn two_widths_share_the_caches_and_the_tables_that_fit_both() {
+    let of = |tiles: &[u32]| {
+        let prefill = Some(PrefillSpec {
+            tiles: tiles.into(),
+            reach: vec![4096],
+        });
+        let spec = StepSpec {
+            prefill,
+            ..spec(&[1, 32], 16384)
+        };
+        lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec).unwrap()
+    };
+    let (both, wide) = (of(&[2, 4]), of(&[4]));
+    let stages = |step: &NeuronStep, rows: u32| -> usize {
+        let of = |p: &&Program| matches!(p.role, Role::Prefill { .. }) && p.rows == rows;
+        step.packet.programs.iter().find(of).unwrap().stages.len()
+    };
+    assert_eq!((stages(&both, 2), stages(&both, 4)), (3, 4));
+    for p in &wide.plans {
+        assert_eq!(plan(&both, &p.name), p);
+    }
+    let (both, wide) = (both.tables(), wide.tables());
+    for (file, bytes) in &wide {
+        assert!(both[file] == *bytes, "{file}");
+    }
+    let own: Vec<_> = both.keys().filter(|f| !wide.contains_key(*f)).collect();
+    assert!(own.iter().all(|f| f.contains(".r2.")), "{own:?}");
+    assert_eq!(
+        both["piece_numbers.r2.h0.bin"].len(),
+        128 * 4 * (5 + 4 + 3 * 64 + 128)
+    );
+}
+
+#[test]
 fn a_prefill_changes_nothing_in_the_decode() {
     let with = with_prefill(&[4096], sites()).unwrap();
     let without = lower(
@@ -1016,6 +1050,7 @@ fn no_address_wraps() {
 fn a_prefill_that_is_not_covered_is_refused() {
     for (tiles, reach) in [
         (vec![2], vec![]),
+        (vec![3], vec![]),
         (vec![8], vec![]),
         (vec![], vec![]),
         (vec![4, 4], vec![]),
@@ -1133,7 +1168,7 @@ fn every_row_of_a_run_has_a_core_and_its_last_token_one() {
 #[test]
 fn a_pass_takes_the_next_piece_of_its_lane() {
     let (_, chip) = chip(32, 16384);
-    for (tiles, passes) in [(4, 78)] {
+    for (tiles, passes) in [(2, 64), (4, 78)] {
         let run = Run::new(chip, tiles).unwrap();
         let (columns, pieces) = (run.number_columns() as usize, 5 + 2 * tiles as usize);
         let numbers = run.piece_numbers(1);
