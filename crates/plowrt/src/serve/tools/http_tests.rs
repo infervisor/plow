@@ -67,6 +67,8 @@ fn tokenizer_json() -> Value {
 #[derive(Default)]
 struct Script {
     prompts: Vec<String>,
+    /// Per job: its tokens, and how many are before the last message.
+    histories: Vec<(Vec<u32>, Option<usize>)>,
     /// Per job: it carried a grammar (`response_format` constrained decoding).
     guided: Vec<bool>,
     reply: Vec<String>,
@@ -141,6 +143,7 @@ fn harness_for(fixture: &str) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
+            s.histories.push((job.prompt_ids.clone(), job.gen.history));
             #[cfg(feature = "hf-tokenizer")]
             let has_guide = job.gen.guide.is_some();
             #[cfg(not(feature = "hf-tokenizer"))]
@@ -2029,4 +2032,62 @@ async fn reasoning_stack_across_model_families() {
         .as_str()
         .unwrap()
         .contains("Tokyo"));
+}
+
+/// An engine that keeps copies of conversations learns how much of a prompt the next turn repeats even if the
+/// application writes the last message differently then.
+#[tokio::test]
+async fn the_history_of_a_prompt_ends_where_its_last_message_begins() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/toolcall");
+    let tools = json!([{"type": "function", "function": {
+        "name": "look", "description": "Look.", "parameters": {"type": "object", "properties": {}}}}]);
+    let mut exact = 0;
+    for family in std::fs::read_dir(root).unwrap() {
+        let family = family.unwrap().file_name().into_string().unwrap();
+        let h = harness_for(&family);
+        h.reply(&["ok"]);
+        let turn = |role: &str, text: &str| json!({"role": role, "content": text});
+        let first = [turn("user", "one"), turn("assistant", "two")];
+        let now = [&first[..], &[turn("user", "three é")]].concat();
+        let next = [
+            turn("user", "3"),
+            turn("assistant", "four"),
+            turn("user", "five"),
+        ];
+        let next = [&first[..], &next].concat();
+        for tools in [Value::Null, tools.clone()] {
+            let with = |messages: &[Value]| match &tools {
+                Value::Null => json!({"messages": messages}),
+                tools => json!({"messages": messages, "tools": tools, "tool_choice": "auto"}),
+            };
+            h.state.keeps_copies.write().clear();
+            let (code, v) = h.json(with(&now)).await;
+            if code != StatusCode::OK {
+                assert!(!tools.is_null(), "{family}: {v}");
+                continue;
+            }
+            (h.state.keeps_copies.write()).insert("toolm".into(), true);
+            for messages in [&now[..], &next, &now[2..]] {
+                assert_eq!(h.json(with(messages)).await.0, StatusCode::OK, "{family}");
+            }
+            let jobs = std::mem::take(&mut h.script.lock().unwrap().histories);
+            let [(_, off), (now, Some(at)), (next, Some(_)), (_, alone)] = &jobs[..] else {
+                panic!(
+                    "{family}: {:?}",
+                    jobs.iter().map(|j| j.1).collect::<Vec<_>>()
+                );
+            };
+            assert_eq!((off, alone), (&None, &None), "{family}");
+            assert_eq!(now[..*at], next[..*at], "{family}");
+            let mut last = String::new();
+            h.bundle
+                .tokenizer()
+                .decode_append(&now[*at..], true, &mut last);
+            if family.starts_with("gemma4") {
+                assert!(last.starts_with("<|turn>user\nthree é"), "{family}: {last}");
+                exact += 1;
+            }
+        }
+    }
+    assert_eq!(exact, 6);
 }

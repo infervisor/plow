@@ -275,6 +275,8 @@ pub trait SeqEngine {
     fn samples(&self) -> bool {
         false
     }
+    /// The prompt that `slot` prefills next has so many tokens before its last message, if that is known.
+    fn expect_history(&mut self, _slot: usize, _tokens: Option<usize>) {}
     /// The draws for the first token of the prompt that `slot` prefills next, and for the one after.
     fn first_draws(&mut self, _slot: usize, _draws: [crate::text::sample::Draw; 2]) {}
     /// The first tokens of the prompts whose prefill was queued since the last call, where the prefill
@@ -806,6 +808,16 @@ impl ServeEngine {
             ServeEngine::Cuda(e) => e.kv_store_handle(),
             #[allow(unreachable_patterns)]
             _ => None,
+        }
+    }
+
+    /// Whether it keeps copies of conversations, each good at one length only.
+    pub fn keeps_copies(&self) -> bool {
+        match self {
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => e.store_probe().is_some(),
+            #[allow(unreachable_patterns)]
+            _ => false,
         }
     }
 

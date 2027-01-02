@@ -751,6 +751,15 @@ async fn chat_completions_with(
     let mut prompt_ids = crate::obs::ttft::timed(&crate::obs::ttft::ENCODE, || {
         crate::serve::encode_prompt(&prompt, |p| bundle.tokenizer().encode(p))
     });
+    if state.keeps_copies(&req.model) {
+        gen.history = history_tokens(
+            &bundle,
+            &req.messages,
+            render_opts,
+            &prompt,
+            prompt_ids.len(),
+        );
+    }
     let mm_pending = match &mm_contract {
         Some(c) => match crate::serve::mm::expand(
             c,
@@ -1429,6 +1438,29 @@ pub(crate) fn chat_prompt(
         }
         _ => gpu_chat_prompt(bundle, messages),
     })
+}
+
+/// How many of the `tokens` of `prompt` come before the last message: what it has in common with the
+/// conversation up to there. `None`: nothing is before it, or the template refuses to end there.
+fn history_tokens(
+    bundle: &crate::asset::ModelBundle,
+    messages: &[Message],
+    opts: crate::serve::template::RenderOpts,
+    prompt: &str,
+    tokens: usize,
+) -> Option<usize> {
+    let (_, before) = messages.split_last().filter(|(_, b)| !b.is_empty())?;
+    let opts = crate::serve::template::RenderOpts {
+        continue_final_message: false,
+        no_generation_prompt: true,
+        ..opts
+    };
+    let history = chat_prompt(Some(bundle), before, &opts).ok()?;
+    let both = prompt.bytes().zip(history.bytes());
+    let same = both.take_while(|(a, b)| a == b).count();
+    let last = &prompt[prompt.floor_char_boundary(same)..];
+    let last = crate::serve::encode_prompt(last, |p| bundle.tokenizer().encode(p));
+    Some(tokens.saturating_sub(last.len()))
 }
 
 /// The built-in prompt builder a packet names (`serve.json` `chat.builtin`), for checkpoints that

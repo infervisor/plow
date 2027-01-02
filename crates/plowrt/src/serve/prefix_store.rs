@@ -14,8 +14,8 @@ use crate::memory::vmm::{hash_blocks, PrefixKey};
 
 /// Rows that a shared beginning must save beyond the entry there is.
 const LEAST_SHARED: usize = 1024;
-/// Tokens at the end of a prompt that the next turn may not repeat: a chat template can close it with an
-/// empty thought, say, and leave that out of the history.
+/// Tokens at the end of a prompt that the next turn may not repeat, whatever its last message is: a chat
+/// template can close it with an empty thought, say, and leave that out of the history.
 const CLOSING: usize = 8;
 /// Prompts that a new one is compared with to find what it shares.
 const SEEN: usize = 256;
@@ -102,6 +102,8 @@ impl StoreProbe {
 #[derive(Default)]
 struct User {
     started: bool,
+    /// Its tokens before its last message, if that is known.
+    history: Option<usize>,
     hashes: Vec<BlockHash>,
     from: Option<usize>,
     /// Where it parts from an earlier prompt, if an entry should end there.
@@ -137,6 +139,12 @@ impl PrefixStore {
         }
     }
 
+    /// The next prompt of `slot` has `history` tokens before its last message. An application may write that
+    /// message differently once it is history, so the next turn is only sure to repeat what is before it.
+    pub fn expect(&mut self, slot: usize, history: Option<usize>) {
+        self.users[slot].history = history;
+    }
+
     /// The entry that `slot`'s new `prompt` goes on from, and its rows.
     pub fn start(&mut self, slot: usize, prompt: &[u32]) -> Option<(usize, u32)> {
         if std::mem::replace(&mut self.users[slot].started, true) {
@@ -154,6 +162,7 @@ impl PrefixStore {
         let rows = found.map_or(0, |(_, rows)| rows);
         self.users[slot] = User {
             started: true,
+            history: self.users[slot].history,
             hashes,
             from: found.map(|(i, _)| i),
             parts: Some(parts).filter(|p| *p >= rows + LEAST_SHARED && *p < prompt.len()),
@@ -194,7 +203,8 @@ impl PrefixStore {
     /// The rows of `slot`'s prompt of `len` tokens that are worth a copy: what the next turn will repeat,
     /// and where it parts from another prompt.
     fn ends(&self, slot: usize, len: usize) -> impl Iterator<Item = usize> {
-        let turn = len.saturating_sub(CLOSING) / self.block * self.block;
+        let history = self.users[slot].history.unwrap_or(len);
+        let turn = len.saturating_sub(CLOSING).min(history) / self.block * self.block;
         let parts = self.users[slot].parts;
         [Some(turn), parts].into_iter().flatten().filter(|&e| e > 0)
     }
@@ -435,6 +445,28 @@ mod tests {
         s.release(0);
         let next = [&chat[..2814], &text(2, 200)].concat();
         assert_eq!(serve(&mut s, &next), (2688, 1));
+    }
+
+    #[test]
+    fn a_last_message_may_be_written_differently_once_it_is_history() {
+        let mut s = store(4);
+        let mut history = text(1, 1000);
+        // Short of a block, over the end of one, and longer than some.
+        for (i, last) in [20, 60, 700].into_iter().enumerate() {
+            let before = history.len() / 128 * 128;
+            let prompt = [&history[..], &text(2, last)].concat();
+            s.expect(0, Some(history.len()));
+            let from = serve(&mut s, &prompt).0;
+            assert_eq!(from as usize, if i == 0 { 0 } else { 896 + 128 * (i - 1) });
+            let found = s
+                .probe()
+                .try_matched_rows(&PrefixKey::new(&prompt, BLOCK), &prompt);
+            assert_eq!(found, Some(before as u32), "{last} tokens");
+            history.extend(text(3 + i as u32, 100));
+        }
+        // It is for one prompt: the next one may come without messages.
+        assert_eq!(serve(&mut s, &text(9, 1000)), (0, 1));
+        assert_eq!(serve(&mut s, &text(9, 1000)), (896, 0));
     }
 
     #[test]

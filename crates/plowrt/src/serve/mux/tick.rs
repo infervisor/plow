@@ -1445,6 +1445,7 @@ pub(super) fn run_one_tick(
                 let waiting = slots.iter_mut().enumerate().take(b);
                 for (i, slot) in waiting.filter_map(|(i, s)| Some((i, s.as_mut()?))) {
                     if slot.needs_prefill() && slot.pf_pos == 0 {
+                        e.expect_history(i, slot.gen.history);
                         e.first_draws(i, slot_draws_ahead(slot));
                     }
                 }

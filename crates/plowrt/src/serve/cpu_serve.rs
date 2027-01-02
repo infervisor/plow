@@ -1082,6 +1082,12 @@ impl SeqEngine for CpuServe {
         matches!(self.eng.sampling_limit(), Some(SamplingLimit::TopK(_)))
     }
 
+    fn expect_history(&mut self, slot: usize, tokens: Option<usize>) {
+        if let Some(store) = &mut self.store {
+            store.expect(slot, tokens);
+        }
+    }
+
     fn first_draws(&mut self, slot: usize, draws: [Draw; 2]) {
         self.eng.first_draw(slot, draws[0]);
         self.second_draw[slot] = draws[1];
@@ -1665,6 +1671,9 @@ pub(crate) mod tests {
                 self.stale[slot] |= std::mem::take(&mut self.nan[slot]);
             }
             let rows = &prompt[ch.c0 as usize..][..ch.clen as usize];
+            self.held[slot].truncate(ch.c0 as usize);
+            self.held[slot].extend(rows);
+            self.moved[slot] = false;
             self.nan[slot] |= rows.contains(&POISON);
             if (ch.c0 + ch.clen) as usize == prompt.len() {
                 self.next[slot] = FIRST;
@@ -1823,6 +1832,14 @@ pub(crate) mod tests {
     }
 
     /// It packs and keeps prompts. A step of `slot` at `position` computes NaN.
+    pub(crate) fn sampling_and_keeping() -> CpuServe {
+        let engine = Queue {
+            limit: Some(SamplingLimit::TopK(64)),
+            ..keeping(4)
+        };
+        CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap()
+    }
+
     pub(crate) fn breaking(slot: usize, position: u32) -> CpuServe {
         let engine = Queue {
             breaks: vec![(slot, position)],
@@ -2310,6 +2327,29 @@ pub(crate) mod tests {
             replaced: 0,
         };
         assert_eq!(serve.take_store_counts(), want);
+    }
+
+    #[test]
+    fn a_conversation_goes_on_where_its_last_message_was_rewritten() {
+        let text: Vec<u32> = (100..200).collect();
+        let ask = |serve: &mut CpuServe, log: &std::sync::Mutex<String>, history, last: &[u32]| {
+            let prompt = [&text[..history], last].concat();
+            serve.expect_history(0, Some(history));
+            request(serve, log, 0, &prompt, false)
+        };
+        // Over the end of a block, and longer than two.
+        for (last, runs) in [(20, "0:32+28. "), (50, "0:32+58. ")] {
+            let (mut serve, log) = crowd(keeping(4), &[]);
+            let (did, _) = ask(&mut serve, &log, 40, &vec![1; last]);
+            assert_eq!(did, format!("0:0+32 0>0 {runs}f"));
+            let (_, rows) = ask(&mut serve, &log, 60, &[2; 9]);
+            assert_eq!(rows, 32, "a last message of {last}");
+        }
+        // Nothing was rewritten, and the next turn has no messages.
+        let (mut serve, log) = crowd(keeping(4), &[]);
+        ask(&mut serve, &log, 40, &text[40..60]);
+        assert_eq!(request(&mut serve, &log, 1, &text[..80], false).1, 32);
+        assert_eq!(request(&mut serve, &log, 0, &text[..80], false).1, 64);
     }
 
     #[test]

@@ -101,6 +101,8 @@ pub struct GenParams {
     /// Stream text with special tokens kept: tool-call markers are special tokens in most
     /// vocabularies, and the chat handler parses them before stripping the rest.
     pub keep_special_tokens: bool,
+    /// The prompt's tokens before its last message, if its engine keeps copies of conversations.
+    pub history: Option<usize>,
     /// Thinking budget / reply cap; the mux commits every token through it.
     pub think: Option<Box<crate::serve::think::ThinkCtl>>,
     /// `response_format`'s grammar: masks each step's row and advances on each token
@@ -179,6 +181,7 @@ impl Default for GenParams {
             min_tokens: 0,
             stop_token_ids: Vec::new(),
             keep_special_tokens: false,
+            history: None,
             think: None,
             #[cfg(feature = "hf-tokenizer")]
             guide: None,
@@ -650,6 +653,8 @@ pub struct AppState {
     sampling_honoured: RwLock<FxHashMap<String, bool>>,
     /// Slugs whose backend refuses what its sampler cannot do.
     sampling_limits: RwLock<FxHashMap<String, crate::text::sample::SamplingLimit>>,
+    /// By model: [`engine::ServeEngine::keeps_copies`].
+    keeps_copies: RwLock<FxHashMap<String, bool>>,
     /// When set, each run records a timeline dumpable at `GET /trace`.
     record_trace: bool,
     trace: Mutex<Timeline>,
@@ -757,6 +762,7 @@ impl AppState {
             max_ctx: RwLock::new(FxHashMap::default()),
             sampling_honoured: RwLock::new(FxHashMap::default()),
             sampling_limits: RwLock::new(FxHashMap::default()),
+            keeps_copies: RwLock::new(FxHashMap::default()),
             record_trace,
             trace: Mutex::new(Timeline::new()),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -959,6 +965,7 @@ impl AppState {
             None => {}
         }
         drop(limits);
+        (self.keeps_copies.write()).insert(self.model_of(&slug).to_string(), engine.keeps_copies());
         // Constrained decoding and thinking markers each scan the vocabulary once; warm both off
         // the first request's latency path.
         #[cfg(feature = "hf-tokenizer")]
@@ -1066,6 +1073,10 @@ impl AppState {
     /// Whether `slug`'s backend samples on the device and refuses what that cannot do.
     pub(crate) fn hides_logits(&self, slug: &str) -> bool {
         self.sampling_limits.read().contains_key(slug)
+    }
+
+    pub(crate) fn keeps_copies(&self, slug: &str) -> bool {
+        self.keeps_copies.read().get(slug).copied().unwrap_or(false)
     }
 
     /// The 400 for a request that asks `slug`'s sampler for more than it can do, if its backend

@@ -4901,7 +4901,9 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
 #[cfg(feature = "cpu")]
 mod queued_ahead {
     use super::*;
-    use crate::serve::cpu_serve::tests::{breaking, limited, queue, stepping, POISON};
+    use crate::serve::cpu_serve::tests::{
+        breaking, limited, queue, sampling_and_keeping, stepping, POISON,
+    };
 
     const SLUG: &str = "queue";
 
@@ -4978,6 +4980,29 @@ mod queued_ahead {
 
     fn empty() -> Vec<Option<Slot>> {
         (0..4).map(|_| None).collect()
+    }
+
+    /// The next turn has the history of this one, and not its last message.
+    #[test]
+    fn an_engine_that_keeps_copies_learns_where_the_last_message_begins() {
+        for (history, rows) in [(Some(40), 32), (None, 0)] {
+            let (state, mut slots) = (state(), empty());
+            let engine = crate::serve::engine::ServeEngine::Cpu(sampling_and_keeping());
+            state.install_gpu_engine(SLUG.into(), engine);
+            assert!(state.keeps_copies(SLUG));
+            for last in [5, 6] {
+                let (slot, _rx) = request(60, 1);
+                slots[0] = slot;
+                let slot = slots[0].as_mut().unwrap();
+                slot.prompt_ids[40..].fill(last);
+                slot.gen.history = history;
+                (0..9).for_each(|_| assert!(tick(&state, &mut slots).0.is_none()));
+                assert!(slots[0].is_none());
+            }
+            let engine = state.gpu_engine(SLUG).unwrap();
+            let counts = (engine.lock().seq_engine_mut().unwrap()).take_store_counts();
+            assert_eq!(counts.rows, rows);
+        }
     }
 
     /// A client stops reading and leaves while a step is queued for it. Whatever the length of the next
