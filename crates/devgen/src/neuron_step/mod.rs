@@ -11,6 +11,7 @@ mod packet;
 mod prefill;
 mod tables;
 mod tiles;
+mod whole;
 
 use hwspec::aws::isa::PARTITIONS;
 use hwspec::IsaLevel;
@@ -27,7 +28,8 @@ use crate::RewriteSites;
 
 pub use packet::NeuronStep;
 use packet::Prefill;
-use tiles::Run;
+use tiles::{Form, Run};
+pub use whole::{Stacks, WholeSpec};
 
 /// Four buffers of 144 tiles keep the Tensor Engine fed (docs/bringup/isa/trn2.md §4).
 const LOADS: u32 = 4;
@@ -68,6 +70,8 @@ pub struct PrefillSpec {
     /// Positions that faster forms of them read, ascending, each below the context. plowrt takes the first that
     /// covers a run.
     pub reach: Vec<u32>,
+    /// Whole experts for the widest of them, if that has 2,048 rows.
+    pub whole: Option<WholeSpec>,
 }
 
 /// The slots a core has for listed experts, in three groups: those a batch usually fills, then up to those
@@ -923,9 +927,15 @@ pub fn lower(
         .iter()
         .map(|l| row_layer(&mut by_row, &chip, &cfg, l))
         .collect();
+    let of_whole = |w: &WholeSpec| w.assign(&chip, cfg.layers);
+    let experts = spec.prefill.as_ref().and_then(|p| p.whole.as_ref());
+    let experts = experts.map(of_whole).transpose()?;
     let prefill = |p: &PrefillSpec, tiles: u32| {
         let widest = rungs.last().ok_or("no rung")?;
-        let run = Run::new(*widest, tiles)?;
+        let mut run = Run::new(*widest, tiles)?;
+        if let Some(w) = p.whole.as_ref().filter(|_| tiles == whole::TILES) {
+            run.form = Form::Whole { passes: w.passes };
+        }
         let whole = |reach: &u32| reach % (BLOCK * widest.cores_per_half) == 0;
         let ends = p
             .reach
@@ -939,8 +949,19 @@ pub fn lower(
                 p.reach
             ));
         }
-        let stages =
-            |reach| prefill::prefill(sites, &cfg, &run, reach, &layers, &row_layers, &head);
+        let stages = |reach| {
+            let experts = experts.as_ref();
+            prefill::prefill(
+                sites,
+                &cfg,
+                &run,
+                reach,
+                &layers,
+                &row_layers,
+                experts,
+                &head,
+            )
+        };
         let short = p.reach.iter().map(|r| Ok((*r, stages(*r)?)));
         Ok(Prefill {
             run,
@@ -952,6 +973,12 @@ pub fn lower(
     if let Some(p) = &spec.prefill {
         if p.tiles.is_empty() || p.tiles.windows(2).any(|w| w[0] >= w[1]) {
             return Err(format!("not ascending blocks a run: {:?}", p.tiles));
+        }
+        if p.whole.is_some() && p.tiles.last() != Some(&whole::TILES) {
+            return Err(format!(
+                "whole experts are for runs of {} blocks",
+                whole::TILES
+            ));
         }
         for tiles in &p.tiles {
             prefills.push(prefill(p, *tiles)?);
@@ -965,7 +992,9 @@ pub fn lower(
         }
     }
     let by_row = prefills.iter().any(|p| p.run.by_row()).then_some(by_row);
-    NeuronStep::new(level, cfg, rungs, spec, steps, prefills, pack, by_row)
+    NeuronStep::new(
+        level, cfg, rungs, spec, steps, prefills, pack, by_row, experts,
+    )
 }
 
 fn step_plan(

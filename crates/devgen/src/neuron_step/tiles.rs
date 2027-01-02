@@ -31,6 +31,8 @@ pub(crate) enum Form {
     ByOutput { passes: u32 },
     /// `StepPlan::by_row`, with the turns of `Op::PlanTurns`.
     ByRow { singles: u32, pairs: u32 },
+    /// `StepPlan::by_row`, with `passes` of a core over pieces of the rows of whole experts.
+    Whole { passes: u32 },
 }
 
 /// A run of the prefill: `tiles` blocks of prompts, each of any slot of `chip`.
@@ -62,7 +64,7 @@ impl Run {
             }
             _ => return Err(format!("the prefill does not cover {tiles} blocks a run")),
         };
-        if matches!(form, Form::ByRow { .. }) && !tiles.is_multiple_of(chip.cores) {
+        if !matches!(form, Form::ByOutput { .. }) && !tiles.is_multiple_of(chip.cores) {
             return Err(format!("{tiles} blocks are not as many on every core"));
         }
         Ok(Run {
@@ -74,7 +76,15 @@ impl Run {
     }
 
     pub(super) fn by_row(&self) -> bool {
-        matches!(self.form, Form::ByRow { .. })
+        !matches!(self.form, Form::ByOutput { .. })
+    }
+
+    /// Passes of a core over whole experts.
+    pub(super) fn whole(&self) -> Option<u32> {
+        match self.form {
+            Form::Whole { passes } => Some(passes),
+            _ => None,
+        }
     }
 
     /// Whether the rows of any one block find all their passes. A piece has the rows of one expert, and an expert
@@ -106,7 +116,7 @@ impl Run {
     pub(super) fn own_tile(&self, core: u32) -> u32 {
         match self.form {
             Form::ByOutput { .. } => core * self.own_rows() / BLOCK,
-            Form::ByRow { .. } => core,
+            Form::ByRow { .. } | Form::Whole { .. } => core,
         }
     }
 
@@ -181,7 +191,7 @@ impl Run {
         let all = self.by_block("tile_rope.bin".into(), BLOCK, BLOCK, 4);
         match self.form {
             Form::ByOutput { .. } => all,
-            Form::ByRow { .. } => self.by_own_block(all, core),
+            Form::ByRow { .. } | Form::Whole { .. } => self.by_own_block(all, core),
         }
     }
 
@@ -221,7 +231,7 @@ impl Run {
         let mut table = self.by_block(file, 1, 1, 1);
         table.at = At::Last;
         match self.form {
-            Form::ByRow { .. } => self.by_own_block(table, core),
+            Form::ByRow { .. } | Form::Whole { .. } => self.by_own_block(table, core),
             Form::ByOutput { .. } => {
                 let bytes = 4 * self.own_rows();
                 let mut part = self.part(bytes, 1, 0, 0, 0);
@@ -333,7 +343,9 @@ impl Run {
                 let row = tile * BLOCK + within;
                 (row % own, row / own)
             }
-            Form::ByRow { .. } => (tile / cores * BLOCK + within, tile % cores),
+            Form::ByRow { .. } | Form::Whole { .. } => {
+                (tile / cores * BLOCK + within, tile % cores)
+            }
         };
         let places = (0..self.tiles).map(place);
         places.map(|(r, c)| (r, f32::from(c == core))).unzip()
@@ -344,6 +356,7 @@ impl Run {
         match self.form {
             Form::ByOutput { passes } => (PIECE, vec![passes]),
             Form::ByRow { singles, pairs } => (BLOCK, vec![singles, 2 * pairs]),
+            Form::Whole { .. } => (BLOCK, vec![]),
         }
     }
 

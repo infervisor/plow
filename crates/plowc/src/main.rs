@@ -186,6 +186,11 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     neuron_prefill_reach: Vec<u32>,
 
+    /// Run whole experts in the prefill of 16 blocks: the JSON file with the passes of a core, and by layer and expert
+    /// the HBM stack where it is at home and the one of its second copy.
+    #[arg(long, requires = "neuron_prefill_tiles")]
+    neuron_experts: Option<PathBuf>,
+
     /// devblob only: target executor (SM/CU) count. 0 = use the `--gpu`
     /// spec's `sm_count`.
     #[arg(long, default_value_t = 0)]
@@ -1275,6 +1280,7 @@ fn run_neuron_step(
                 cli.neuron_prefill_tiles.as_slice(),
                 cli.neuron_prefill_reach.as_slice(),
             )),
+            whole: cli.neuron_experts.as_deref(),
             rewrite: cli.emit_cfg.emit_rewrite,
             neuron_python: cli.neuron_python.as_deref().filter(|_| compile),
         },

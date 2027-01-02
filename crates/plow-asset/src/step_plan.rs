@@ -431,12 +431,15 @@ pub enum Op {
     },
     /// The same for a run that holds every routing: the rows of an expert are cut into pieces of 128, and a last one
     /// of at most 64. A core has `singles` turns for one piece each, then `pairs` of turns for two of the short ones.
+    /// With `passes` a core has that many instead, each of them one piece of a whole expert, and a run can refuse rows.
     PlanTurns {
         x: String,
         routing: String,
         row_scale: String,
         singles: u32,
         pairs: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passes: Option<u32>,
         lanes: u32,
     },
     ExpertTurns {

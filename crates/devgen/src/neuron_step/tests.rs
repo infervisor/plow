@@ -876,6 +876,7 @@ fn with_prefill(reach: &[u32], sites: &RewriteSites) -> Result<NeuronStep, Strin
         prefill: Some(PrefillSpec {
             tiles: vec![4],
             reach: reach.into(),
+            whole: None,
         }),
         ..spec(&[1, 32], 16384)
     };
@@ -952,6 +953,7 @@ fn two_widths_share_the_caches_and_the_tables_that_fit_both() {
         let prefill = Some(PrefillSpec {
             tiles: tiles.into(),
             reach: vec![4096],
+            whole: None,
         });
         let spec = StepSpec {
             prefill,
@@ -985,6 +987,7 @@ fn a_wide_run_splits_its_rows_over_the_cores() {
     let prefill = Some(PrefillSpec {
         tiles: vec![4, 8, 16],
         reach: vec![4096],
+        whole: None,
     });
     let spec = StepSpec {
         prefill,
@@ -1040,6 +1043,162 @@ fn a_wide_run_splits_its_rows_over_the_cores() {
         let decode: BTreeSet<Site> = decode.flat_map(|o| o.fused.clone()).collect();
         assert_eq!(fused, decode);
     }
+}
+
+/// Every layer puts its experts on the stacks in another order, 48 of them on a second one.
+fn whole_spec() -> WholeSpec {
+    let layer = |l: usize| {
+        let of = |e: usize| (e + 5 * l) % 128;
+        let second = |e| match of(e) {
+            n @ ..48 => ((n + 1 + n / 4 % 3) % 4) as i32,
+            _ => -1,
+        };
+        Stacks {
+            home: (0..128).map(|e| of(e) as u32 % 4).collect(),
+            second: (0..128).map(second).collect(),
+        }
+    };
+    WholeSpec {
+        checkpoint: "a/b".into(),
+        source: None,
+        passes: 28,
+        copies: 48,
+        layers: (0..30).map(layer).collect(),
+    }
+}
+
+fn whole(change: impl FnOnce(&mut WholeSpec, &mut Vec<u32>)) -> Result<NeuronStep, String> {
+    let mut of = whole_spec();
+    let mut tiles = vec![4, 16];
+    change(&mut of, &mut tiles);
+    let prefill = Some(PrefillSpec {
+        tiles,
+        reach: vec![4096, 8192, 12288],
+        whole: Some(of),
+    });
+    let spec = StepSpec {
+        prefill,
+        ..spec(&[1, 32], 16384)
+    };
+    lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec)
+}
+
+#[test]
+fn whole_experts_lie_on_the_stacks_of_their_file() {
+    let (_, chip) = chip(32, 16384);
+    let spec = whole_spec();
+    let whole = spec.assign(&chip, 30).unwrap();
+    assert_eq!(whole.held, 44);
+    for (l, homes) in (0..).zip(&whole.homes) {
+        for stack in 0..4 {
+            let on: Vec<usize> = whole.on(l, stack).collect();
+            assert_eq!(on.len(), 44);
+            // First those at home, each part in order.
+            assert!(on[..32].is_sorted() && on[..32].iter().all(|e| homes[*e].0 == stack));
+            assert!(on[32..].is_sorted() && on[32..].iter().all(|e| homes[*e].1 == Some(stack)));
+        }
+    }
+    let of = |tile: usize, p: usize, j: usize| {
+        let all = tiles_of(&whole::masks(4), 6);
+        all[p][tile * 128 + j]
+    };
+    // An expert moved from stack 0 to 1 takes one off the first and adds one to the second.
+    assert_eq!(
+        [of(5, 0, 0), of(5, 0, 1), of(5, 0, 11), of(5, 0, 12)],
+        [-2.0, -1.0, 0.0, 0.0]
+    );
+    let numbers = whole::numbers(&chip, 7, 2048, 28);
+    assert_eq!(numbers[..6], [1.0, 1.0, 24.0, 4096.0, 0.0, 14.0]);
+    assert_eq!(
+        numbers.len(),
+        128 * whole::number_columns(&chip, 2048, 28) as usize
+    );
+    let (sides, edges) = (whole::sides(&whole, 1), whole::edge_tiles(&whole, 4));
+    for (l, homes) in whole.homes.iter().enumerate() {
+        let edges =
+            |tile: usize, p: usize, j: usize| edges[p * 30 * 512 + l * 512 + tile * 128 + j];
+        for (e, (home, second)) in homes.iter().enumerate() {
+            let of = &sides[e * 180 + l * 6..][..6];
+            let (here, there) = (f32::from(*home == 1), f32::from(*second == Some(1)));
+            assert_eq!(of[..3], [here, there, here - there]);
+            assert_eq!(of[3], f32::from(*home < 2));
+            assert_eq!(of[4], f32::from(second.is_some_and(|s| s < 2)));
+            let place = whole.on(l as u32, 1).position(|x| x == e);
+            assert_eq!(of[5], place.map_or(0.0, |n| n as f32 + 1.0));
+            let edge = (0..128)
+                .filter(|k| edges(0, e, *k) == 1.0)
+                .collect::<Vec<_>>();
+            assert_eq!(edge.len(), usize::from(second.is_some()));
+            assert_eq!(edges(2, e, e), edge.len() as f32);
+            assert!(edge.iter().all(|k| edges(3, *k, e) == 1.0));
+        }
+    }
+}
+
+fn tiles_of(values: &[f32], tiles: usize) -> Vec<Vec<f32>> {
+    values.chunks(tiles * 128).map(<[f32]>::to_vec).collect()
+}
+
+#[test]
+fn a_run_of_whole_experts_reads_their_own_weights_and_can_refuse_rows() {
+    let step = whole(|_, _| ()).unwrap();
+    let of = |p: &&Program| matches!(p.role, Role::Prefill { .. }) && p.rows == 16;
+    let program = step.packet.programs.iter().find(of).unwrap();
+    assert!(!program.never_drops);
+    for (i, stage) in program.stages[..5].iter().enumerate() {
+        assert_eq!(
+            stage.short.iter().map(|s| s.reach).collect::<Vec<_>>(),
+            [4096, 8192, 12288]
+        );
+        let p = plan(&step, &format!("prefill_r16_c16384_{i}"));
+        let shape = |name: &str| p.arg(name).map(|a| a.shape.clone()).unwrap();
+        for (layer, name) in (6 * i..6 * i + 6).flat_map(|l| [(l, "in"), (l, "out")]) {
+            let want = match name {
+                "in" => [44 * 128, 4 * 7744],
+                _ => [44 * 704, 2816],
+            };
+            assert_eq!(shape(&format!("whole_{name}_{layer}")), want);
+        }
+        assert_eq!(shape("whole_table"), [30 * 44, 4352]);
+        assert_eq!(shape("whole_sides"), [128, 180]);
+        assert_eq!(shape("whole_edges"), [128, 30 * 512]);
+        assert_eq!(shape("store_own"), [8192, 2880]);
+        for name in [
+            "store",
+            "expert_table",
+            "piece_numbers",
+            "piece_masks",
+            "experts_in_0",
+        ] {
+            assert!(p.arg(name).is_none(), "{name}");
+        }
+        let experts = p.ops.iter().filter_map(|o| match &o.op {
+            Op::ExpertTurns { experts, .. } => Some((experts.tensor, experts.at, experts.of_model)),
+            _ => None,
+        });
+        let want = (6 * i as u32..).map(|l| (l, 0, 44 * l)).take(6);
+        assert!(experts.eq(want));
+        for (core, bindings) in stage.cores.iter().enumerate() {
+            let home = |arg: &str| {
+                let b = bindings.iter().find(|b| b.arg == arg).unwrap();
+                let t = &step.packet.tensors[b.tensor as usize];
+                (t.home as usize, t.kind == Kind::Shared)
+            };
+            assert_eq!(home("store_own"), (core / 2 * 2, true));
+            assert_eq!(home("store_other"), ((core / 2 ^ 1) * 2, true));
+        }
+    }
+    let error = |change: fn(&mut WholeSpec, &mut Vec<u32>)| whole(change).err().unwrap();
+    assert!(error(|_, tiles| *tiles = vec![4, 8]).contains("16 blocks"));
+    assert!(error(|w, _| w.layers.truncate(29)).contains("29 layers"));
+    assert!(error(|w, _| drop(w.layers[3].second.pop())).contains("layer 3: 128 homes and 127"));
+    assert!(error(|w, _| w.layers[4].second[0] = w.layers[4].home[0] as i32).contains("expert 0"));
+    assert!(error(|w, _| w.layers[5].second[0] = -2).contains("expert 0"));
+    assert!(error(|w, _| w.layers[6].home[127] = 9).contains("expert 127"));
+    assert!(error(|w, _| w.layers[7].home.swap_with_slice(&mut [0; 128])).contains("layer 7"));
+    assert!(error(|w, _| w.copies = 44).contains("not 32 and 11 a stack"));
+    assert!(error(|w, _| w.copies = 30).contains("30 second copies"));
+    assert!(error(|w, _| w.passes = 20).contains("20 passes"));
 }
 
 #[test]
@@ -1215,6 +1374,7 @@ fn no_address_wraps() {
         prefill: Some(PrefillSpec {
             tiles: vec![4],
             reach: vec![],
+            whole: None,
         }),
         ..spec(&[1, 32], 16384)
     };
@@ -1288,6 +1448,7 @@ fn a_prefill_that_is_not_covered_is_refused() {
             prefill: Some(PrefillSpec {
                 tiles: tiles.clone(),
                 reach: reach.clone(),
+                whole: None,
             }),
             ..spec(&[32], 16384)
         };

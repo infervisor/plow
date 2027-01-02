@@ -32,6 +32,42 @@ pub fn experts_of(shape: &ModelShape, layer: u32) -> LayerExperts {
 pub const DENSE_BY_ROW: &str = "dense_by_row.bin";
 pub const SCALES_BY_ROW: &str = "scales_by_row.bin";
 
+/// Root mean square of a row's hidden values in FP8 where a core runs whole experts: `HIDDEN_RMS` of whole_experts.py.
+/// One of 704 can be 26.5 times as large, and FP8 ends at 240.
+const WHOLE_RMS: f64 = 8.0;
+
+/// Where whole experts lie, for a run whose cores each compute all hidden features of one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WholeExperts {
+    /// Experts that a stack holds of each layer.
+    pub held: u32,
+    /// By layer and expert: its home stack, and the one with its second copy.
+    pub homes: Vec<Vec<(u32, Option<u32>)>>,
+}
+
+impl WholeExperts {
+    /// The experts of `stack` in the order of its tensors.
+    pub fn on(&self, layer: u32, stack: u32) -> impl Iterator<Item = usize> + '_ {
+        let homes = &self.homes[layer as usize];
+        let of = |own: fn(&(u32, Option<u32>)) -> Option<u32>| {
+            let all = homes.iter().enumerate();
+            all.filter_map(move |(e, h)| (own(h) == Some(stack)).then_some(e))
+        };
+        of(|h| Some(h.0)).chain(of(|h| h.1))
+    }
+
+    /// Where a layer's experts start: a tensor of its own, so that the row which tells a load to do nothing lies
+    /// past its end and below 4 GiB, and a part of `whole_table`.
+    pub fn of_layer(&self, layer: u32) -> LayerExperts {
+        LayerExperts {
+            tensor: layer,
+            at: 0,
+            of_model: layer * self.held,
+        }
+    }
+}
+
 /// The checkpoint, by tensor name.
 pub trait Tensors: Sync {
     fn shape(&self, name: &str) -> Packed<&[u64]>;
@@ -49,6 +85,9 @@ pub struct PackedWeights {
     /// The dense matrices again, for the programs that split their rows over the cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_row: Option<Packing>,
+    /// The experts again, for the programs that run whole ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<WholeExperts>,
     /// The files that come from the checkpoint. No bundle holds one.
     pub files: BTreeMap<String, PackedFile>,
     /// The packet's other weights: plow made them from the config alone.
@@ -87,7 +126,12 @@ impl PackedWeights {
             layout: &self.layout,
             halved: halved(),
         };
-        packer.write(&self.packing, self.by_row.as_ref(), &files)?;
+        packer.write(
+            &self.packing,
+            self.by_row.as_ref(),
+            self.whole.as_ref(),
+            &files,
+        )?;
         let written = files.written();
         if written == self.files {
             return Ok(());
@@ -308,7 +352,13 @@ type Packed<T> = Result<T, String>;
 
 impl Packer<'_> {
     /// Every file of both packings and of the layout that `files` expects.
-    pub fn write(&self, pack: &Packing, by_row: Option<&Packing>, files: &Files) -> Packed<()> {
+    pub fn write(
+        &self,
+        pack: &Packing,
+        by_row: Option<&Packing>,
+        whole: Option<&WholeExperts>,
+        files: &Files,
+    ) -> Packed<()> {
         let raw = |name: String, bytes: &[u8]| files.put(&name, |out| write(out, bytes));
         for (c, t) in self.constants(pack)?.iter().enumerate() {
             raw(format!("constants.c{c}.bin"), &le_bytes(t))?;
@@ -326,6 +376,13 @@ impl Packer<'_> {
         files.put("router.bin", |out| self.router(out))?;
         files.put("embedding.bin", |out| self.embedding(out))?;
         let layers = self.layout.layers;
+        let of_model = |w: &WholeExperts| {
+            let of_layer = |l: &Vec<_>| l.len() == self.layout.shape.experts as usize;
+            w.homes.len() == layers as usize && w.homes.iter().all(of_layer)
+        };
+        if !whole.is_none_or(of_model) {
+            return Err("the homes of whole experts are not this model's".into());
+        }
         std::thread::scope(|s| {
             let mut jobs = vec![];
             for c in 0..self.layout.cores {
@@ -348,6 +405,12 @@ impl Packer<'_> {
                         files.put(&name, |out| self.expert_table(q, out))
                     }));
                 }
+                if let Some(whole) = whole {
+                    jobs.push(s.spawn(move || {
+                        let name = format!("whole_table.s{q}.bin");
+                        files.put(&name, |out| self.whole_table(whole, q, out))
+                    }));
+                }
                 for g in 0..layers.div_ceil(EXPERT_LAYERS) {
                     jobs.push(s.spawn(move || {
                         let first = g * EXPERT_LAYERS;
@@ -355,8 +418,17 @@ impl Packer<'_> {
                         let names = ["in", "out"].map(|d| format!("experts_{d}_{g}.s{q}.bin"));
                         files.put_all(&[&names[0], &names[1]], |out| {
                             let (into, back) = out.split_at_mut(1);
-                            self.experts(q, of, &mut into[0], &mut back[0])
-                        })
+                            self.experts(q, of.clone(), &mut into[0], &mut back[0])
+                        })?;
+                        for (whole, l) in whole.iter().flat_map(|w| of.clone().map(move |l| (w, l)))
+                        {
+                            let names = ["in", "out"].map(|d| format!("whole_{d}_{l}.s{q}.bin"));
+                            files.put_all(&[&names[0], &names[1]], |out| {
+                                let (into, back) = out.split_at_mut(1);
+                                self.whole_experts(whole, q, l, &mut into[0], &mut back[0])
+                            })?;
+                        }
+                        Ok(())
                     }));
                 }
             }
@@ -576,35 +648,93 @@ impl Packer<'_> {
         into: &mut dyn Write,
         back: &mut dyn Write,
     ) -> Packed<()> {
-        let s = &self.layout.shape;
-        let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
-        let (w, h) = (s.expert_hidden as usize, k * p);
+        let (w, h) = self.expert();
         let inner = w * self.layout.stacks as usize;
         let first = stack as usize * w;
         for l in layers {
-            let gate_up = self.layer(l, "experts.gate_up_proj");
-            let gate_up = self.bytes(&gate_up, "F8_E4M3", &[e, 2 * inner, h])?;
-            let down = self.layer(l, "experts.down_proj");
-            let down = self.bytes(&down, "F8_E4M3", &[e, h, inner])?;
+            let (gate_up, down) = self.of_experts(l)?;
             let mut packed = vec![0u8; 2 * w * h];
-            for x in 0..e {
-                let of = &gate_up[x * 2 * inner * h..][..2 * inner * h];
-                for (half, row) in (0..2 * w).map(|i| (i / w, i % w)) {
-                    let from = &of[(half * inner + first + row) * h..][..h];
-                    for (col, code) in from.iter().enumerate() {
-                        let (tile, part) = (col / p, col % p);
-                        packed[part * 2 * k * w + (half * k + tile) * w + row] =
-                            self.halved[*code as usize];
-                    }
-                }
+            for x in 0..self.layout.shape.experts as usize {
+                self.gate_up(
+                    &gate_up[x * 2 * inner * h..],
+                    stack as usize,
+                    1,
+                    &mut packed,
+                );
                 write(into, &packed)?;
                 let of = &down[x * h * inner..][..h * inner];
-                let codes = (0..w * h).map(|i| of[(i % h) * inner + first + i / h]);
-                let codes: Vec<u8> = codes.map(|c| self.halved[c as usize]).collect();
-                write(back, &codes)?;
+                write(back, &self.down(of, first..first + w))?;
             }
         }
         Ok(())
+    }
+
+    /// All hidden features of the experts that `stack` holds of a layer: `whole_in [held x 128, stacks x 2 x tiles x w]`
+    /// is what `experts_in` has of them on one stack after the other, and `whole_out [held x stacks x w, tiles x 128]`.
+    fn whole_experts(
+        &self,
+        whole: &WholeExperts,
+        stack: u32,
+        layer: u32,
+        into: &mut dyn Write,
+        back: &mut dyn Write,
+    ) -> Packed<()> {
+        let (w, h) = self.expert();
+        let quarters = self.layout.stacks as usize;
+        let inner = w * quarters;
+        let (gate_up, down) = self.of_experts(layer)?;
+        let mut packed = vec![0u8; 2 * inner * h];
+        for x in whole.on(layer, stack) {
+            for q in 0..quarters {
+                self.gate_up(&gate_up[x * 2 * inner * h..], q, quarters, &mut packed);
+            }
+            write(into, &packed)?;
+            write(
+                back,
+                &self.down(&down[x * h * inner..][..h * inner], 0..inner),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Hidden features of an expert on one stack, and its inputs.
+    fn expert(&self) -> (usize, usize) {
+        let s = &self.layout.shape;
+        (s.expert_hidden as usize, (s.hidden * PARTITIONS) as usize)
+    }
+
+    /// Gate and up, then down, of all experts of a layer.
+    fn of_experts(&self, l: u32) -> Packed<(Vec<u8>, Vec<u8>)> {
+        let ((w, h), e) = (self.expert(), self.layout.shape.experts as usize);
+        let inner = w * self.layout.stacks as usize;
+        let gate_up = self.layer(l, "experts.gate_up_proj");
+        let gate_up = self.bytes(&gate_up, "F8_E4M3", &[e, 2 * inner, h])?;
+        let down = self.layer(l, "experts.down_proj");
+        Ok((gate_up, self.bytes(&down, "F8_E4M3", &[e, h, inner])?))
+    }
+
+    /// Share `quarter` of an expert's gate and up, as the one of `quarters` shares that a partition has side by side.
+    fn gate_up(&self, of: &[u8], quarter: usize, quarters: usize, packed: &mut [u8]) {
+        let ((w, h), p) = (self.expert(), PARTITIONS as usize);
+        let (inner, k) = (w * self.layout.stacks as usize, h / p);
+        let share = 2 * k * w;
+        let at = if quarters > 1 { quarter * share } else { 0 };
+        for (half, row) in (0..2 * w).map(|i| (i / w, i % w)) {
+            let from = &of[(half * inner + quarter * w + row) * h..][..h];
+            for (col, code) in from.iter().enumerate() {
+                let (tile, part) = (col / p, col % p);
+                packed[part * quarters * share + at + (half * k + tile) * w + row] =
+                    self.halved[*code as usize];
+            }
+        }
+    }
+
+    /// An expert's down, a row for each of the features `hidden`.
+    fn down(&self, of: &[u8], hidden: Range<usize>) -> Vec<u8> {
+        let (w, h) = self.expert();
+        let inner = w * self.layout.stacks as usize;
+        let codes = hidden.flat_map(|j| (0..h).map(move |i| of[i * inner + j]));
+        codes.map(|c| self.halved[c as usize]).collect()
     }
 
     /// `expert_scale [layers, 128, experts x (4 + tiles)]`: gate, up (two tiles each), then down.
@@ -658,50 +788,55 @@ impl Packer<'_> {
     /// is at most that times the longest row of weights.
     pub fn expert_table(&self, stack: u32, out: &mut dyn Write) -> Packed<()> {
         let s = &self.layout.shape;
-        let (e, h, w) = (
-            s.experts as usize,
-            (s.hidden * PARTITIONS) as usize,
-            s.expert_hidden as usize,
-        );
-        let (inner, first) = (w * self.layout.stacks as usize, stack as usize * w);
-        let (wide, outputs) = (piece_columns(s) as usize, down_column(s) as usize);
-        let value = self.halved.map(fp8);
-        let norm = (16.0 * (w as f64).sqrt()) as f32;
+        let (wide, w) = (piece_columns(s) as usize, s.expert_hidden as usize);
+        let first = stack as usize * w;
         for l in 0..self.layout.layers {
-            let gate_up = self.float(&self.layer(l, "experts.gate_up_proj.weight_scale"))?;
-            let scale = self.float(&self.layer(l, "experts.down_proj.weight_scale"))?;
-            if gate_up.len() != e * 2 * inner || scale.len() != e * h {
-                return Err(format!("layer {l}: expert scales of another shape"));
-            }
-            let down = self.layer(l, "experts.down_proj");
-            let down = self.bytes(&down, "F8_E4M3", &[e, h, inner])?;
-            let mut packed = vec![0f32; e * wide];
+            let of = self.expert_scales(l)?;
+            let mut packed = vec![0f32; s.experts as usize * wide];
             for (x, row) in packed.chunks_exact_mut(wide).enumerate() {
-                for (half, to) in [0, w].into_iter().enumerate() {
-                    let of = &gate_up[(x * 2 + half) * inner + first..][..w];
-                    row[to..to + w]
-                        .iter_mut()
-                        .zip(of)
-                        .for_each(|(r, v)| *r = 2.0 * v);
-                }
-                let (row, to) = row.split_at_mut(outputs);
-                let mut largest = 0f32;
-                for (i, to) in to.iter_mut().enumerate() {
-                    let codes = &down[(x * h + i) * inner + first..][..w];
-                    let square: f32 = codes.iter().map(|c| value[*c as usize].powi(2)).sum();
-                    *to = 2.0 * scale[x * h + i];
-                    largest = largest.max(square.sqrt() * *to);
-                }
-                let fit = 230.0 / (norm * largest);
-                if !fit.is_finite() {
-                    return Err(format!("layer {l}, expert {x}: no output at all"));
-                }
-                to.iter_mut().for_each(|v| *v *= fit);
-                row[2 * w] = 1.0 / fit;
+                of.fill(x, &[first..first + w], first..first + w, 16.0, row)
+                    .map_err(|e| format!("layer {l}, expert {x}: {e}"))?;
             }
             write(out, &bf16_bytes(&packed))?;
         }
         Ok(())
+    }
+
+    /// The same for the whole experts that `stack` holds, `whole_table [layers x held, whole_columns]`: gate and up
+    /// by quarters of the hidden features, as `whole_in` has them.
+    fn whole_table(&self, whole: &WholeExperts, stack: u32, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.layout.shape;
+        let (w, quarters) = (s.expert_hidden as usize, self.layout.stacks as usize);
+        let shares: Vec<_> = (0..quarters).map(|q| q * w..(q + 1) * w).collect();
+        for l in 0..self.layout.layers {
+            let of = self.expert_scales(l)?;
+            for x in whole.on(l, stack) {
+                let mut row = vec![0f32; whole_columns(s, self.layout.stacks) as usize];
+                of.fill(x, &shares, 0..quarters * w, WHOLE_RMS, &mut row)
+                    .map_err(|e| format!("layer {l}, expert {x}: {e}"))?;
+                write(out, &bf16_bytes(&row))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expert_scales(&self, l: u32) -> Packed<ExpertScales> {
+        let ((w, h), e) = (self.expert(), self.layout.shape.experts as usize);
+        let inner = w * self.layout.stacks as usize;
+        let gate_up = self.float(&self.layer(l, "experts.gate_up_proj.weight_scale"))?;
+        let scale = self.float(&self.layer(l, "experts.down_proj.weight_scale"))?;
+        if gate_up.len() != e * 2 * inner || scale.len() != e * h {
+            return Err(format!("layer {l}: expert scales of another shape"));
+        }
+        let down = self.layer(l, "experts.down_proj");
+        Ok(ExpertScales {
+            inner,
+            outputs: h,
+            gate_up,
+            scale,
+            down: self.bytes(&down, "F8_E4M3", &[e, h, inner])?,
+            value: self.halved.map(fp8),
+        })
     }
 
     pub fn embedding(&self, out: &mut dyn Write) -> Packed<()> {
@@ -717,6 +852,52 @@ impl Packer<'_> {
     }
 }
 
+/// What the scales of a layer's experts are made of.
+struct ExpertScales {
+    inner: usize,
+    outputs: usize,
+    gate_up: Vec<f32>,
+    scale: Vec<f32>,
+    down: Vec<u8>,
+    value: [f32; 256],
+}
+
+impl ExpertScales {
+    /// A row of `expert_table`: gate and up of each of `shares`, one over the fit, and the outputs of the features
+    /// `hidden` whose root mean square is `rms`.
+    fn fill(
+        &self,
+        x: usize,
+        shares: &[Range<usize>],
+        hidden: Range<usize>,
+        rms: f64,
+        row: &mut [f32],
+    ) -> Packed<()> {
+        let of = |half: usize, share: &Range<usize>| {
+            let at = (x * 2 + half) * self.inner;
+            self.gate_up[at + share.start..at + share.end].iter()
+        };
+        let scales = shares.iter().flat_map(|s| of(0, s).chain(of(1, s)));
+        let (row, to) = row.split_at_mut(row.len() - self.outputs);
+        row.iter_mut().zip(scales).for_each(|(r, v)| *r = 2.0 * v);
+        let norm = (rms * (hidden.len() as f64).sqrt()) as f32;
+        let mut largest = 0f32;
+        for (i, to) in to.iter_mut().enumerate() {
+            let codes = &self.down[(x * self.outputs + i) * self.inner..][hidden.clone()];
+            let square: f32 = codes.iter().map(|c| self.value[*c as usize].powi(2)).sum();
+            *to = 2.0 * self.scale[x * self.outputs + i];
+            largest = largest.max(square.sqrt() * *to);
+        }
+        let fit = 230.0 / (norm * largest);
+        if !fit.is_finite() {
+            return Err("no output at all".into());
+        }
+        to.iter_mut().for_each(|v| *v *= fit);
+        row[2 * hidden.len()] = 1.0 / fit;
+        Ok(())
+    }
+}
+
 fn write(out: &mut dyn Write, bytes: &[u8]) -> Packed<()> {
     out.write_all(bytes).map_err(|e| e.to_string())
 }
@@ -728,6 +909,12 @@ fn down_column(s: &ModelShape) -> u32 {
 
 pub fn piece_columns(s: &ModelShape) -> u32 {
     down_column(s) + s.hidden * PARTITIONS
+}
+
+/// Columns of `whole_table`: gate and up, one over the fit in a tile of its own, and the outputs.
+pub fn whole_columns(s: &ModelShape, stacks: u32) -> u32 {
+    let hidden = s.expert_hidden * stacks;
+    (2 * hidden + 1).next_multiple_of(PARTITIONS) + s.hidden * PARTITIONS
 }
 
 /// The value of a trn2 `float8_e4m3` code.
@@ -960,18 +1147,31 @@ pub mod tiny {
             expect.push((format!("experts_out_0.s{s}.bin"), 256));
             expect.push((format!("expert_scale.s{s}.bin"), 128 * 2 * 5 * 4));
         }
+        // Either expert on two stacks: each stack has one.
+        let whole = WholeExperts {
+            held: 1,
+            homes: vec![vec![(0, Some(1)), (3, Some(2))]],
+        };
+        for s in 0..4 {
+            expect.push((format!("whole_in_0.s{s}.bin"), 128 * 8));
+            expect.push((format!("whole_out_0.s{s}.bin"), 4 * 128));
+            expect.push((format!("whole_table.s{s}.bin"), 2 * 256));
+        }
         let files = Files::new(dir, expect.into_iter().collect());
         let packer = Packer {
             checkpoint,
             layout: &layout,
             halved: halved(),
         };
-        packer.write(&packing, Some(&by_row), &files).unwrap();
+        packer
+            .write(&packing, Some(&by_row), Some(&whole), &files)
+            .unwrap();
         PackedWeights {
             version: PackedWeights::VERSION,
             layout,
             packing,
             by_row: Some(by_row),
+            whole: Some(whole),
             files: files.written(),
             made: ["ranks.bin".to_string()].into(),
         }
@@ -1075,7 +1275,7 @@ mod tests {
         };
         let mut checkpoint = tiny::Checkpoint::new();
         let plan = tiny::emit(&checkpoint, &at("build"));
-        assert_eq!(plan.files.len(), 40);
+        assert_eq!(plan.files.len(), 52);
         let of = |name: &str| std::fs::read(root.join("build").join(name)).unwrap();
         let (by_core, by_row) = (
             (0..8).map(|c| of(&format!("dense.c{c}.bin"))),
@@ -1087,6 +1287,24 @@ mod tests {
             for p in 0..128 {
                 let row = &by_row[((load * 128 + p) * 3 + at) * 128..][..128];
                 assert!(row == &core[p * 128..][..128], "tile {tile}");
+            }
+        }
+        // A whole expert is what the four stacks have of it, one behind the other.
+        for (stack, expert) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            let (into, back) = (
+                of(&format!("whole_in_0.s{stack}.bin")),
+                of(&format!("whole_out_0.s{stack}.bin")),
+            );
+            for quarter in 0..4 {
+                let of_all = |d: &str| of(&format!("experts_{d}_0.s{quarter}.bin"));
+                let share = &of_all("in")[expert * 256..][..256];
+                for p in 0..128 {
+                    assert_eq!(into[p * 8 + quarter * 2..][..2], share[p * 2..][..2]);
+                }
+                assert_eq!(
+                    back[quarter * 128..][..128],
+                    of_all("out")[expert * 128..][..128]
+                );
             }
         }
         let packet = tiny::packet(&plan);
@@ -1104,7 +1322,7 @@ mod tests {
         let down = checkpoint.0.get_mut("layers.0.experts.down_proj").unwrap();
         down.2[5] ^= 0x10;
         let e = read.rebuild(&checkpoint, &at("other")).unwrap_err();
-        assert!(e.starts_with("1 of 40 packed files differ"), "{e}");
+        assert!(e.starts_with("3 of 52 packed files differ"), "{e}");
         assert!(e.contains("experts_out_0.s1.bin"), "{e}");
         let mut newer: serde_json::Value = serde_json::from_slice(&json).unwrap();
         newer["version"] = 2.into();

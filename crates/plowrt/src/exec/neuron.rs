@@ -396,7 +396,9 @@ impl NeuronPrograms {
     fn clear_state(&self) -> Result<()> {
         for (i, t) in self.tensors.iter().enumerate() {
             match t.kind {
-                Kind::State | Kind::Scratch | Kind::NextToken => self.memory[i][0].zero()?,
+                Kind::State | Kind::Scratch | Kind::Shared | Kind::NextToken => {
+                    self.memory[i][0].zero()?
+                }
                 Kind::StateFrom { .. } => self.memory[i][0].write(0, &self.initial[&i])?,
                 Kind::Weight { .. } | Kind::Copies | Kind::Sampled | Kind::Dropped => {}
                 Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. } | Kind::Draw { .. } => {

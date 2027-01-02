@@ -59,6 +59,9 @@ pub enum Kind {
     Copies,
     /// Handed from one stage of a program to the next. No run reads what an earlier one left.
     Scratch,
+    /// The same, written by several cores at once, each of them rows of its own. Which ones follows from the routing
+    /// of the run, so that nothing here can check it.
+    Shared,
     /// Each slot's next token id. The host writes it when a sequence starts; a decode run updates it.
     NextToken,
     /// Token ids a run sampled, one per row, for the host. From [`NAN_ID`] on: the row's values were NaN.
@@ -193,6 +196,7 @@ impl Kind {
             Kind::State
             | Kind::Copies
             | Kind::Scratch
+            | Kind::Shared
             | Kind::NextToken
             | Kind::Sampled
             | Kind::Dropped
@@ -525,7 +529,12 @@ impl NeuronPacket {
                     .map_err(|e| format!("{} core {core}: {e}", s.neff))?;
             }
             // The cores of a stage run at once.
-            let out = s.cores.iter().flatten().filter(|b| b.io == Io::Out);
+            let shared = |b: &Binding| {
+                let t = self.tensors.get(b.tensor as usize);
+                t.is_some_and(|t| t.kind == Kind::Shared)
+            };
+            let out = s.cores.iter().flatten();
+            let out = out.filter(|b| b.io == Io::Out && !shared(b));
             let mut out: Vec<_> = out.map(|b| (b.tensor, b.offset, b.bytes)).collect();
             out.sort_unstable();
             if let Some(w) = out

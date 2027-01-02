@@ -12,14 +12,15 @@ use plow_asset::neuron_packet::{
     TileState, IN_PLACE, VERSION,
 };
 use plow_asset::neuron_weights::{
-    bf16_bytes, halved, le_bytes, piece_columns, Files, Layout, PackedWeights, Packer, Packing,
-    DENSE_BY_ROW, EXPERT_LAYERS, SCALES_BY_ROW,
+    bf16_bytes, halved, le_bytes, piece_columns, whole_columns, Files, Layout, PackedWeights,
+    Packer, Packing, WholeExperts, DENSE_BY_ROW, EXPERT_LAYERS, SCALES_BY_ROW,
 };
 use plow_asset::step_plan::{Arg, Cache, Op, Span, StepOp, StepPlan, RANK_COLUMNS};
 use plow_asset::tile_program::{bytes_of, Io};
 
 use super::tables::{self, StoreColumn, CACHE_COLUMNS, SEAL_COLUMNS, SLOT_COLUMNS, STORE_COLUMNS};
-use super::tiles::{self, Run, INDEX_COLUMNS};
+use super::tiles::{self, Form, Run, INDEX_COLUMNS};
+use super::whole;
 use super::{step_plan, Chip, ExpertSlots, Experts, Step, StepSpec, BLOCK, CHUNK, TOP_K};
 use crate::checkpoint::TensorReader;
 use crate::config::Cfg;
@@ -48,6 +49,7 @@ pub struct NeuronStep {
     runs: Vec<Run>,
     pack: Packing,
     by_row: Option<Packing>,
+    whole: Option<WholeExperts>,
 }
 
 /// How the cores share a tensor.
@@ -56,6 +58,8 @@ enum Share {
     Core,
     /// One per HBM stack: both of its cores read it at the full rate.
     Stack,
+    /// That of the other stack of the half.
+    OtherStack,
     /// One per half of the chip, for what the host writes: fewer writes, and the far stack reads it slower.
     Half,
 }
@@ -108,7 +112,9 @@ fn elements(shape: &[u32]) -> u64 {
 }
 
 /// The arguments an op reads and those it updates in place.
-fn touches(op: &Op, by_row: bool) -> (Vec<String>, Vec<String>) {
+fn touches(op: &Op, run: Option<&Run>) -> (Vec<String>, Vec<String>) {
+    let by_row = run.is_some_and(Run::by_row);
+    let whole = run.and_then(Run::whole).is_some();
     let (reads, writes): (Vec<&str>, Vec<&str>) = match op {
         Op::KeysValues { .. } | Op::Queries { .. } | Op::Linear { .. } | Op::GatedLinear { .. }
             if by_row =>
@@ -185,6 +191,7 @@ fn touches(op: &Op, by_row: bool) -> (Vec<String>, Vec<String>) {
                 "piece_masks",
             ];
             reads.retain(|name| !by_row || *name != "own_index");
+            reads.retain(|name| !whole || !name.starts_with("piece_"));
             (reads, vec![])
         }
         Op::EmbedTiles { .. } => (vec!["embedding", "tokens"], vec![]),
@@ -201,6 +208,20 @@ fn touches(op: &Op, by_row: bool) -> (Vec<String>, Vec<String>) {
             ],
         ),
         Op::KeepTilesGlobal { .. } => (vec![], vec!["global_kv", "global_open", "global_scale"]),
+        Op::PlanTurns {
+            passes: Some(_), ..
+        } => (
+            vec!["whole_numbers", "whole_masks", "whole_sides", "whole_edges"],
+            vec![],
+        ),
+        Op::ExpertTurns { experts, .. } if whole => {
+            let weights = ["in", "out"].map(|d| format!("whole_{d}_{}", experts.tensor));
+            let reads = weights.into_iter().chain(["whole_table".into()]);
+            return (
+                reads.collect(),
+                ["store_own", "store_other"].map(String::from).into(),
+            );
+        }
         Op::ExpertPieces { experts, .. } | Op::ExpertTurns { experts, .. } => {
             let weights = ["in", "out"].map(|d| format!("experts_{d}_{}", experts.tensor));
             let reads = weights.into_iter().chain(["expert_table".into()]);
@@ -240,6 +261,7 @@ struct Builder<'a> {
     cfg: &'a Cfg,
     pack: &'a Packing,
     by_row: Option<&'a Packing>,
+    whole: Option<&'a WholeExperts>,
     context: u32,
     tensors: Vec<PlacedTensor>,
     index: HashMap<String, u32>,
@@ -469,7 +491,6 @@ impl Builder<'_> {
         let run = spec.run?;
         let (chip, tiles, rows, own) = (run.chip, run.tiles, run.rows(), run.own_rows());
         let (s, p, context) = (chip.shape, PARTITIONS, self.context);
-        let own_name = name.to_string();
         let by_position = |dtype, shape: &[u32], share, table: Box<dyn Fn(u32) -> Table>| {
             let kind = Box::new(move |holder| Kind::ByPosition(table(holder)));
             used(&format!("{name}.{}", spec.name), dtype, shape, share, kind)
@@ -489,9 +510,13 @@ impl Builder<'_> {
                 let kind = Box::new(move |holder| Kind::Weight { file: file(holder) });
                 used(tensor, dtype, shape, share, kind)
             };
-        let same = move || -> Box<dyn Fn(u32) -> String> {
-            let file = format!("{own_name}.bin");
+        let same = || -> Box<dyn Fn(u32) -> String> {
+            let file = format!("{name}.bin");
             Box::new(move |_| file.clone())
+        };
+        let by_stack = || -> Box<dyn Fn(u32) -> String> {
+            let name = name.to_string();
+            Box::new(move |stack| format!("{name}.s{stack}.bin"))
         };
         Some(match name {
             "tile_rope" => {
@@ -597,6 +622,47 @@ impl Builder<'_> {
                 let shape = [p, self.by_row?.columns];
                 weight(name, Fp32, &shape, Share::Stack, file)
             }
+            // What the experts give, by row and choice, and the scale of each, for the rows of a stack's two cores. A
+            // core of the other stack writes them too, and what no core of its half has run is added with weight zero.
+            "store_own" | "store_other" => {
+                let share = match name {
+                    "store_own" => Share::Stack,
+                    _ => Share::OtherStack,
+                };
+                let shape = [
+                    2 * own * chip.cores_per_stack * whole::choices_of(&chip),
+                    s.hidden * p + p / 2,
+                ];
+                let tensor = format!("store.{}", spec.name);
+                used(&tensor, Fp8E4m3, &shape, share, Box::new(|_| Kind::Shared))
+            }
+            "whole_numbers" => {
+                let passes = run.whole()?;
+                let file = move |c| format!("whole_numbers.p{passes}.g{}.bin", chip.group_rank(c));
+                let shape = [p, whole::number_columns(&chip, run.rows(), passes)];
+                weight(name, Fp32, &shape, Share::Core, Box::new(file))
+            }
+            "whole_masks" => {
+                let shape = [p, whole::MASK_TILES * p];
+                weight(name, Bf16, &shape, Share::Stack, same())
+            }
+            "whole_sides" | "whole_edges" | "whole_table" => {
+                let (layers, held) = (self.cfg.layers, self.whole?.held);
+                let (dtype, shape) = match name {
+                    "whole_sides" => (Fp32, [p, layers * whole::SIDES]),
+                    "whole_edges" => (Bf16, [p, layers * whole::EDGE_TILES * p]),
+                    _ => (Bf16, [layers * held, whole_columns(&s, chip.stacks())]),
+                };
+                weight(name, dtype, &shape, Share::Stack, by_stack())
+            }
+            _ if name.starts_with("whole_in_") || name.starts_with("whole_out_") => {
+                let (held, hidden) = (self.whole?.held, chip.stacks() * s.expert_hidden);
+                let shape = match name.starts_with("whole_in_") {
+                    true => [held * p, 2 * s.hidden * hidden],
+                    false => [held * hidden, s.hidden * p],
+                };
+                weight(name, Fp8E4m3, &shape, Share::Stack, by_stack())
+            }
             "expert_table" => {
                 let shape = [self.cfg.layers * s.experts, piece_columns(&s)];
                 let file = Box::new(|stack| format!("expert_table.s{stack}.bin"));
@@ -637,7 +703,7 @@ impl Builder<'_> {
     fn place(&mut self, u: &Use, holder: u32, chip: &Chip) -> u32 {
         let (name, home) = match u.share {
             Share::Core => (format!("{}.c{holder}", u.tensor), holder),
-            Share::Stack => (
+            Share::Stack | Share::OtherStack => (
                 format!("{}.s{holder}", u.tensor),
                 holder * chip.cores_per_stack,
             ),
@@ -672,7 +738,7 @@ impl Builder<'_> {
         for (i, ops) in spec.stages.iter().enumerate() {
             let (mut args, mut writes) = (vec![], BTreeSet::new());
             for op in ops {
-                let (read, written) = touches(&op.op, by_row);
+                let (read, written) = touches(&op.op, spec.run.as_ref());
                 writes.extend(written.iter().cloned());
                 for name in read.into_iter().chain(written) {
                     if !args.contains(&name) {
@@ -695,6 +761,7 @@ impl Builder<'_> {
                     let holder = match u.share {
                         Share::Core => core,
                         Share::Stack => chip.stack(core),
+                        Share::OtherStack => chip.stack(core) ^ 1,
                         Share::Half => core / chip.cores_per_half,
                     };
                     let size = bytes_of(u.dtype);
@@ -785,7 +852,7 @@ impl Builder<'_> {
             rows: spec.rows,
             slots: chip.slots,
             context: self.context,
-            never_drops: by_row,
+            never_drops: matches!(spec.run.map(|r| r.form), Some(Form::ByRow { .. })),
             stages,
         });
         Ok(())
@@ -826,6 +893,10 @@ fn skipped(chip: &Chip, run: Option<&Run>) -> Vec<(&'static str, u64)> {
         ("experts_out", tables::PAST),
         ("experts_out", 2 * tables::PAST),
         ("store", tables::PAST),
+        ("store", whole::PAST),
+        ("whole_in", whole::PAST),
+        ("whole_out", whole::PAST),
+        ("whole_table", whole::PAST),
     ];
     if let Some(run) = run {
         let unused = run.index_entry(0, 0);
@@ -957,6 +1028,7 @@ impl NeuronStep {
         prefills: Vec<Prefill>,
         pack: Packing,
         by_row: Option<Packing>,
+        whole: Option<WholeExperts>,
     ) -> Result<NeuronStep, String> {
         let (context, entries) = (spec.context, spec.entries);
         let isa = level.neuron().ok_or("not a NeuronCore")?;
@@ -965,6 +1037,7 @@ impl NeuronStep {
             cfg: &cfg,
             pack: &pack,
             by_row: by_row.as_ref(),
+            whole: whole.as_ref(),
             context,
             tensors: vec![],
             index: HashMap::new(),
@@ -1056,12 +1129,14 @@ impl NeuronStep {
             runs,
             pack,
             by_row,
+            whole,
         };
         step.check_placement()?;
         Ok(step)
     }
 
-    /// No core reads outside its own stack, except what the host writes for a run.
+    /// No core reads outside its own stack, except what the host writes for a run and what the cores of a half write
+    /// for one another.
     fn check_placement(&self) -> Result<(), String> {
         let chip = &self.rungs[0];
         for s in self.packet.programs.iter().flat_map(|p| &p.stages) {
@@ -1069,7 +1144,8 @@ impl NeuronStep {
                 let of = |b: &Binding| &self.packet.tensors[b.tensor as usize];
                 let other = |t: &PlacedTensor| chip.stack(t.home) != chip.stack(core);
                 let mut far = bindings.iter().map(of).filter(|t| other(t));
-                if let Some(t) = far.find(|t| !t.kind.is_host_written()) {
+                let may_be = |t: &PlacedTensor| t.kind.is_host_written() || t.kind == Kind::Shared;
+                if let Some(t) = far.find(|t| !may_be(t)) {
                     return Err(format!("{} core {core}: {} is not near", s.neff, t.name));
                 }
             }
@@ -1136,12 +1212,18 @@ impl NeuronStep {
             halved: halved(),
         };
         check_expert_norms(&packer)?;
-        packer.write(&self.pack, self.by_row.as_ref(), &files)?;
+        packer.write(
+            &self.pack,
+            self.by_row.as_ref(),
+            self.whole.as_ref(),
+            &files,
+        )?;
         let plan = PackedWeights {
             version: PackedWeights::VERSION,
             layout,
             packing: self.pack.clone(),
             by_row: self.by_row.clone(),
+            whole: self.whole.clone(),
             files: files.written(),
             made: self.weights().filter(|f| tables.contains_key(f)).collect(),
         };
@@ -1302,11 +1384,34 @@ impl NeuronStep {
                 out.insert(format!("query_at.g{g}.bin"), ints(vec![run.query_at(g)]));
             }
         }
-        for h in 0..chip.cores_per_stack {
-            let file = format!("piece_numbers.r{tiles}.h{h}.bin");
-            out.insert(file, le_bytes(&run.piece_numbers(h)));
+        if let Some((passes, whole)) = run.whole().zip(self.whole.as_ref()) {
+            // By the place in its half: nothing else of a core is in them.
+            for g in 0..chip.cores_per_half {
+                let numbers = whole::numbers(chip, g, run.rows(), passes);
+                out.insert(
+                    format!("whole_numbers.p{passes}.g{g}.bin"),
+                    le_bytes(&numbers),
+                );
+            }
+            out.insert(
+                "whole_masks.bin".into(),
+                bf16_bytes(&whole::masks(chip.stacks())),
+            );
+            for s in 0..chip.stacks() {
+                out.insert(
+                    format!("whole_sides.s{s}.bin"),
+                    le_bytes(&whole::sides(whole, s)),
+                );
+                let edges = whole::edge_tiles(whole, chip.stacks());
+                out.insert(format!("whole_edges.s{s}.bin"), bf16_bytes(&edges));
+            }
+        } else {
+            for h in 0..chip.cores_per_stack {
+                let file = format!("piece_numbers.r{tiles}.h{h}.bin");
+                out.insert(file, le_bytes(&run.piece_numbers(h)));
+            }
+            out.insert("piece_masks.bin".into(), bf16_bytes(&tiles::piece_masks()));
         }
-        out.insert("piece_masks.bin".into(), bf16_bytes(&tiles::piece_masks()));
         out.insert("triangle.bin".into(), bf16_bytes(&tiles::triangle()));
     }
 

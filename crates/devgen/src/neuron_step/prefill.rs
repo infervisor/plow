@@ -2,18 +2,18 @@
 //! decode steps read. Weights, norms and fused sites are the decode's.
 
 use plow_asset::neuron_packet::NAN_ID;
-use plow_asset::neuron_weights::experts_of;
+use plow_asset::neuron_weights::{experts_of, WholeExperts};
 use plow_asset::step_plan::{Cache, Columns, Op, Reader, StepOp, Tiles};
 
 use super::tiles::{Form, Run, LANES};
-use super::{reader, Experts, Layer, Matrix, NextLayer, Plan, RowLayer, ACT, BLOCK, TOP_K};
+use super::{reader, whole, Experts, Layer, Matrix, NextLayer, Plan, RowLayer, ACT, BLOCK, TOP_K};
 use crate::config::Cfg;
 use crate::rewrite_lower::Lowering;
 use crate::RewriteSites;
 
 /// The ops of a prefill by stage: `run.layers` layers each, then the head alone, which a run that ends no
 /// prompt leaves out. `reach`: positions of a prompt that the global layers read. `by_row`: the matrices of a run
-/// of that form.
+/// of that form. `whole`: where the experts of a run of `Form::Whole` lie.
 pub(super) fn prefill(
     sites: &RewriteSites,
     cfg: &Cfg,
@@ -21,6 +21,7 @@ pub(super) fn prefill(
     reach: u32,
     layers: &[Layer],
     by_row: &[RowLayer],
+    whole: Option<&WholeExperts>,
     head: &NextLayer,
 ) -> Result<Vec<Vec<StepOp>>, String> {
     let chip = &run.chip;
@@ -35,7 +36,7 @@ pub(super) fn prefill(
     plan.embedding(cfg, |scale| Op::EmbedTiles { scale })?;
     let split = match run.form {
         Form::ByOutput { .. } => split(chip.shape.hidden),
-        Form::ByRow { .. } => vec![],
+        Form::ByRow { .. } | Form::Whole { .. } => vec![],
     };
     let of_tiles = |l| NextLayer::of_tiles(l, split.clone());
     plan.first_norm(cfg, first, &of_tiles(first))?;
@@ -54,10 +55,9 @@ pub(super) fn prefill(
         let feeds = feeds.as_ref().unwrap_or(&last);
         match run.form {
             Form::ByOutput { passes } => plan.tiles_layer(run, passes, reach, l, feeds)?,
-            Form::ByRow { singles, pairs } => {
+            Form::ByRow { .. } | Form::Whole { .. } => {
                 let matrices = by_row.get(i).ok_or("no matrices by row")?;
-                let turns = (singles, pairs);
-                plan.row_tiles_layer(turns, reach, l, matrices, feeds)?;
+                plan.row_tiles_layer(run.form, whole, reach, l, matrices, feeds)?;
             }
         }
         if let Some(next) = cut {
@@ -258,7 +258,8 @@ impl Plan<'_> {
     /// A layer of `StepPlan::by_row`.
     fn row_tiles_layer(
         &mut self,
-        (singles, pairs): (u32, u32),
+        form: Form,
+        experts: Option<&WholeExperts>,
         reach: u32,
         l: &Layer,
         m: &RowLayer,
@@ -323,19 +324,28 @@ impl Plan<'_> {
             out: routing.into(),
         };
         self.push(at, route, &[])?;
+        let (singles, pairs, passes, lanes) = match form {
+            Form::ByRow { singles, pairs } => (singles, pairs, None, LANES),
+            Form::Whole { passes } => (0, 0, Some(passes), whole::LANES),
+            Form::ByOutput { .. } => return Err("not a layer by row".into()),
+        };
         let turns = Op::PlanTurns {
             x: x.into(),
             routing: routing.into(),
             row_scale: row_scale.into(),
             singles,
             pairs,
-            lanes: LANES,
+            passes,
+            lanes,
         };
         self.push(at, turns, &[])?;
         self.gated_linear(l, m.gate_up)?;
         self.push(at, linear("mlp_hidden", &m.down, "branches.mlp"), &[])?;
         let experts = Op::ExpertTurns {
-            experts: experts_of(&self.chip.shape, l.index),
+            experts: match experts {
+                Some(whole) if passes.is_some() => whole.of_layer(l.index),
+                _ => experts_of(&self.chip.shape, l.index),
+            },
             act: ACT.into(),
         };
         self.push(at, experts, &[])?;
