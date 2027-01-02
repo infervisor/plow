@@ -107,6 +107,16 @@ impl ServeEngine {
         }
     }
 
+    /// Whether requests that [`Self::honours_sampling`] would not honour are refused.
+    pub fn refuses_sampling(&self) -> bool {
+        match self {
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => e.engine().refuses_sampling(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// The compiled context length, for the model card's `max_model_len`.
     /// Captured at install so a card never takes the engine mutex.
     pub fn max_ctx(&self) -> usize {

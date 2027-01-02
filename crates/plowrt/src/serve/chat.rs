@@ -523,6 +523,9 @@ async fn chat_completions_with(
             )
         }
     };
+    if let Some(refusal) = state.refuse_sampling(&req.model, &gen.params) {
+        return refusal;
+    }
     if gen.params.logprobs.is_some()
         && !cfg!(any(feature = "cuda", feature = "cpu", feature = "hsa"))
     {

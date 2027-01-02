@@ -268,6 +268,9 @@ async fn completions_with(
     }
     gen.seed = req.seed;
     gen.params.logprobs = logprobs;
+    if let Some(refusal) = state.refuse_sampling(&req.model, &gen.params) {
+        return refusal;
+    }
     gen.min_tokens = req.sampling.min_tokens.unwrap_or(0) as usize;
     gen.stop_token_ids = req.sampling.stop_token_ids.clone().unwrap_or_default();
     if gen.min_tokens > gen.max_tokens {

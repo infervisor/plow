@@ -844,6 +844,9 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
     fn max_ctx(&self) -> usize {
         self.context() as usize
     }
+    fn refuses_sampling(&self) -> bool {
+        true
+    }
     fn describe(&self) -> String {
         let cores = self.set.programs[0].stages[0].len();
         format!("trainium cores={cores} slots={}", self.slots.len())

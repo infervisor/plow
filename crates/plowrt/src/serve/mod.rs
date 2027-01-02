@@ -604,6 +604,8 @@ pub struct AppState {
     /// slug -> whether its backend applies the request's sampling parameters.
     /// Captured at install for the same reason as `max_ctx`.
     sampling_honoured: RwLock<FxHashMap<String, bool>>,
+    /// Slugs whose backend refuses what it cannot sample.
+    sampling_refused: RwLock<rustc_hash::FxHashSet<String>>,
     /// When set, each run records a timeline dumpable at `GET /trace`.
     record_trace: bool,
     trace: Mutex<Timeline>,
@@ -710,6 +712,7 @@ impl AppState {
             started: openai::now_secs(),
             max_ctx: RwLock::new(FxHashMap::default()),
             sampling_honoured: RwLock::new(FxHashMap::default()),
+            sampling_refused: RwLock::new(Default::default()),
             record_trace,
             trace: Mutex::new(Timeline::new()),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -899,6 +902,11 @@ impl AppState {
         self.sampling_honoured
             .write()
             .insert(slug.clone(), engine.honours_sampling());
+        if engine.refuses_sampling() {
+            self.sampling_refused
+                .write()
+                .insert(self.model_of(&slug).to_string());
+        }
         // Constrained decoding and thinking markers each scan the vocabulary once; warm both off
         // the first request's latency path.
         #[cfg(feature = "hf-tokenizer")]
@@ -999,6 +1007,44 @@ impl AppState {
             .get(slug)
             .copied()
             .unwrap_or(true)
+    }
+
+    /// The 400 for a request whose sampling no rank of `slug` would apply, if its backend refuses
+    /// those instead of serving the argmax.
+    pub(crate) fn refuse_sampling(
+        &self,
+        slug: &str,
+        params: &crate::text::sample::SamplingParams,
+    ) -> Option<axum::response::Response> {
+        if !params.samples()
+            || self.sampling_honoured(slug)
+            || !self.sampling_refused.read().contains(slug)
+        {
+            return None;
+        }
+        let (message, param) = match params.is_greedy() {
+            false => (
+                format!(
+                    "this model returns only the most likely token and cannot apply `temperature` \
+                     {}; send `temperature` 0",
+                    params.temperature
+                ),
+                Some("temperature".into()),
+            ),
+            true => (
+                "this model returns only the most likely token and cannot apply penalties, \
+                 `logit_bias` or `logprobs`"
+                    .into(),
+                None,
+            ),
+        };
+        Some(api_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("unsupported_parameter"),
+            param,
+        ))
     }
 
     /// The GPU engine serving `slug`, when one was installed.

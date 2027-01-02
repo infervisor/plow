@@ -465,6 +465,50 @@ async fn tool_choice_none_required_and_named() {
 }
 
 #[tokio::test]
+async fn a_backend_that_refuses_sampling_answers_400_and_serves_greedy() {
+    let h = harness();
+    h.reply(&["ok"]);
+    let ask = |extra: serde_json::Value| {
+        let mut b = json!({"messages": user("x")});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let honoured = |yes: bool| {
+        let mut map = h.state.sampling_honoured.write();
+        map.insert("toolm".into(), yes);
+    };
+    honoured(false);
+    let (code, _) = h.json(ask(json!({"temperature": 0.7}))).await;
+    assert_eq!(code, StatusCode::OK, "a backend that only ignores it");
+
+    h.state.sampling_refused.write().insert("toolm".into());
+    for (body, param) in [
+        (json!({"temperature": 0.7}), json!("temperature")),
+        (
+            json!({"temperature": 0.7, "stream": true}),
+            json!("temperature"),
+        ),
+        (json!({}), json!("temperature")),
+        (
+            json!({"temperature": 0, "presence_penalty": 1}),
+            json!(null),
+        ),
+    ] {
+        let (code, v) = h.json(ask(body)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["code"], "unsupported_parameter");
+        assert_eq!(v["error"]["param"], param, "{v}");
+    }
+    let (code, _) = h.json(ask(json!({"temperature": 0}))).await;
+    assert_eq!(code, StatusCode::OK);
+    honoured(true);
+    let (code, _) = h.json(ask(json!({"temperature": 0.7}))).await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn strict_arguments_are_validated() {
     let h = harness();
     // Without a grammar (no host sampler) strict arguments are checked after generation.

@@ -71,6 +71,10 @@ pub trait SlotEngine: Send {
     fn max_ctx(&self) -> usize;
     /// One line for the ready log (unit, threads, tier).
     fn describe(&self) -> String;
+    /// Whether a request that needs more than the argmax is refused. Otherwise it gets the argmax.
+    fn refuses_sampling(&self) -> bool {
+        false
+    }
     /// Row `row` of the last program's softcapped logits as f32; `false` = not available.
     fn logits_row(&self, _row: usize, _out: &mut Vec<f32>) -> bool {
         false
