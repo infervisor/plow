@@ -241,6 +241,15 @@ The order of work follows FlashAttention, with block sizes set by these costs [p
   per-token scale keeps each token's largest entry exact. FP8 queries raised it by up to 2.4x; FP8 attention weights cost
   almost nothing, but need the max.
 
+### Hidden cache rows
+
+- A zero attention weight does not hide a value that is not finite: the row is still multiplied, and 0 x NaN is NaN. One
+  such row turns every row of a prefill run into NaN, and FP8 conversion then clips it to a finite number that looks right.
+  Write only finite numbers to a cache, also for free slots and padding.
+- A block whose key scale must be 0 is hidden by that scale alone. Any other value there brings its old keys back.
+- Read back what must stay or become zero, not only what must be written, for every tile index. A tile that lived across a
+  whole program was overwritten in one layer, for one tile index: first tokens and most caches still looked right.
+
 ## 4. Memory movement
 
 Every HBM access is a DMA the program issues. Nothing is cached or prefetched for you.

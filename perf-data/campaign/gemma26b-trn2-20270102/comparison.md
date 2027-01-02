@@ -61,8 +61,9 @@ the prefill yet.
 - The first token equals FP32's on 30 of 32 prompts of 24 to 1,841 tokens packed into shared runs, and on single prompts of
   4,991 and 12,491 tokens. Both misses have margins under 0.4.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
-- A variant that runs every expert gave one of two different caches, about half the time each, when it ran behind decodes. The
-  cause is not known. This packet showed it in none of 24 such runs; longer repeats are running.
+- A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
+  in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
+  overflows to NaN. This packet had no such write in the same 56 passes.
 
 ## Whole model on one chip
 
