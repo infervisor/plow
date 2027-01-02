@@ -16,6 +16,9 @@ pub const BUNDLE_PATH: &str = "neuron/packet.json";
 /// No vocabulary is this large.
 pub const NAN_ID: u32 = 1 << 30;
 
+/// Of what a run that ends no prompt needs: it leaves the last stage out.
+const ALWAYS: &str = "must come from a stage that every prefill run has";
+
 /// Suffix neuronx-cc gives the input name of a tensor the program updates in place.
 pub const IN_PLACE: &str = ".must_alias_input";
 
@@ -439,7 +442,8 @@ impl NeuronPacket {
                 if top_k.is_some() && p.uses(&self.tensors, same).is_empty() {
                     return Err(format!("{}: does not sample like the others", name()));
                 }
-                let held = (p.context, p.uses(&self.tensors, Kind::is_state));
+                let kept = |k: &Kind| k.is_state() || matches!(k, Kind::NextToken);
+                let held = (p.context, p.uses(&self.tensors, kept));
                 if caches.entry(p.slots).or_insert_with(|| held.clone()) != &held {
                     return Err(format!("{}: caches differ from another rung's", name()));
                 }
@@ -581,14 +585,16 @@ impl NeuronPacket {
                     rows + u64::from(p.limit.is_some())
                 }
                 (Kind::Dropped, Role::Prefill { .. }) if stage < last => rows,
-                (Kind::Dropped, _) => {
-                    let why = "must come from a stage that every prefill run has";
-                    return Err(format!("{} {why}", t.name));
-                }
+                (Kind::Dropped, _) => return Err(format!("{} {ALWAYS}", t.name)),
                 (Kind::NextToken, _) => u64::from(p.slots),
                 (Kind::Copies, Role::Save { .. } | Role::Load { .. }) => continue,
                 (Kind::Copies, role) => {
                     return Err(format!("{}: {role:?} uses the copies", t.name))
+                }
+                (kind, Role::Prefill { .. })
+                    if stage == last && b.io == Io::Out && kind.is_state() =>
+                {
+                    return Err(format!("{} {ALWAYS}", t.name));
                 }
                 _ => continue,
             };
@@ -890,6 +896,44 @@ mod tests {
         assert!(broken(|p| p.programs[0].limit = None).contains("does not hold 1 values"));
     }
 
+    /// A step may run again on another program, and the next may be on another rung: each has to find the
+    /// tokens where the one before left them.
+    #[test]
+    fn rungs_hand_their_tokens_on_in_the_same_tensors() {
+        let two = |own: bool| {
+            let mut p = packet();
+            let next = |name: &str| PlacedTensor {
+                dtype: Dtype::Int32,
+                shape: vec![2],
+                ..tensor(name, 0, Kind::NextToken)
+            };
+            let at = p.tensors.len() as u32;
+            p.tensors.extend([next("next"), next("own")]);
+            for c in 4..12 {
+                p.tensors[c].shape = vec![128, 64];
+            }
+            p.programs[0].slots = 2;
+            let mut wide = p.programs[0].clone();
+            wide.rows = 2;
+            for (c, core) in wide.stages[0].cores.iter_mut().enumerate() {
+                core[3].tensor = p.tensors.len() as u32;
+                core[3].bytes = 8;
+                p.tensors.push(PlacedTensor {
+                    name: format!("wide{c}"),
+                    shape: vec![2],
+                    ..p.tensors[12 + c].clone()
+                });
+            }
+            p.programs[0].stages[0].cores[0].push(bind("next", Io::Out, at, 0, 8));
+            let to = at + u32::from(own);
+            wide.stages[0].cores[0].push(bind("next", Io::Out, to, 0, 8));
+            p.programs.push(wide);
+            p.check(&NEURONCORE_V3)
+        };
+        two(false).unwrap();
+        assert!(two(true).unwrap_err().contains("caches differ"));
+    }
+
     #[test]
     fn near_memory_is_counted_and_the_far_half_is_refused() {
         let mut p = packet();
@@ -1165,6 +1209,12 @@ mod tests {
                 seen: 0.0,
                 hidden: -1e9,
             };
+            let sample = tiles.stages[0].cores.iter_mut().map(|c| vec![c.remove(3)]);
+            let last = Stage {
+                cores: sample.collect(),
+                ..tiles.stages[0].clone()
+            };
+            tiles.stages.push(last);
             let tokens = p.tensors.len() as u32;
             p.tensors
                 .push(host("tokens", Dtype::Int32, 256, Kind::Tokens));
@@ -1186,7 +1236,7 @@ mod tests {
             edit(&mut p);
             p.check(&NEURONCORE_V3).unwrap_err()
         };
-        assert!(refused(|p| p.programs[1].rows = 1).contains("does not hold 1 values"));
+        assert!(refused(|p| p.programs[1].rows = 1).contains("tokens does not hold 128 values"));
         // 128 x 2^13 x 2^13 pairs are 2^33.
         assert!(refused(|p| {
             p.programs[1].rows = 1 << 13;
@@ -1253,9 +1303,15 @@ mod tests {
         p.check(&NEURONCORE_V3).unwrap();
         let mut p = packet();
         prefill(&mut p);
-        count(&mut p, 1);
+        count(&mut p, 2);
         let e = p.check(&NEURONCORE_V3).unwrap_err();
         assert!(e.contains("every prefill run has"), "{e}");
+        // A run that ends no prompt leaves the last stage out.
+        let late = |p: &mut NeuronPacket| {
+            let cache = p.programs[1].stages[0].cores[0][2].clone();
+            p.programs[1].stages[1].cores[0].push(cache);
+        };
+        assert!(refused(late).contains("kv0 must come from a stage that every prefill run has"));
         assert!(refused(|p| p.programs[1].role = Role::Decode).contains("does not fit"));
         assert!(refused(|p| p.programs[1].stages[0].cores[2][2].io = Io::In).contains("in place"));
     }
