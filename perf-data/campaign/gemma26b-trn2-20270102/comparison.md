@@ -141,6 +141,21 @@ single-request row:
 - What is left to gain is less work, not less waiting: decode rows that ride in the prefill run instead of their own 20 ms step,
   prompts that reuse a cached prefix, and speculative decoding. The H100 recipe has all three.
 
+### Several chips of one node
+
+One `plowrt serve` per chip, one load client per server, all phases started at the same moment. Same packet and binary in both
+columns:
+
+| Per chip | 1 server | each of 8 servers |
+|---|---|---|
+| 1 stream, between tokens p50 | 3.8 ms | 3.8 ms |
+| 5,950 tokens, first token p50 | 539 ms | 536 to 539 ms |
+| 32 streams, between tokens p50 / p90 | 20.9 / 24.4 ms | 20.8 to 20.9 / 23.3 to 23.9 ms |
+| 32 streams, output tokens per second | 1,399 | 1,405 to 1,413, sum 11,278 |
+
+Chips share neither memory nor links while they serve, and the host had 192 cores at a load near 80 from other work. All 16 at
+once has not been run.
+
 ## Whole model on one chip
 
 All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script
