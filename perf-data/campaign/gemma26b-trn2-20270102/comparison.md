@@ -163,6 +163,7 @@ run follows the one before, a few seconds in all:
 | with two steps in the global layers and the MLP's last product beside an exchange | 132.5 and 141.4 | 72.2 and 82.6 |
 | a core runs whole experts, in the lab; 71.9 and 82.7 without in the same job | | **60.4** and **70.5** |
 | whole experts with 30 passes a core instead of 28; 71.7 and 82.8 without, 60.4 and 70.6 with 28, in turns in one process | | **61.0** and **71.3** |
+| the packet that plowc makes of it, with the rows' exchange in order and less to clear; 60.8 and 71.3 for the row above in the same jobs | | **58.8** and **69.4** |
 
 - The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.72 at 4,096 reach. With four runs of 512 it is 0.33.
 - Attention is exact at far positions: layers 10, 11 and 29 over all 15,872 rows of a real prompt, results and caches byte-equal to
@@ -197,6 +198,19 @@ run follows the one before, a few seconds in all:
   in three orders: KL 0.164, 0.195 and 0.212, top-1 where decisive 96.6, 96.5 and 95.9%.
 - A run with too many pieces for a core leaves choices out and is repeated in runs of 512 rows. On texts that did not shape the
   assignment: 1.5% of the runs with one text, 0.44% with two, none of 900 with four; code alone 3.7, 2.3 and 1.0%, mostly in layer 13.
+- **Six patterns are not counted**, one token 511 times, two in turns and cycles of 6 to 31 tokens: on them the model amplifies any rounding.
+  Top-1 against FP32, 512 rows each, two orders of each form; Hugging Face's own code with BF16 strays as far:
+
+  | | HF BF16 | without whole experts | with |
+  |---|---|---|---|
+  | two tokens in turns | 40.4% | 40.8 and 39.6 | 36.9 and 37.3 |
+  | one token 511 times | 57.8 | 61.1 and 60.4 | 51.4 and 55.1, and 57.8 in plowc's packet |
+  | cycle of 6 | 35.2 | 35.2 and 38.9 | 33.2 and 36.5 |
+  | cycle of 12 | 98.4 | 96.7 and 97.3 | 96.9 and 97.5 |
+  | cycle of 31 | 26.8 | 23.0 and 24.6 | 25.6 and 23.0 |
+  | cycle of 16 | 97.9 | 98.2 and 98.4 | 98.4 and 98.0 |
+
+  For one token 511 times no layer stands out: the distance to FP32 climbs in layers 6 to 8 in all forms, Hugging Face's BF16 included.
 - **30 passes a core instead of 28**, as no assignment makes 28 enough: in layer 10 random token ids need up to 231 pieces, and eight
   cores hold 224. Runs refused, computed from recorded choices, 1,500 runs each with 1, 2 and 4 texts side by side:
 
