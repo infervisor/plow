@@ -12,6 +12,10 @@ const P: usize = BLOCK as usize;
 const PIECE: u32 = 64;
 /// Lanes of weight buffers that load ahead of the passes.
 pub(super) const LANES: u32 = 6;
+/// A product on 512 rows takes longer than its weights travel, so two buffers are enough. With wider ones a layer
+/// that attends globally between two others does not fit SBUF.
+pub(super) const LOADS: u32 = 2;
+pub(super) const LOAD_TILES: u32 = 104;
 
 /// A run of the prefill: `tiles` blocks of prompts, each of any slot of `chip`.
 #[derive(Clone, Copy, Debug)]

@@ -131,6 +131,7 @@ impl Plan<'_> {
             values: values.iter().map(|v| v.to_string()).collect(),
             parts: 1,
         };
+        // The sums of the MLP's and the experts' parts go separately: the first one travels while the experts run.
         let scatter = |x: &str, out: &str| Op::Scatter {
             x: x.into(),
             out: out.into(),
@@ -191,12 +192,19 @@ impl Plan<'_> {
         };
         self.push(at, regain, &[norm(pre.as_str())])?;
         let (passes, lanes) = (run.passes, LANES);
-        self.push(at, Op::PlanPieces { passes, lanes }, &[])?;
+        let pieces = Op::PlanPieces {
+            x,
+            routing: "routing".into(),
+            row_scale: "row_scale".into(),
+            passes,
+            lanes,
+        };
+        self.push(at, pieces, &[])?;
         self.gated_linear(l)?;
         let down = linear("mlp_hidden", l.down, c.down_scale, "branches.mlp");
         self.push(at, down, &[])?;
+        self.push(at, scatter("branches.mlp", "branch_sums.mlp"), &[])?;
         let pieces = Op::ExpertPieces {
-            x,
             experts: experts_of(self.chip, l.index),
             passes,
             lanes,
@@ -206,7 +214,7 @@ impl Plan<'_> {
         };
         self.push(at, pieces, &[])?;
         self.push(next.index, next.inputs.clone(), &[])?;
-        self.push(at, scatter("branches", "branch_sums"), &[])?;
+        self.push(at, scatter("branches.experts", "branch_sums.experts"), &[])?;
         self.layer_end(l, next)
     }
 }

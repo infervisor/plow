@@ -440,10 +440,11 @@ class Ops(unittest.TestCase):
         x = random(P, 256)
 
         def body(o, x):
-            codes, scale, _ = o.quantized(x, ops.FP32)
+            codes, scale, _ = o.quantized(x, ops.FP32, zeros=True)
             return [codes, scale]
 
-        top = np.abs(x).max(1, keepdims=True)
+        x[5] = 0
+        top = np.maximum(np.abs(x).max(1, keepdims=True), 1e-30)
         self.check(body, [x / top * 240, top / 240], x)
 
     def caches(self, body, tensors, *inputs, rows=1):

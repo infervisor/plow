@@ -4,13 +4,14 @@
   step_program.py PLAN.json --neff OUT.neff     needs the Neuron SDK, no device
 
 The plan fixes every op, shape and weight; this file walks it, one call into `neuron_ops.py` per op. In the
-NEFF, parameters keep the plan's names and what `next_token` hands the host is `output_0`.
+NEFF, parameters keep the plan's names and what `next_token` or `count_refused` hands the host is `output_0`.
 """
 import argparse
 import datetime
 import hashlib
 import inspect
 import io
+import itertools
 import json
 import os
 import re
@@ -22,7 +23,9 @@ import threading
 import zlib
 from pathlib import Path
 
+import expert_pieces
 import neuron_ops as ops
+import tile_ops
 import tile_program
 from neuron_ops import BF16, FP8, P, UINT32
 
@@ -106,11 +109,12 @@ class LayerStream(Stream):
 
 class Step:
     """The program of one plan over the executable's parameters `mem`."""
+    kernels = ops.Ops
 
     def __init__(self, plan, mem):
         self.plan, self.mem, self.shape = plan, mem, plan["shape"]
-        self.ops = ops.Ops(self.shape, plan["cores"], plan["rows"])
-        self.values, self.returned, self.slot_rows = {}, [], {}
+        self.ops = self.kernels(self.shape, plan["cores"], plan["rows"])
+        self.values, self.returned, self.slot_rows, self.next_columns = {}, [], {}, None
         self.narrow = plan["rows"] < self.shape["slots"]
 
     def run(self):
@@ -283,7 +287,8 @@ class Step:
         self.first_query, self.first_key, self.first_open = (ops.register(self.rank, i) for i in range(3))
 
     def receive(self, op):
-        self.use_loaded()
+        if self.next_columns:
+            self.use_loaded()
         for name in op["values"]:
             self.values[name] = ops.load(self.mem[name])
 
@@ -358,8 +363,17 @@ class Step:
     def norm_inputs(self, op):
         self.load_columns(op["columns"])
 
+    def last_rows(self, op):
+        """A head of its own for a run of tiles: its rows are the tiles' last tokens, its tokens go to the
+        slots whose prompt ends."""
+        index = ops.load(self.mem["tile_index"])
+        self.token_row = ops.copied(index, UINT32)[:, tile_ops.WRITE_TOKEN:tile_ops.WRITE_TOKEN + 1]
+        self.values[op["out"]] = self.ops.last_rows(
+            self.value(op["x"]), ops.load(self.mem["last_row"]), ops.load(self.mem["last_here"]))
+
     def head_inputs(self, op):
-        self.load_columns(op["columns"])
+        if "columns" in op:
+            self.load_columns(op["columns"])
         self.core = ops.load(self.mem["core"])
         chunks, hidden = self.shape["vocab_chunks"], self.shape["hidden"]
 
@@ -573,13 +587,223 @@ class Step:
         return [rows[c] for c in columns]
 
 
+class TileStep(Step):
+    """The layers of a prefill: `rows` blocks of 128 positions at once. Each layer has weight buffers of its own:
+    the last load fills one only in part, and the compiler keeps such a buffer for as long as its name is used.
+    With their own names they are free while the experts run."""
+    kernels = tile_ops.TileOps
+
+    def run(self):
+        self.scattered = {op["x"] for op in self.plan["ops"] if op["op"] == "scatter"}
+        for op in self.plan["ops"]:
+            getattr(self, op["op"])(op)
+        in_place = [self.mem[a["name"]] for a in self.plan["args"] if a["in_place"]]
+        return tuple(self.returned + in_place)
+
+    def value(self, name):
+        return self.values[name]
+
+    def start_weights(self, layer):
+        loads = [load for op in self.plan["ops"] if op["layer"] == layer for load in self.loads(op)]
+        self.weights = Stream([ops.sbuf(P, self.plan["load_tiles"] * P, dtype=FP8, name=f"weights{layer}_{i}")
+                               for i in range(self.plan["loads"])], loads)
+        self.weights.start()
+
+    def tile_inputs(self, op):
+        rope, self.pairs, self.full, self.causal = (
+            ops.load(self.mem[k]) for k in ("tile_rope", "tile_pairs", "tile_full", "triangle"))
+        self.cos, self.sin, self.cos_global, self.sin_global = (rope[:, i] for i in range(4))
+        self.ring_bias = self.ops.ring_bias(ops.load(self.mem["tile_mask"]), self.pairs)
+        index = self.mem["tile_index"]
+        wide = index.shape[0] * index.shape[1]
+        index = index.reshape((1, wide))
+        self.reads = self.ops.reads(ops.load(index))
+        self.writes = self.ops.writes(ops.load(index.ap([[0, P], [1, wide]])))
+        self.used = self.ops.used_rows(ops.load(self.mem["tile_rows"]), ops.load(self.mem["own_index"]))
+        experts = next(op for op in self.plan["ops"] if op["op"] == "expert_pieces")
+        self.pieces = expert_pieces.ExpertPieces(
+            self.shape, self.plan["rows"], ops.load(self.mem["piece_numbers"]), ops.load(self.mem["piece_masks"]),
+            experts["passes"], experts["lanes"], act=experts["act"])
+        self.values["refused"] = ops.sbuf(P, self.plan["rows"])
+        ops.nisa.memset(self.values["refused"], 0.0)
+
+    def embed_tiles(self, op):
+        self.values["hidden"] = self.ops.embedding(self.mem["embedding"], self.mem["tokens"], op["scale"])
+
+    def layer_inputs(self, op):
+        self.load_columns(op["columns"])
+        (kind, slot), = op["cache"].items()
+        cached = self.cached_sliding if kind == "sliding" else self.cached_global
+        self.next_inputs = {"router": ops.load(self.mem["router"][op["router"]]),
+                            "cached": [cached(slot, i) for i in range(self.plan["rows"])]}
+        self.start_weights(op["layer"])
+
+    def cached_sliding(self, slot, i):
+        ring, slots = self.shape["ring_blocks"], self.shape["slots"]
+        scales = [ops.load(ops.span(self.mem[name], P, ring, at=slot * P * slots * ring, step=slots * ring,
+                                    row=self.reads[i][tile_ops.READ_SCALE]))
+                  for name in ("sliding_k_scale", "sliding_v_scale")]
+        return self.ops.cached_sliding(*scales, self.ring_bias[i])
+
+    def cached_global(self, slot, i):
+        sealed, slots = self.shape["global_blocks"], self.shape["slots"]
+        planes = [ops.load(ops.span(self.mem["global_scale"], P, sealed, at=(slot * P * 3 + plane) * slots * sealed,
+                                    step=3 * slots * sealed, row=self.reads[i][tile_ops.READ_GLOBAL]))
+                  for plane in range(3)]
+        return self.ops.cached_global(*planes)
+
+    def loads(self, op):
+        rows, slots = range(self.plan["rows"]), self.shape["slots"]
+        if op["op"] == "attend_tiles_sliding":
+            wide = 2 * self.shape["ring_blocks"] * self.shape["sliding_head"] * P
+            cache = self.mem["sliding_kv"].reshape((self.shape["sliding_layers"] * P * slots, wide))
+            return [self.load_row(cache, op["slot"] * P * slots * wide, wide, self.shape["slot_group"] * wide,
+                                  self.reads[i][tile_ops.READ_KV]) for i in rows]
+        if op["op"] == "attend_tiles_global":
+            sealed, wide = self.shape["global_blocks"], 2 * self.shape["global_head"] * P
+            layer, step = op["slot"] * P * slots * sealed * wide, slots * sealed * wide
+            return [self.load_row(self.mem["global_kv"], layer + first * wide, n * wide, step,
+                                  self.reads[i][tile_ops.READ_GLOBAL])
+                    for i in rows for first, n in self.sealed_parts(op)]
+        return super().loads(op)
+
+    @staticmethod
+    def load_row(tensor, at, n, step, row):
+        return lambda buffer: ops.nisa.dma_copy(dst=buffer[:, :n], src=ops.span(tensor, P, n, at, step, row))
+
+    @staticmethod
+    def sealed_parts(op):
+        """The sealed blocks a global layer reads, by load."""
+        most = tile_ops.SUMMED
+        return [(first, min(most, op["blocks"] - first)) for first in range(0, op["blocks"], most)]
+
+    def norm_rope_sliding(self, op):
+        self.query, key, value = self.ops.norm_rope_sliding(
+            self.value("qkv"), self.column(op["q_gain"]), self.column(op["k_gain"]), self.cos, self.sin)
+        self.blocks = self.ops.blocks(key, value)
+
+    def attend_tiles_sliding(self, op):
+        out = ops.sbuf(*self.query.shape, dtype=BF16)
+        for i in range(self.plan["rows"]):
+            self.ops.attention_sliding(i, next(self.weights), self.query, self.blocks, self.inputs["cached"][i],
+                                       self.pairs, self.causal, self.reads[i][tile_ops.OLDEST], out)
+        self.values[op["out"]] = out
+
+    def keep_tiles_sliding(self, op):
+        self.ops.keep_sliding(op["slot"], self.blocks, self.full, self.writes, *(
+            self.mem[k] for k in ("sliding_kv", "sliding_open", "sliding_k_scale", "sliding_v_scale")))
+
+    def norm_rope_global(self, op):
+        self.query, self.every_query, key, value = self.ops.norm_rope_global(
+            self.value("qkv"), self.column(op["q_gain"]), self.column(op["k_gain"]), self.cos_global, self.sin_global)
+        self.blocks = self.ops.blocks(key, value)
+
+    def attend_tiles_global(self, op):
+        run = self.ops.attention_run(self.query, self.blocks, self.pairs, self.causal)
+        sums = self.ops.open_sums()
+        for i in range(self.plan["rows"]):
+            for first, n in self.sealed_parts(op):
+                self.ops.attention_sealed(i, first, n, next(self.weights), self.every_query,
+                                          self.inputs["cached"][i], *sums)
+        self.values[op["out"]] = self.ops.attention_joined(*sums, *run)
+
+    def keep_tiles_global(self, op):
+        self.ops.keep_global(op["slot"], self.blocks, self.writes,
+                             *(self.mem[k] for k in ("global_kv", "global_open", "global_scale")))
+
+    def gather(self, op):
+        gathered = self.ops.gather([self.value(v) for v in op["values"]])
+        if len(gathered) == 1:
+            gathered = [self.ops.joined(gathered[0])]
+        self.values.update(zip(op["values"], gathered))
+
+    def scatter(self, op):
+        """The sum stays in HBM until an op reads it."""
+        self.values[op["out"]] = self.ops.scatter(self.value(op["x"]))
+
+    def linear(self, op):
+        linear = self.ops.linear_by_core if op["out"] in self.scattered else self.ops.linear
+        self.values[op["out"]] = linear(self.value(op["x"]), op["weight"]["outputs"], self.dense(op["weight"]),
+                                        self.column(op["scale"]))
+
+    def gated_linear(self, op):
+        """A step of the experts' plan goes before every second product: each waits for the one before, and the
+        products for none."""
+        def weights():
+            for i, tile in enumerate(self.dense(op["weight"])):
+                if i % op["weight"]["inputs"] % 2:
+                    next(self.planning, None)
+                yield tile
+
+        self.values[op["out"]] = self.ops.gated_linear(
+            self.value(op["x"]), op["weight"]["outputs"], weights(), self.column(op["scale"]), op["act"])
+
+    def norm_residual_norm(self, op):
+        """A value that gets a scale per row takes it before it is rounded."""
+        exact = {o["x"] for o in self.plan["ops"] if o["op"] == "scale_rows"}
+        readers = [(self.column(r["gain"]), ops.FP32 if r["out"] in exact else BF16) for r in op["readers"]]
+        self.values["hidden"], normed = self.ops.norm_residual_norm(
+            self.ops.received(self.value(op["x"])), self.values["hidden"], self.column(op["post_gain"]), readers)
+        self.values.update(zip([r["out"] for r in op["readers"]], normed))
+
+    def scale_rows(self, op):
+        self.values[op["out"]] = self.ops.row_scale(self.value(op["x"]))
+
+    def route_tiles(self, op):
+        self.values[op["out"]] = self.ops.route(self.value(op["x"]), self.inputs["router"],
+                                                self.column(op["expert_scale"]), self.used)
+
+    def regain(self, op):
+        self.values[op["out"]] = self.ops.regain(self.value(op["x"]), self.column(op["from"]), self.column(op["to"]))
+
+    def plan_pieces(self, op):
+        rows = self.plan["rows"] * P
+        row_scale, routing = (self.ops.joined(self.value(op[k])).reshape((P, rows)) for k in ("row_scale", "routing"))
+        x = self.ops.over_row_scale(self.value(op["x"]), row_scale)
+        first = next(o["experts"]["of_model"] for o in self.plan["ops"]
+                     if o["op"] == "expert_pieces" and o["layer"] == op["layer"])
+
+        def plan():
+            for step, _ in enumerate(self.pieces.plan(routing, row_scale, self.values["refused"]), 1):
+                if step == 3:
+                    # Here it is there in time for the experts and does not take its place for long.
+                    self.expert_table = ops.load(self.mem["expert_table"][first:first + self.shape["experts"]])
+                yield
+
+        self.planning = itertools.chain(self.pieces.rows(x), plan())
+
+    def expert_pieces(self, op):
+        for _ in self.planning:
+            pass
+        # As rows of one feature each.
+        weights = [t.reshape((t.shape[0] * t.shape[1], t.shape[2])) for t in self.experts_of(op["experts"])]
+        self.values[op["out"]] = self.ops.by_core(self.pieces.run(self.expert_table, *weights, op["experts"]["at"]))
+
+    def norm_pair_add(self, op):
+        b, a = (self.ops.received(self.value(f"{op['x']}.{half}")) for half in ("experts", "mlp"))
+        self.values[op["out"]] = self.ops.norm_pair_add(a, b, self.column(op["a_gain"]), self.column(op["b_gain"]))
+
+    def norm_residual_scale_norm(self, op):
+        before = [self.column(op[c]) for c in ("post_gain", "scale")]
+        self.use_loaded()
+        self.values["hidden"], self.values[op["reader"]["out"]] = self.ops.norm_residual_scale_norm(
+            self.value(op["x"]), self.values["hidden"], *before, self.column(op["reader"]["gain"]))
+
+    def count_refused(self, op):
+        refused = ops.nl.ndarray((self.plan["rows"], 1), dtype=UINT32, buffer=ops.nl.shared_hbm)
+        ops.nisa.dma_copy(dst=refused.reshape((1, self.plan["rows"])),
+                          src=self.ops.count_refused(self.values["refused"]))
+        self.returned.append(refused)
+
+
 def trace(plan):
     """The plan as a kernel function whose parameters are its arguments."""
     def kernel(**mem):
         isa = ops.nisa
         ops.nisa = counted = Counted(isa)
         try:
-            out = Step(plan, mem).run()
+            tiles = any(op["op"] == "tile_inputs" for op in plan["ops"])
+            out = (TileStep if tiles else Step)(plan, mem).run()
         finally:
             ops.nisa = isa
         print(f"{plan['name']}: {counted.count} instructions")
@@ -603,7 +827,8 @@ def interface(plan):
     args = plan["args"]
     inputs = {a["name"] + (".must_alias_input" if a["in_place"] else "") for a in args}
     outputs = {a["name"] for a in args if a["in_place"]}
-    return inputs, outputs | ({"output_0"} if any(o["op"] == "next_token" for o in plan["ops"]) else set())
+    returns = any(o["op"] in ("next_token", "count_refused") for o in plan["ops"])
+    return inputs, outputs | ({"output_0"} if returns else set())
 
 
 def check_interface(plan, neff):

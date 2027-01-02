@@ -386,14 +386,16 @@ pub enum Op {
     },
     /// Cut each expert's rows into pieces of 64 and deal them to `passes` passes in `lanes` lanes. The next
     /// piece of an expert comes behind the one before in its lane and needs no load. Rows without a place are
-    /// counted in `refused`, per block.
+    /// counted in `refused`, per block. The experts read `x / row_scale` in FP8.
     PlanPieces {
+        x: String,
+        routing: String,
+        row_scale: String,
         passes: u32,
         lanes: u32,
     },
     /// Those experts on those rows. `skip_empty`: a pass without rows does not run.
     ExpertPieces {
-        x: String,
         experts: LayerExperts,
         passes: u32,
         lanes: u32,

@@ -549,26 +549,29 @@ class Ops:
             nisa.tensor_copy(dst=out[:, t * P:(t + 1) * P], src=turned)
         return out
 
-    def quantized(self, x, dtype=FP8):
-        """Each partition's row over its largest magnitude, as codes up to 240, and the scale back."""
+    def quantized(self, x, dtype=FP8, codes=None, zeros=False):
+        """Each partition's row over its largest magnitude, as codes up to 240, and the scale back. `zeros`: a row
+        of zeros keeps them, as its magnitude counts as 1e-30."""
         rows = x.shape[0]
         top, low, scale = sbuf(rows, 1), sbuf(rows, 1), sbuf(rows, 1)
         nisa.tensor_reduce(dst=top, op=nl.maximum, data=x, axis=1)
         nisa.tensor_reduce(dst=low, op=nl.minimum, data=x, axis=1)
-        nisa.tensor_scalar(dst=low, data=low, op0=nl.multiply, operand0=-1.0)
+        least = dict(op1=nl.maximum, operand1=1e-30) if zeros else {}
+        nisa.tensor_scalar(dst=low, data=low, op0=nl.multiply, operand0=-1.0, **least)
         binary(top, low, nl.maximum, dst=top)
-        inverse, codes = sbuf(rows, 1), sbuf(*x.shape, dtype=dtype)
+        inverse, codes = sbuf(rows, 1), sbuf(*x.shape, dtype=dtype) if codes is None else codes
         nisa.reciprocal(dst=inverse, data=top)
         nisa.tensor_scalar(dst=codes, data=x, op0=nl.multiply, operand0=inverse, op1=nl.multiply,
                            operand1=FP8_MAX)
         nisa.tensor_scalar(dst=scale, data=top, op0=nl.multiply, operand0=1 / FP8_MAX)
         return codes, scale, inverse
 
-    def write_rows(self, tensor, first, row, tile):
-        """`tile [rows, n]` to rows `first + row` of `tensor [_, n]`. A row past the end is not written."""
-        n = tensor.shape[1]
-        nisa.dma_copy(dst=tensor.ap([[n, tile.shape[0]], [1, n]], offset=first * n, vector_offset=row,
-                                    indirect_dim=0), src=tile, oob_mode=nisa.oob_mode.skip)
+    def write_rows(self, tensor, first, row, tile, column=0):
+        """`tile [rows, n]` to rows `first + row` of `tensor`, from a column on. A row past the end is not
+        written."""
+        wide = tensor.shape[1]
+        nisa.dma_copy(dst=tensor.ap([[wide, tile.shape[0]], [1, tile.shape[1]]], offset=first * wide + column,
+                                    vector_offset=row, indirect_dim=0), src=tile, oob_mode=nisa.oob_mode.skip)
 
     def append_sliding(self, slot, row, key, value, kv, open_keys, v_scale):
         """The key stays BF16 until its block is full; the value is FP8 from the start."""

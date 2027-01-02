@@ -689,11 +689,16 @@ impl Builder<'_> {
             let exchanges = |o: &StepOp| matches!(o.op, Op::Exchange { .. } | Op::Gather { .. });
             let mut add = |name: &str, ops: &[StepOp]| {
                 let (args, ops) = (listed.clone(), ops.to_vec());
-                let block = if spec.run.is_some() { BLOCK } else { 1 };
-                self.plans.push(StepPlan {
-                    rows: spec.run.map_or(chip.rows, |r| r.tiles),
-                    block,
-                    ..step_plan(self.level, chip, self.context, name.into(), args, ops)
+                let step = step_plan(self.level, chip, self.context, name.into(), args, ops);
+                self.plans.push(match spec.run {
+                    None => step,
+                    Some(run) => StepPlan {
+                        rows: run.tiles,
+                        block: BLOCK,
+                        loads: tiles::LOADS,
+                        load_tiles: tiles::LOAD_TILES,
+                        ..step
+                    },
                 });
                 format!("{name}.neff")
             };
