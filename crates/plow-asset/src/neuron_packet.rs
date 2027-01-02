@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use hwspec::aws::isa::{Dtype, HbmMap, NeuronIsa};
+use hwspec::aws::isa::{Dtype, HbmMap, NeuronIsa, PARTITIONS};
 use serde::{Deserialize, Serialize};
 
 use crate::tile_program::{dtype_name, Io};
@@ -57,6 +57,12 @@ pub enum Kind {
     /// Written by the host before a run, from the position and the slot of each of its rows, so the
     /// runtime needs no rope, mask or cache address rule.
     ByPosition(Table),
+    /// INT32 `[rows, block]` of a prefill run, written by the host: the tokens of its tiles, zero where a
+    /// tile has none.
+    Tokens,
+    /// FP32 `[partitions, rows, rows]` of a prefill run, written by the host: `seen` at `[_, i, j]` if tile
+    /// `j` holds an earlier block of tile `i`'s prompt, else `hidden`.
+    TilePairs { seen: f32, hidden: f32 },
 }
 
 /// A row at `position` takes entry `position / every` of `file`, cut into `parts`.
@@ -67,7 +73,65 @@ pub struct Table {
     pub every: u32,
     /// Bytes of an entry.
     pub entry: u64,
+    #[serde(default, skip_serializing_if = "At::is_first")]
+    pub at: At,
     pub parts: Vec<Part>,
+}
+
+/// Which position of a tile picks its entry. The other rows have one position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum At {
+    #[default]
+    First,
+    /// The last one with a token.
+    Last,
+}
+
+impl At {
+    fn is_first(&self) -> bool {
+        *self == At::First
+    }
+}
+
+/// What a tile of a prefill run holds of a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TileState {
+    /// Not in use: the run writes nothing for it.
+    Unused,
+    /// A whole block, and the prompt goes on.
+    Full,
+    /// A whole block that ends the prompt.
+    FullEnd,
+    /// Part of a block. It ends the prompt.
+    Open,
+}
+
+impl TileState {
+    pub const COUNT: u32 = 4;
+}
+
+/// Where a row of a run, or a tile of a prefill run, works: its positions in `slot` are
+/// `first..=last`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub slot: u32,
+    pub first: u32,
+    pub last: u32,
+    pub state: TileState,
+}
+
+impl Place {
+    /// A row of any program but a prefill.
+    pub fn row(slot: u32, position: u32) -> Self {
+        Place {
+            slot,
+            first: position,
+            last: position,
+            state: TileState::Unused,
+        }
+    }
 }
 
 /// `pieces` of `bytes` each, copied for every row in `first_row..first_row + rows` of the run. All
@@ -81,6 +145,9 @@ pub struct Part {
     pub from: u64,
     pub from_step: u64,
     pub from_slot: u64,
+    /// And between the [`TileState`]s of a prefill's tile.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub from_state: u64,
     /// In the tensor: the first piece of the first row, between pieces, and between rows.
     pub to: u64,
     pub to_step: u64,
@@ -89,12 +156,21 @@ pub struct Part {
     pub rows: u32,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 impl Kind {
     pub fn file(&self) -> Option<&str> {
         match self {
             Kind::Weight { file } | Kind::StateFrom { file } => Some(file),
             Kind::ByPosition(table) => Some(&table.file),
-            Kind::State | Kind::Scratch | Kind::NextToken | Kind::Sampled => None,
+            Kind::State
+            | Kind::Scratch
+            | Kind::NextToken
+            | Kind::Sampled
+            | Kind::Tokens
+            | Kind::TilePairs { .. } => None,
         }
     }
 
@@ -105,15 +181,29 @@ impl Kind {
 
     /// Each run has its own content, which the host writes before it or reads after it.
     pub fn is_per_run(&self) -> bool {
-        matches!(self, Kind::ByPosition(_) | Kind::Sampled)
+        self.is_host_written() || matches!(self, Kind::Sampled)
+    }
+
+    pub fn is_host_written(&self) -> bool {
+        matches!(
+            self,
+            Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. }
+        )
     }
 }
 
-/// A program works on caches of [`Program::slots`] sequences. All but `Decode` run for one sequence.
+/// A program works on caches of [`Program::slots`] sequences. All but `Decode` and `Prefill` run for one
+/// sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Decode,
+    /// Takes [`Program::rows`] tiles of `block` positions, each a block of some prompt. A run has a
+    /// prompt's tiles in order, and after it the prompt's whole blocks are in their read-only form. The
+    /// last stage samples for the tiles that end a prompt; a run without one may leave it out.
+    Prefill {
+        block: u32,
+    },
     /// Rewrites a full KV block into its read-only form: after the decode of the last position of a
     /// `block`, before the slot's next run. Running it again on an untouched block changes nothing.
     Seal {
@@ -235,7 +325,7 @@ impl NeuronPacket {
             {
                 return Err(format!("{}: shares a host tensor", name()));
             }
-            if p.role == Role::Decode {
+            if matches!(p.role, Role::Decode | Role::Prefill { .. }) {
                 let held = (p.context, p.uses(&self.tensors, Kind::is_state));
                 if caches.entry(p.slots).or_insert_with(|| held.clone()) != &held {
                     return Err(format!("{}: caches differ from another rung's", name()));
@@ -248,11 +338,15 @@ impl NeuronPacket {
     fn check_program(&self, p: &Program, map: &HbmMap) -> Result<(), String> {
         let block = match p.role {
             Role::Decode => 1,
-            Role::Seal { block } | Role::Truncate { block } => block,
+            Role::Prefill { block } | Role::Seal { block } | Role::Truncate { block } => block,
             Role::Move { from, to } if from.min(to) == 1 && from.max(to) == p.slots => 1,
             Role::Move { .. } => 0,
         };
-        let rows = if p.role == Role::Decode { p.slots } else { 1 };
+        let rows = match p.role {
+            Role::Decode => p.slots,
+            Role::Prefill { .. } => u32::MAX,
+            _ => 1,
+        };
         if p.rows == 0
             || p.rows > rows
             || block == 0
@@ -297,7 +391,8 @@ impl NeuronPacket {
                     t.name, t.home
                 ));
             }
-            if b.io == Io::Out && matches!(t.kind, Kind::Weight { .. } | Kind::ByPosition(_)) {
+            let read_only = t.kind.is_host_written() || matches!(t.kind, Kind::Weight { .. });
+            if b.io == Io::Out && read_only {
                 return Err(format!("{} would overwrite {}", b.arg, t.name));
             }
             let Some(name) = b.arg.strip_suffix(IN_PLACE) else {
@@ -320,12 +415,17 @@ impl NeuronPacket {
         let mut sampled = 0;
         for b in p.stages.iter().flat_map(|s| &s.cores[core]) {
             let t = self.tensor(b)?;
-            let ids = match (&t.kind, p.role) {
+            let values = match (&t.kind, p.role) {
                 (Kind::ByPosition(table), _) => {
                     table
                         .check(p, t.bytes().unwrap_or(0))
                         .map_err(|e| format!("{}: {e}", t.name))?;
                     continue;
+                }
+                (Kind::Tokens, Role::Prefill { block }) => p.rows * block,
+                (Kind::TilePairs { .. }, Role::Prefill { .. }) => PARTITIONS * p.rows * p.rows,
+                (Kind::Tokens | Kind::TilePairs { .. }, role) => {
+                    return Err(format!("{}: {role:?} has no tiles", t.name));
                 }
                 (Kind::Sampled, _) => {
                     sampled += u32::from(b.io == Io::Out);
@@ -338,11 +438,11 @@ impl NeuronPacket {
                 (Kind::NextToken, _) => p.slots,
                 _ => continue,
             };
-            if t.bytes() != Some(u64::from(ids) * 4) {
-                return Err(format!("{} does not hold {ids} ids", t.name));
+            if t.bytes() != Some(u64::from(values) * 4) {
+                return Err(format!("{} does not hold {values} values", t.name));
             }
         }
-        let expect = u32::from(p.role == Role::Decode);
+        let expect = u32::from(matches!(p.role, Role::Decode | Role::Prefill { .. }));
         if sampled != expect {
             return Err(format!("returns tokens in {sampled} tensors, not {expect}"));
         }
@@ -376,6 +476,7 @@ impl Table {
             from: 0,
             from_step: 0,
             from_slot: 0,
+            from_state: 0,
             to: 0,
             to_step: 0,
             to_row: 0,
@@ -386,6 +487,7 @@ impl Table {
             file,
             every,
             entry: bytes,
+            at: At::First,
             parts: vec![part],
         }
     }
@@ -396,20 +498,26 @@ impl Table {
             return Err(format!("every {} positions of {}", self.every, p.context));
         }
         // The end of the last of `bytes`-sized ranges that `(step, count)` loops lay out from `at`.
-        let end = |at: u64, loops: [(u64, u64); 2], bytes: u64| {
+        let end = |at: u64, loops: [(u64, u64); 3], bytes: u64| {
             loops
                 .iter()
                 .try_fold(at.checked_add(bytes)?, |end, (step, count)| {
                     end.checked_add(step.checked_mul(count.checked_sub(1)?)?)
                 })
         };
+        let states = match p.role {
+            Role::Prefill { .. } => u64::from(TileState::COUNT),
+            _ => 1,
+        };
         let mut written = vec![false; bytes as usize];
         for part in &self.parts {
             let (rows, slots) = (u64::from(part.rows), u64::from(p.slots));
             let pieces = (part.from_step, part.pieces);
-            let from = end(part.from, [pieces, (part.from_slot, slots)], part.bytes);
+            let states = (part.from_state, states);
+            let from = [pieces, (part.from_slot, slots), states];
+            let from = end(part.from, from, part.bytes);
             let pieces = (part.to_step, part.pieces);
-            let to = end(part.to, [pieces, (part.to_row, rows)], part.bytes);
+            let to = end(part.to, [pieces, (part.to_row, rows), (0, 1)], part.bytes);
             let fits = part.bytes > 0
                 && from.is_some_and(|end| end <= self.entry)
                 && to.is_some_and(|end| end <= bytes)
@@ -437,23 +545,21 @@ impl Table {
         u64::from(context / self.every) * self.entry
     }
 
-    /// Write row `row` of a run, for `slot` at `position`, into the tensor's bytes. `None` if the
-    /// file does not reach the position.
-    pub fn place(
-        &self,
-        file: &[u8],
-        row: u32,
-        slot: u32,
-        position: u32,
-        tensor: &mut [u8],
-    ) -> Option<()> {
+    /// Write row `row` of a run, which works at `place`, into the tensor's bytes. `None` if the file
+    /// does not reach the position.
+    pub fn place(&self, file: &[u8], row: u32, place: &Place, tensor: &mut [u8]) -> Option<()> {
+        let position = match self.at {
+            At::First => place.first,
+            At::Last => place.last,
+        };
+        let (slot, state) = (u64::from(place.slot), u64::from(place.state as u32));
         let at = u64::from(position / self.every) * self.entry;
         let entry = file.get(at as usize..(at + self.entry) as usize)?;
         for p in &self.parts {
             let Some(i) = row.checked_sub(p.first_row).filter(|i| *i < p.rows) else {
                 continue;
             };
-            let from = (p.from + u64::from(slot) * p.from_slot) as usize;
+            let from = (p.from + slot * p.from_slot + state * p.from_state) as usize;
             let to = (p.to + u64::from(i) * p.to_row) as usize;
             match p.bytes {
                 // Most pieces are one float: a copy of unknown length costs ten times as much.
@@ -556,12 +662,14 @@ mod tests {
             file: "pos.bin".into(),
             every: 1,
             entry: bytes,
+            at: At::First,
             parts: vec![Part {
                 bytes,
                 pieces: 1,
                 from: 0,
                 from_step: 0,
                 from_slot: 0,
+                from_state: 0,
                 to: 0,
                 to_step: 0,
                 to_row: bytes,
@@ -699,6 +807,7 @@ mod tests {
             from: 0,
             from_step: 1,
             from_slot: 0,
+            from_state: 0,
             to: 0,
             to_step: 2,
             to_row: 1,
@@ -716,6 +825,7 @@ mod tests {
             file: "pos.bin".into(),
             every: 128,
             entry: 4,
+            at: At::First,
             parts: vec![columns, slots],
         };
         let mut p = packet();
@@ -723,10 +833,110 @@ mod tests {
         table.check(&p.programs[0], 6).unwrap();
         let file = [1, 2, 3, 4, 11, 12, 13, 14];
         let mut out = [0; 6];
-        table.place(&file, 0, 0, 127, &mut out).unwrap();
-        table.place(&file, 1, 1, 128, &mut out).unwrap();
+        table
+            .place(&file, 0, &Place::row(0, 127), &mut out)
+            .unwrap();
+        table
+            .place(&file, 1, &Place::row(1, 128), &mut out)
+            .unwrap();
         assert_eq!(out, [1, 11, 2, 12, 3, 14]);
-        assert_eq!(table.place(&file, 0, 0, 256, &mut out), None);
+        assert_eq!(table.place(&file, 0, &Place::row(0, 256), &mut out), None);
+    }
+
+    #[test]
+    fn a_tile_picks_its_entry_by_state_and_by_either_end() {
+        let by_state = |at, every| Table {
+            at,
+            every,
+            entry: 8,
+            parts: vec![Part {
+                from_state: 2,
+                ..rows_of(2, 2).parts[0]
+            }],
+            ..rows_of(2, 2)
+        };
+        let mut p = packet();
+        p.programs[0].role = Role::Prefill { block: 128 };
+        (p.programs[0].rows, p.programs[0].slots) = (2, 4);
+        let table = by_state(At::First, 128);
+        table.check(&p.programs[0], 4).unwrap();
+        // All four states must be in the entry.
+        let short = Table {
+            entry: 7,
+            ..table.clone()
+        };
+        assert!(short
+            .check(&p.programs[0], 4)
+            .unwrap_err()
+            .contains("outside"));
+
+        let file: Vec<u8> = (0..16).collect();
+        let tile = |first, last, state| Place {
+            slot: 3,
+            first,
+            last,
+            state,
+        };
+        let mut out = [0; 4];
+        let end = tile(128, 130, TileState::Open);
+        table.place(&file, 1, &end, &mut out).unwrap();
+        assert_eq!(out, [0, 0, 14, 15]);
+        let whole = tile(0, 127, TileState::Full);
+        table.place(&file, 0, &whole, &mut out).unwrap();
+        assert_eq!(out, [2, 3, 14, 15]);
+        by_state(At::Last, 127)
+            .place(&file, 0, &whole, &mut out)
+            .unwrap();
+        assert_eq!(out, [10, 11, 14, 15]);
+    }
+
+    #[test]
+    fn a_prefill_binds_the_decode_caches_and_its_tiles() {
+        let prefill = |p: &mut NeuronPacket| {
+            let mut tiles = p.programs[0].clone();
+            (tiles.role, tiles.rows) = (Role::Prefill { block: 128 }, 2);
+            for (c, core) in (0..).zip(&mut tiles.stages[0].cores) {
+                core[3].tensor = p.tensors.len() as u32;
+                core[3].bytes = 8;
+                p.tensors.push(PlacedTensor {
+                    name: format!("first{c}"),
+                    shape: vec![2],
+                    ..p.tensors[12 + c as usize].clone()
+                });
+            }
+            let host = |name: &str, dtype, n, kind| PlacedTensor {
+                dtype,
+                shape: vec![n],
+                ..tensor(name, 0, kind)
+            };
+            let pairs = Kind::TilePairs {
+                seen: 0.0,
+                hidden: -1e9,
+            };
+            let tokens = p.tensors.len() as u32;
+            p.tensors
+                .push(host("tokens", Dtype::Int32, 256, Kind::Tokens));
+            p.tensors.push(host("pairs", Dtype::Fp32, 512, pairs));
+            for (c, core) in tiles.stages[0].cores[..2].iter_mut().enumerate() {
+                core.push(bind("tok", Io::In, tokens, c as u64 * 512, 512));
+                core.push(bind("pair", Io::In, tokens + 1, 0, 2048));
+            }
+            p.programs.push(tiles);
+        };
+        let mut p = packet();
+        prefill(&mut p);
+        p.check(&NEURONCORE_V3).unwrap();
+        let text = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<NeuronPacket>(&text).unwrap(), p);
+        let refused = |edit: fn(&mut NeuronPacket)| {
+            let mut p = packet();
+            prefill(&mut p);
+            edit(&mut p);
+            p.check(&NEURONCORE_V3).unwrap_err()
+        };
+        assert!(refused(|p| p.programs[1].rows = 1).contains("does not hold 1 values"));
+        assert!(refused(|p| p.programs[1].role = Role::Decode).contains("does not fit"));
+        assert!(refused(|p| p.programs[1].stages[0].cores[2][2].io = Io::In).contains("in place"));
     }
 
     #[test]
@@ -735,7 +945,9 @@ mod tests {
             p.programs[0].stages[0].cores[3].pop();
         })
         .contains("core 3: returns tokens in 0"));
-        assert!(refused(|p| (p.programs[0].rows, p.programs[0].slots) = (2, 2)).contains("2 ids"));
+        assert!(
+            refused(|p| (p.programs[0].rows, p.programs[0].slots) = (2, 2)).contains("2 values")
+        );
         assert!(refused(|p| p.programs[0].role = Role::Seal { block: 128 }).contains("not 0"));
         assert!(refused(|p| p.programs[0].role = Role::Seal { block: 100 }).contains("4096"));
         assert!(refused(|p| p.programs[0].rows = 2).contains("does not fit"));

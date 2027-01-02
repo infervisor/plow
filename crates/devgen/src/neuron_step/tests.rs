@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use plow_asset::neuron_packet::{Kind, Role};
+use plow_asset::neuron_packet::{Kind, Place, Role};
 
 use super::*;
 
@@ -389,7 +389,11 @@ fn written(
 ) -> Vec<f32> {
     let file = weights::le_bytes(entry);
     let mut tensor = vec![0xffu8; 128 * wide * 4];
-    (0..rows).for_each(|n| table.place(&file, n, 0, 0, &mut tensor).unwrap());
+    (0..rows).for_each(|n| {
+        table
+            .place(&file, n, &Place::row(0, 0), &mut tensor)
+            .unwrap()
+    });
     let words = tensor
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()));

@@ -1,7 +1,7 @@
 //! What the host writes before a run, by position and slot, so the runtime needs no rope, mask or cache
 //! rule. Each table is one file for the cores that share it, and the parts of an entry a row takes.
 
-use plow_asset::neuron_packet::{Part, Table};
+use plow_asset::neuron_packet::{At, Part, Table};
 use plow_asset::step_plan::ModelShape;
 
 use super::{Chip, BLOCK, CHUNK};
@@ -74,6 +74,7 @@ pub(super) fn position_table(chip: &Chip, group_rank: u32) -> Table {
         from: u64::from(4 * from),
         from_step: u64::from(from_step),
         from_slot: 0,
+        from_state: 0,
         to: u64::from(4 * to),
         to_step: u64::from(to_step),
         to_row: u64::from(4 * n),
@@ -95,6 +96,7 @@ pub(super) fn position_table(chip: &Chip, group_rank: u32) -> Table {
         file: "position.bin".into(),
         every: 1,
         entry: u64::from(from_step) * P as u64,
+        at: At::First,
         parts,
     }
 }
@@ -196,12 +198,14 @@ pub(super) fn by_slot(file: String, slots: u32, rows: u32, columns: u32, every: 
         file,
         every,
         entry: bytes * u64::from(slots),
+        at: At::First,
         parts: vec![Part {
             bytes,
             pieces: 1,
             from: 0,
             from_step: 0,
             from_slot: bytes,
+            from_state: 0,
             to: 0,
             to_step: 0,
             to_row: bytes,

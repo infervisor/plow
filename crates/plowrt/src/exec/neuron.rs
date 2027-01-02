@@ -9,12 +9,15 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hwspec::aws::isa::PARTITIONS;
 use memmap2::Mmap;
-use plow_asset::neuron_packet::{Binding, Kind, NeuronPacket, PlacedTensor, Role, Table};
+use plow_asset::neuron_packet::{
+    Binding, Kind, NeuronPacket, Place, PlacedTensor, Role, Table, TileState,
+};
 use plow_asset::tile_program::Io;
 
 use crate::device::neuron::{Bound, Nrt, Program, Queued, Tensor};
-use crate::exec::cpu::engine::Chunk;
+use crate::exec::cpu::engine::{Chunk, PackMember};
 use crate::serve::cpu_serve::SlotStep;
 use crate::{Result, RuntimeError};
 
@@ -60,11 +63,14 @@ struct Loaded {
     stages: Vec<Vec<Arc<Program>>>,
     /// By copy of the host's tensors, then stage and core.
     bound: Vec<Vec<Vec<Arc<Bound>>>>,
-    /// The launches that still use each copy.
-    running: Vec<Vec<Queued>>,
+    /// The launch that uses each copy, by number, until it was waited for.
+    running: Vec<(u64, Vec<Queued>)>,
     /// The copy the next run takes.
     turn: usize,
     inputs: Vec<HostInput>,
+    /// The tensors that take a prefill's tokens, and which of its tiles see each other.
+    tokens: Vec<usize>,
+    pairs: Vec<usize>,
     /// The tensor the host reads after a run.
     sampled: Option<usize>,
     /// The next-token tensors it updates.
@@ -76,6 +82,7 @@ struct Loaded {
 struct Launch {
     program: usize,
     copy: usize,
+    number: u64,
 }
 
 /// A packet's tensors and programs on the device.
@@ -85,6 +92,7 @@ struct NeuronPrograms {
     memory: Vec<Vec<Arc<Tensor>>>,
     initial: HashMap<usize, Mmap>,
     programs: Vec<Loaded>,
+    launches: u64,
 }
 
 impl NeuronPrograms {
@@ -213,10 +221,12 @@ impl NeuronPrograms {
                 slots: p.slots,
                 context: p.context,
                 stages,
-                running: bound.iter().map(|_| Vec::new()).collect(),
+                running: bound.iter().map(|_| (0, Vec::new())).collect(),
                 bound,
                 turn: 0,
                 inputs,
+                tokens: uses(|k| matches!(k, Kind::Tokens)),
+                pairs: uses(|k| matches!(k, Kind::TilePairs { .. })),
                 // Every core samples the same ids.
                 sampled: uses(|k| matches!(k, Kind::Sampled)).first().copied(),
                 next_ids: uses(|k| matches!(k, Kind::NextToken)),
@@ -227,6 +237,7 @@ impl NeuronPrograms {
             memory,
             initial,
             programs,
+            launches: 0,
         };
         set.warm_up()?;
         Ok(set)
@@ -237,8 +248,9 @@ impl NeuronPrograms {
     fn warm_up(&mut self) -> Result<()> {
         self.clear_state()?;
         for p in &mut self.programs {
-            let rows: Vec<_> = (0..p.rows).map(|slot| (slot, 0)).collect();
+            let rows: Vec<_> = (0..p.rows).map(|slot| Place::row(slot, 0)).collect();
             p.write_inputs(&self.memory, 0, &rows)?;
+            p.write_tiles(&self.tensors, &self.memory, 0, &rows, &[])?;
             for (cores, bound) in p.stages.iter().zip(&p.bound[0]) {
                 std::thread::scope(|s| {
                     let cores = cores.iter().zip(bound);
@@ -257,25 +269,49 @@ impl NeuronPrograms {
             match t.kind {
                 Kind::State | Kind::Scratch | Kind::NextToken => self.memory[i][0].zero()?,
                 Kind::StateFrom { .. } => self.memory[i][0].write(0, &self.initial[&i])?,
-                Kind::Weight { .. } | Kind::Sampled | Kind::ByPosition(_) => {}
+                Kind::Weight { .. } | Kind::Sampled => {}
+                Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. } => {}
             }
         }
         Ok(())
     }
 
-    /// Queue `program` for `rows`, a slot and a position each.
-    fn launch(&mut self, program: usize, rows: &[(u32, u32)]) -> Result<Launch> {
+    /// Queue `program` for one row.
+    fn launch_row(&mut self, program: usize, slot: u32, position: u32) -> Result<Launch> {
+        self.launch(program, &[Place::row(slot, position)], &[])
+    }
+
+    /// Queue `program` for `rows`, which for a prefill are tiles with their `tokens`.
+    fn launch(
+        &mut self,
+        program: usize,
+        rows: &[Place],
+        tokens: &[(usize, &[u32])],
+    ) -> Result<Launch> {
         let p = &mut self.programs[program];
         let copy = p.turn;
         p.turn = (copy + 1) % p.bound.len();
-        wait(&mut p.running[copy])?;
+        wait(&mut p.running[copy].1)?;
         p.write_inputs(&self.memory, copy, rows)?;
-        for (cores, bound) in p.stages.iter().zip(&p.bound[copy]) {
+        p.write_tiles(&self.tensors, &self.memory, copy, rows, tokens)?;
+        self.launches += 1;
+        let number = self.launches;
+        p.running[copy].0 = number;
+        let ends = |t: &Place| matches!(t.state, TileState::FullEnd | TileState::Open);
+        let stages = match p.role {
+            Role::Prefill { .. } if !rows.iter().any(ends) => p.stages.len() - 1,
+            _ => p.stages.len(),
+        };
+        for (cores, bound) in p.stages.iter().zip(&p.bound[copy]).take(stages) {
             for (program, io) in cores.iter().zip(bound) {
-                p.running[copy].push(program.submit(io)?);
+                p.running[copy].1.push(program.submit(io)?);
             }
         }
-        Ok(Launch { program, copy })
+        Ok(Launch {
+            program,
+            copy,
+            number,
+        })
     }
 
     /// The program on caches of `slots` whose role `pick` wants, and what it takes from the role.
@@ -285,8 +321,22 @@ impl NeuronPrograms {
             .find_map(|(i, p)| Some((i, pick(p.role)?)))
     }
 
+    /// Whoever took its copy since has waited for it.
     fn finish(&mut self, run: Launch) -> Result<()> {
-        wait(&mut self.programs[run.program].running[run.copy])
+        match &mut self.programs[run.program].running[run.copy] {
+            (number, runs) if *number == run.number => wait(runs),
+            _ => Ok(()),
+        }
+    }
+
+    /// The ids `run` sampled, one per row, once it is done.
+    fn sampled(&mut self, run: Launch) -> Result<Vec<u32>> {
+        self.finish(run)?;
+        let sampled = self.programs[run.program].sampled;
+        let t = sampled.expect("NeuronPacket::check found it");
+        let bytes = self.memory[t][run.copy].read_queued()?.wait()?;
+        let id = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        Ok(bytes.chunks_exact(4).map(id).collect())
     }
 }
 
@@ -295,16 +345,13 @@ impl Loaded {
         &mut self,
         memory: &[Vec<Arc<Tensor>>],
         copy: usize,
-        rows: &[(u32, u32)],
+        rows: &[Place],
     ) -> Result<()> {
         for input in &mut self.inputs {
-            for (row, &(slot, position)) in (0..).zip(rows) {
+            for (row, place) in (0..).zip(rows) {
                 let (table, file) = (&input.table, &input.file);
-                if table
-                    .place(file, row, slot, position, &mut input.bytes)
-                    .is_none()
-                {
-                    return device(format!("{} has no entry for {position}", table.file));
+                if table.place(file, row, place, &mut input.bytes).is_none() {
+                    return device(format!("{} has no entry for {place:?}", table.file));
                 }
             }
             for &t in &input.tensors {
@@ -313,6 +360,48 @@ impl Loaded {
         }
         Ok(())
     }
+
+    /// `tokens`: of some of the tiles, by tile.
+    fn write_tiles(
+        &self,
+        tensors: &[PlacedTensor],
+        memory: &[Vec<Arc<Tensor>>],
+        copy: usize,
+        tiles: &[Place],
+        tokens: &[(usize, &[u32])],
+    ) -> Result<()> {
+        let Role::Prefill { block } = self.role else {
+            return Ok(());
+        };
+        let mut ids = vec![0; (self.rows * block * 4) as usize];
+        for (tile, tokens) in tokens {
+            let to = ids[tile * block as usize * 4..].chunks_exact_mut(4);
+            for (to, id) in to.zip(*tokens) {
+                to.copy_from_slice(&id.to_le_bytes());
+            }
+        }
+        for &t in &self.tokens {
+            memory[t][copy].write(0, &ids)?;
+        }
+        for &t in &self.pairs {
+            let Kind::TilePairs { seen, hidden } = tensors[t].kind else {
+                unreachable!("filtered at load");
+            };
+            let values = tile_pairs(tiles).map(|sees| if sees { seen } else { hidden });
+            let row: Vec<u8> = values.flat_map(f32::to_le_bytes).collect();
+            memory[t][copy].write(0, &row.repeat(PARTITIONS as usize))?;
+        }
+        Ok(())
+    }
+}
+
+/// Of each tile, in order, which ones hold an earlier block of its prompt.
+fn tile_pairs(tiles: &[Place]) -> impl Iterator<Item = bool> + '_ {
+    let used = |t: &Place| t.state != TileState::Unused;
+    tiles.iter().enumerate().flat_map(move |(i, a)| {
+        (tiles.iter().enumerate())
+            .map(move |(j, b)| j < i && used(a) && used(b) && a.slot == b.slot && b.first < a.first)
+    })
 }
 
 /// Waits for every run, and reports the first that failed.
@@ -320,10 +409,10 @@ fn wait(runs: &mut Vec<Queued>) -> Result<()> {
     runs.drain(..).map(Queued::wait).fold(Ok(()), Result::and)
 }
 
-/// Every slot can need a seal in one step; a decode has one run per step in flight.
+/// Every slot can need a seal in one step; a decode has one run per step in flight, and so has a prefill.
 fn copies_of(role: Role, slots: u32) -> usize {
     match role {
-        Role::Decode => IN_FLIGHT,
+        Role::Decode | Role::Prefill { .. } => IN_FLIGHT,
         _ => IN_FLIGHT.max(slots as usize),
     }
 }
@@ -410,6 +499,65 @@ enum NextId {
     Of(u64),
 }
 
+impl Slot {
+    const EMPTY: Slot = Slot {
+        sealed: 0,
+        next: NextId::Unknown,
+    };
+}
+
+/// The program that fills the caches of all slots, `tiles` blocks of prompts a run.
+#[derive(Clone, Copy)]
+struct Prefill {
+    program: usize,
+    tiles: u32,
+    block: u32,
+}
+
+/// The tiles of a prefill's `members`, and the tokens of each. A prompt starts at the edge of a block and
+/// only its end may leave one open.
+fn tiles_of<'a>(members: &[PackMember<'a>], p: Prefill) -> Result<Vec<(Place, &'a [u32])>> {
+    let mut tiles = Vec::with_capacity(p.tiles as usize);
+    for m in members {
+        let whole = (m.rows.len() as u32).is_multiple_of(p.block);
+        if m.rows.is_empty() || !m.c0.is_multiple_of(p.block) || !(whole || m.sample) {
+            return rejected(format!(
+                "slot {}: {} tokens at {} do not fill blocks of {}",
+                m.slot,
+                m.rows.len(),
+                m.c0,
+                p.block
+            ));
+        }
+        let end = m.c0 + m.rows.len() as u32;
+        for (first, ids) in (m.c0..)
+            .step_by(p.block as usize)
+            .zip(m.rows.chunks(p.block as usize))
+        {
+            let last = first + ids.len() as u32 - 1;
+            let state = match ids.len() as u32 == p.block {
+                true if m.sample && last + 1 == end => TileState::FullEnd,
+                true => TileState::Full,
+                false => TileState::Open,
+            };
+            let slot = m.slot as u32;
+            tiles.push((
+                Place {
+                    slot,
+                    first,
+                    last,
+                    state,
+                },
+                ids,
+            ));
+        }
+    }
+    match tiles.len() <= p.tiles as usize {
+        true => Ok(tiles),
+        false => rejected(format!("{} blocks in a run of {}", tiles.len(), p.tiles)),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     /// Leading blocks in their read-only form.
@@ -452,7 +600,12 @@ pub struct NeuronEngine {
     rungs: Vec<Rung>,
     caches: Caches,
     solo: Option<Solo>,
+    prefill: Option<Prefill>,
     slots: Vec<Slot>,
+    /// Queued since the last step.
+    pending: Vec<Launch>,
+    /// What the last prefill of a whole chunk sampled.
+    first: Option<u32>,
     steps: VecDeque<Step>,
     submitted: u64,
     /// A failed run leaves the caches and the other cores in an unknown state.
@@ -515,15 +668,23 @@ impl NeuronEngine {
                 })
             }
         };
-        let empty = Slot {
-            sealed: 0,
-            next: NextId::Unknown,
-        };
+        let prefill = set.find(slots, |role| match role {
+            Role::Prefill { block } => Some(block),
+            _ => None,
+        });
+        let prefill = prefill.map(|(program, block)| Prefill {
+            program,
+            tiles: set.programs[program].rows,
+            block,
+        });
         let engine = NeuronEngine {
             rungs,
             caches: caches(slots),
             solo,
-            slots: vec![empty; slots as usize],
+            prefill,
+            slots: vec![Slot::EMPTY; slots as usize],
+            pending: Vec::new(),
+            first: None,
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
             failed: false,
@@ -537,7 +698,7 @@ impl NeuronEngine {
         self.set.programs[self.rungs[0].program].context
     }
 
-    /// Test only, until there is a prefill program: make `slot` hold an already prefilled prompt of
+    /// Test only: make `slot` hold an already prefilled prompt of
     /// `position` tokens, its caches from `<dir>/<tensor>.bin` and `next` its next token. The files
     /// are those of the one-slot caches, which the slot then leaves like any other guest.
     pub fn restore_for_test(
@@ -585,7 +746,7 @@ impl NeuronEngine {
     fn truncate(&mut self, slot: usize, position: u32, plan: &mut Plan) -> Result<()> {
         if let Some((program, _)) = self.caches.truncate {
             if position < self.context() {
-                let run = self.set.launch(program, &[(slot as u32, position)])?;
+                let run = self.set.launch_row(program, slot as u32, position)?;
                 plan.before.push(run);
             }
         }
@@ -597,7 +758,7 @@ impl NeuronEngine {
         if let Some(solo) = &mut self.solo {
             if let Some(slot) = solo.guest {
                 plan.before
-                    .push(self.set.launch(solo.leave, &[(slot as u32, 0)])?);
+                    .push(self.set.launch_row(solo.leave, slot as u32, 0)?);
                 solo.guest = None;
             }
         }
@@ -611,7 +772,79 @@ impl NeuronEngine {
                 self.set.finish(*run)?;
             }
         }
-        also.iter().try_for_each(|run| self.set.finish(*run))
+        let mut also = self.pending.iter().chain(also);
+        also.try_for_each(|run| self.set.finish(*run))
+    }
+
+    /// Queue a run with a part of each member's prompt. Waits only if one ends with it, for its first
+    /// token.
+    fn prefill(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
+        let Some(p) = self.prefill else {
+            return no_prefill();
+        };
+        if self.failed {
+            return device("an earlier run failed");
+        }
+        let tiles = tiles_of(members, p)?;
+        for m in members {
+            let (sealed, end) = (m.c0 / p.block, m.c0 + m.rows.len() as u32);
+            if end > self.context() || (m.c0 > 0 && self.slots[m.slot].sealed != sealed) {
+                return rejected(format!("slot {} cannot go on at {}", m.slot, m.c0));
+            }
+        }
+        let queued = self.queue_prefill(members, p, &tiles);
+        self.failed |= queued.is_err();
+        queued
+    }
+
+    fn queue_prefill(
+        &mut self,
+        members: &[PackMember<'_>],
+        p: Prefill,
+        tiles: &[(Place, &[u32])],
+    ) -> Result<Vec<u32>> {
+        let mut plan = Plan::default();
+        for m in members {
+            let guest = self.solo.as_mut().filter(|s| s.guest == Some(m.slot));
+            if m.c0 > 0 {
+                if guest.is_some() {
+                    self.evict(&mut plan)?;
+                }
+                continue;
+            }
+            if let Some(solo) = guest {
+                solo.guest = None;
+            }
+            self.truncate(m.slot, 0, &mut plan)?;
+        }
+        let unused = Place::row(0, 0);
+        let mut rows: Vec<_> = tiles.iter().map(|t| t.0).collect();
+        rows.resize(p.tiles as usize, unused);
+        let tokens: Vec<_> = tiles.iter().map(|t| t.1).enumerate().collect();
+        let run = self.set.launch(p.program, &rows, &tokens)?;
+        self.pending.append(&mut plan.before);
+        self.pending.push(run);
+        for m in members {
+            let end = m.c0 + m.rows.len() as u32;
+            self.slots[m.slot] = Slot {
+                sealed: end / p.block,
+                next: NextId::Unknown,
+            };
+        }
+        if !members.iter().any(|m| m.sample) {
+            return Ok(Vec::new());
+        }
+        let ids = self.set.sampled(run)?;
+        for before in std::mem::take(&mut self.pending) {
+            self.set.finish(before)?;
+        }
+        let ends = (rows.iter().zip(&ids))
+            .filter(|(t, _)| matches!(t.state, TileState::FullEnd | TileState::Open));
+        let ends: Vec<_> = ends.map(|(t, id)| (t.slot as usize, *id)).collect();
+        for &(slot, id) in &ends {
+            self.slots[slot].next = NextId::Known(id);
+        }
+        Ok(ends.into_iter().map(|(_, id)| id).collect())
     }
 
     /// The narrowest rung for `live` slots.
@@ -665,14 +898,17 @@ impl NeuronEngine {
             solo,
         } = self.rungs[rung];
         let only = (rows == 1).then_some(first);
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            before: std::mem::take(&mut self.pending),
+            ids: Vec::new(),
+        };
         if solo {
             let guest = self.solo.as_ref().and_then(|s| s.guest);
             if guest != Some(first) {
                 self.evict(&mut plan)?;
                 let solo = self.solo.as_mut().expect("a solo rung has its caches");
                 plan.before
-                    .push(self.set.launch(solo.enter, &[(first as u32, 0)])?);
+                    .push(self.set.launch_row(solo.enter, first as u32, 0)?);
                 solo.guest = Some(first);
             }
         } else {
@@ -704,7 +940,7 @@ impl NeuronEngine {
                     pos
                 }
             };
-            run.push((row, position));
+            run.push(Place::row(row, position));
         }
         if !plan.ids.is_empty() {
             // Not ordered with queued runs, which update the same tensor.
@@ -720,7 +956,7 @@ impl NeuronEngine {
                 }
             }
         }
-        let decode = self.set.launch(program, &run)?;
+        let decode = self.set.launch(program, &run, &[])?;
         self.steps.push_back(Step {
             number: self.submitted,
             decode,
@@ -750,7 +986,7 @@ impl NeuronEngine {
         };
         if let Some(last) = due_seal(&mut self.slots[slot].sealed, position, block)? {
             let row = if solo { 0 } else { slot as u32 };
-            plan.before.push(self.set.launch(seal, &[(row, last)])?);
+            plan.before.push(self.set.launch_row(seal, row, last)?);
         }
         Ok(())
     }
@@ -761,9 +997,7 @@ impl NeuronEngine {
         };
         let ids = self.tokens(&step);
         self.failed |= ids.is_err();
-        let rows = ids?;
-        for (row, id) in rows.chunks_exact(4).enumerate() {
-            let id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+        for (row, id) in ids?.into_iter().enumerate() {
             let slot = step.only.unwrap_or(row);
             out[slot] = id;
             if self.slots[slot].next == NextId::Of(step.number) {
@@ -773,30 +1007,56 @@ impl NeuronEngine {
         Ok(())
     }
 
-    fn tokens(&mut self, step: &Step) -> Result<Box<[u8]>> {
-        for run in step.before.iter().chain([&step.decode]) {
+    fn tokens(&mut self, step: &Step) -> Result<Vec<u32>> {
+        for run in &step.before {
             self.set.finish(*run)?;
         }
-        let Launch { program, copy } = step.decode;
-        let sampled = self.set.programs[program].sampled;
-        let sampled = sampled.expect("NeuronPacket::check found it");
-        self.set.memory[sampled][copy].read_queued()?.wait()
+        self.set.sampled(step.decode)
     }
 }
 
 impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
-    /// Empty until packets carry a prefill program.
     fn prefill_buckets(&self) -> Vec<(usize, u32)> {
-        Vec::new()
+        let bucket = |p: Prefill| (p.program, p.tiles * p.block);
+        self.prefill.into_iter().map(bucket).collect()
     }
-    fn prefill_slot(&mut self, _slot: usize, _prompt: &[u32]) -> Result<u32> {
-        no_prefill()
+    fn prefill_block(&self) -> Option<u32> {
+        self.prefill.map(|p| p.block)
     }
-    fn prefill_slot_chunk(&mut self, _slot: usize, _prompt: &[u32], _ch: Chunk) -> Result<()> {
-        no_prefill()
+    fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> Result<u32> {
+        let Some(&(prog, rows)) = self.prefill_buckets().first() else {
+            return no_prefill();
+        };
+        for c0 in (0..prompt.len() as u32).step_by(rows as usize) {
+            let clen = rows.min(prompt.len() as u32 - c0);
+            self.prefill_slot_chunk(slot, prompt, Chunk { prog, c0, clen })?;
+        }
+        self.last_token()
+    }
+    fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], ch: Chunk) -> Result<()> {
+        let rows = &prompt[ch.c0 as usize..][..ch.clen as usize];
+        let sample = (ch.c0 + ch.clen) as usize == prompt.len();
+        let c0 = ch.c0;
+        let member = PackMember {
+            slot,
+            c0,
+            rows,
+            sample,
+        };
+        self.first = self.prefill(&[member])?.first().copied();
+        Ok(())
     }
     fn last_token(&self) -> Result<u32> {
-        no_prefill()
+        match self.first {
+            Some(id) => Ok(id),
+            None => rejected("the last chunk did not end its prompt"),
+        }
+    }
+    fn pack_rows(&self) -> Option<u32> {
+        self.prefill.map(|p| p.tiles * p.block)
+    }
+    fn prefill_packed(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>> {
+        self.prefill(members)
     }
     fn decode_step_batched_at(
         &mut self,
@@ -856,6 +1116,52 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FOUR: Prefill = Prefill {
+        program: 0,
+        tiles: 4,
+        block: 128,
+    };
+
+    #[test]
+    fn prompts_share_a_run_block_by_block() {
+        let ids: Vec<u32> = (0..1000).collect();
+        let member = |slot, c0: u32, n: usize, sample| PackMember {
+            slot,
+            c0,
+            rows: &ids[c0 as usize..][..n],
+            sample,
+        };
+        let parts = [member(3, 256, 256, true), member(1, 0, 130, true)];
+        let tiles = tiles_of(&parts, FOUR).unwrap();
+        let at = |t: &(Place, &[u32])| (t.0.slot, t.0.first, t.0.last, t.0.state, t.1[0]);
+        assert_eq!(
+            tiles.iter().map(at).collect::<Vec<_>>(),
+            [
+                (3, 256, 383, TileState::Full, 256),
+                (3, 384, 511, TileState::FullEnd, 384),
+                (1, 0, 127, TileState::Full, 0),
+                (1, 128, 129, TileState::Open, 128),
+            ]
+        );
+        let places: Vec<_> = tiles.iter().map(|t| t.0).collect();
+        let pairs: Vec<_> = tile_pairs(&places).collect();
+        let sees = |i: usize, j: usize| pairs[i * 4 + j];
+        let all = (0..4).flat_map(|i| (0..4).map(move |j| (i, j)));
+        let seen: Vec<_> = all.filter(|&(i, j)| sees(i, j)).collect();
+        assert_eq!(seen, [(1, 0), (3, 2)]);
+
+        let unused = [Place::row(0, 0); 2];
+        assert!(tile_pairs(&unused).all(|sees| !sees));
+        for bad in [
+            vec![member(0, 64, 128, false)],
+            vec![member(0, 0, 130, false)],
+            vec![member(0, 0, 0, true)],
+            vec![member(0, 0, 500, true), member(1, 0, 1, true)],
+        ] {
+            assert!(tiles_of(&bad, FOUR).is_err());
+        }
+    }
 
     #[test]
     fn a_block_is_sealed_once_and_only_when_its_slot_goes_on() {
