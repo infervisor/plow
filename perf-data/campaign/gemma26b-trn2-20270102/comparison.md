@@ -251,11 +251,13 @@ with top-1 96.8%, trimmed KL 0.104 (vLLM 96.6% and 0.124), but with less room: 1
 97.4%, trimmed KL 0.087, 197 of 200 resamples. The hidden states are as far from FP32 as before, so read this as equal accuracy, not
 as better.
 
-**Not for serving yet, neither this prefill nor the one before it.** A skipped copy on Trainium2 reports that it is done at once,
-even while the copy before it still runs. The compiler lets later work wait only for the last copy, so a buffer can be reused before it
-has reached the cache: wrong cache bytes, no error. It happened in one experimental build, and a trace shows it. Both prefills here
-gave equal bytes in 60 repeats and from caches full of NaN, and nothing was overwritten early in their traces, but some of their
-cache writes are protected only by timing. The times below stand.
+**Not for serving yet, neither this prefill nor the one before it.** A plain copy on Trainium2 that is skipped because its address is
+out of bounds reports that it is done at once, even while the copy before it still runs (indexed copies do not: none of about 9,000
+traced). The compiler lets later work wait only for the last copy, so a buffer can be reused before it has reached the cache: wrong
+cache bytes, no error. It happened in one experimental build, and a trace shows it. Both prefills here gave equal bytes in 60 repeats and
+from caches full of NaN, and nothing was overwritten early in their traces. q6a has no cache write that could lose by less than 5.6 us;
+the new expert block before it has one at 0.6 us, in layers 10 to 20, and is dropped. The next build writes the caches with indexed
+copies, which do not depend on timing. The times below stand.
 
 | | new expert block | q6a |
 |---|---|---|
@@ -373,6 +375,21 @@ each chip with its own:
 - The same average rate gives one chip 27% more requests than another, and twice its first-token time. Nothing spreads the
   conversations here; `plowrt serve --dp N` has a router that does; on Trainium it refused the flag at this commit.
 - These conversations bring 1.2 to 1.6 requests per second to a chip, more than the 0.9 of the tables above.
+
+**DP 4 as one server with one address** (`plowrt serve --dp 4`, one process), decode for 1, 8, 16 and 32 rows, q6a prefill with the
+4K form, no prefix reuse, 1 new conversation per second over the four chips, seeds 100 to 103. 563 requests, no error, no restart:
+
+| | |
+|---|---|
+| ready after | 31 s, on a busy host |
+| first token p50 / p90 ms | 844 / 2,031 |
+| per token p50 / p90 ms | 29.9 / 42.9 |
+| good | 34.6% |
+| 32 streams at once over the four chips, between tokens p50 ms | 9.2 |
+| choosing a rank, p50 | 4 us |
+
+- Warm-up included, 524 requests went to the rank that knew the conversation, 11 by prefix, 180 to the rank with the least load.
+- Not comparable with the table above line by line: the packages differ.
 
 ## Whole model on one chip
 
