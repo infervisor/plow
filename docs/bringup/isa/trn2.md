@@ -458,8 +458,12 @@ two cores of a stack load and run only those, each half of them, from fixed SBUF
   slot per expert, 64 a core, or 32 at 8 rows, that cannot happen.
 - 16 and 32 rows get a second, faster program with fewer slots, `decode_listed_...`. It returns the most
   that any layer needed, and its `limit` names the exact program. Both run the experts they share in one
-  order, so a batch that fits gives the same bits on either. plowrt checks the count of every step and fails
-  one that is over.
+  order, so a batch that fits gives the same bits on either. plowrt checks the count of every step, and
+  repeats one that is over, and the one queued behind it, with the exact program from the same positions,
+  tokens and draws.
+- A seal must not follow a step that may be wrong, and waiting for the answer idles the chip: with a slot due
+  in 22% of the steps at 32 rows, that cost the whole gain. So plowrt runs a step that fills a block on the
+  exact program.
 - A slot that stays empty still costs its products. Spread between full ones, empty slots give the next load
   time: 8 rows take 0.25 ms less so than with the empty ones last.
 - The order of a sum depends on the whole batch, so a prompt's tokens can change with its neighbours, in

@@ -347,12 +347,16 @@ fn main() -> Result<()> {
     let mut failed = Vec::new();
     let mut saved = Vec::new();
     for (name, turns) in runs {
+        let reruns = || recorder.lock().expect("one thread").engine.reruns();
+        let before_it = reruns();
         let before = together.clone();
         let waiting = run(&mut serve, &starts, &turns, &params, false)?;
         if !agrees_one_at_a_time()? {
             failed.push(format!("{name}: a step is not repeatable"));
         }
+        let between = reruns();
         let ahead = run(&mut serve, &starts, &turns, &params, true)?;
+        let after = reruns();
         let same_steps = agrees_one_at_a_time()?;
         // In the others a prompt joins a step later when one is queued ahead.
         let same_batches = !["staggered", "switching"].contains(&name);
@@ -389,6 +393,8 @@ fn main() -> Result<()> {
                 "ms_per_step_waiting": waiting.ms_per_step,
                 "ms_per_step_one_ahead": ahead.ms_per_step,
                 "ahead_agrees": waiting.ids == ahead.ids,
+                "reruns_waiting_twice": between - before_it,
+                "reruns_one_ahead": after - between,
                 "ahead_agrees_step_by_step": same_steps,
                 "prompts_as_together": same,
                 "prompts_changed_by_slot": moved,

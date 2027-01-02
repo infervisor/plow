@@ -346,8 +346,8 @@ impl NeuronPrograms {
         }
     }
 
-    /// The ids `run` sampled, one per row, once it is done.
-    fn sampled(&mut self, run: Launch) -> Result<Vec<u32>> {
+    /// What `run` sampled, once it is done: see [`ids_of`].
+    fn sampled(&mut self, run: Launch) -> Result<(Vec<u32>, Option<u32>)> {
         self.finish(run)?;
         let p = &self.programs[run.program];
         let t = p.sampled.expect("NeuronPacket::check found it");
@@ -435,24 +435,20 @@ fn tile_pairs(tiles: &[Place]) -> impl Iterator<Item = bool> + '_ {
     })
 }
 
-/// The ids a run put in its `Sampled` tensor, if they can be right. A compiler fault can turn a whole
-/// program's values into NaN, and a program with a `limit` leaves out the experts beyond it.
-fn ids_of(sampled: &[u8], limit: Option<Limit>) -> Result<Vec<u32>> {
+/// The ids a run put in its `Sampled` tensor, and how many experts it needed if that is more than its
+/// program has: then it has to run again. A compiler fault can turn a whole program's values into NaN.
+fn ids_of(sampled: &[u8], limit: Option<Limit>) -> Result<(Vec<u32>, Option<u32>)> {
     let ids = sampled.chunks_exact(4);
     let mut ids: Vec<u32> = ids
         .map(|id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
         .collect();
-    if let Some(Limit { most, .. }) = limit {
+    let over = limit.and_then(|limit| {
         let needed = ids.pop().expect("NeuronPacket::check sized it");
-        if needed > most {
-            return device(format!(
-                "a step needed {needed} experts per HBM stack, its program runs {most}"
-            ));
-        }
-    }
+        (needed > limit.most).then_some(needed)
+    });
     match ids.iter().position(|id| *id >= NAN_ID) {
         Some(row) => device(format!("row {row} of a step computed NaN")),
-        None => Ok(ids),
+        None => Ok((ids, over)),
     }
 }
 
@@ -543,7 +539,7 @@ struct Rung {
 }
 
 /// What a slot's entry in the next-token tensor holds.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum NextId {
     Unknown,
     Known(u32),
@@ -619,10 +615,11 @@ struct Slot {
     next: NextId,
 }
 
-/// What a row of a step does.
+/// What a step gave a row of its run.
 #[derive(Clone, Copy)]
 struct Row {
     slot: usize,
+    /// The context if it is parked: then it writes nothing.
     position: u32,
     /// `None`: parked.
     fed: Option<Fed>,
@@ -630,8 +627,8 @@ struct Row {
 
 #[derive(Clone, Copy)]
 struct Fed {
-    /// `None` until the step that samples it is complete.
-    id: Option<u32>,
+    /// The token it reads.
+    id: NextId,
     draw: Draw,
 }
 
@@ -640,7 +637,26 @@ struct Step {
     decode: Launch,
     /// What had to run before the decode.
     before: Vec<Launch>,
+    /// On the one-row caches.
+    solo: bool,
     rows: Vec<Row>,
+    /// Its ids, when it was verified before it was asked for them.
+    ids: Option<Vec<u32>>,
+}
+
+impl Step {
+    fn feeds(&self, slot: usize) -> bool {
+        self.rows.iter().any(|r| r.fed.is_some() && r.slot == slot)
+    }
+
+    fn learn(&mut self, slot: usize, sampled: NextId, id: u32) {
+        let rows = self.rows.iter_mut().filter(|r| r.slot == slot);
+        for fed in rows.filter_map(|r| r.fed.as_mut()) {
+            if fed.id == sampled {
+                fed.id = NextId::Known(id);
+            }
+        }
+    }
 }
 
 /// The position to seal at before a run at `position`, for a slot with `sealed` leading blocks in their
@@ -653,13 +669,6 @@ fn due_seal(sealed: &mut u32, position: u32, block: u32) -> Result<Option<u32>> 
         1 => Ok(Some(full * block - 1)),
         _ => device(format!("blocks {was}..{full} were never sealed")),
     }
-}
-
-/// A step's launches before its decode, and the tokens the host still has to write.
-#[derive(Default)]
-struct Plan {
-    before: Vec<Launch>,
-    ids: Vec<(usize, u32)>,
 }
 
 /// The slots of one chip.
@@ -681,6 +690,8 @@ pub struct NeuronEngine {
     first_draws: Vec<Draw>,
     steps: VecDeque<Step>,
     submitted: u64,
+    /// Steps that needed more than their program has, and ran again.
+    reruns: u64,
     /// A failed run leaves the caches and the other cores in an unknown state.
     failed: bool,
 }
@@ -764,11 +775,16 @@ impl NeuronEngine {
             first_draws: vec![Draw::GREEDY; slots as usize],
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
+            reruns: 0,
             failed: false,
             set,
         };
         tracing::info!(packet = %dir.display(), context = engine.context(), slots, "trainium engine ready");
         Ok(engine)
+    }
+
+    pub fn reruns(&self) -> u64 {
+        self.reruns
     }
 
     pub fn context(&self) -> u32 {
@@ -785,9 +801,10 @@ impl NeuronEngine {
         position: u32,
         next: u32,
     ) -> Result<()> {
-        let mut plan = Plan::default();
-        self.evict(&mut plan)?;
-        self.settle(&plan.before)?;
+        self.verify(slot)?;
+        let mut before = Vec::new();
+        self.evict(&mut before)?;
+        self.settle(&before)?;
         let caches = self.solo.as_ref().map_or(&self.caches, |s| &s.caches);
         for (t, copies) in self.set.tensors.iter().zip(&self.set.memory) {
             let path = dir.join(format!("{}.bin", t.name));
@@ -809,37 +826,132 @@ impl NeuronEngine {
         if let Some(solo) = &mut self.solo {
             solo.guest = Some(slot);
         }
-        let mut plan = Plan::default();
-        self.evict(&mut plan)?;
+        let mut before = Vec::new();
+        self.evict(&mut before)?;
         if let Some((_, block)) = self.caches.truncate {
             // Nothing is cached past it, so this must change nothing.
-            self.truncate(slot, position.next_multiple_of(block), &mut plan)?;
+            self.truncate(slot, position.next_multiple_of(block), &mut before)?;
         }
-        self.settle(&plan.before)
+        self.settle(&before)
     }
 
     /// Forget what `slot` holds from `position` on, a multiple of the block: 0 starts a new sequence. A
     /// prefill that continues there needs it first, or its decodes see the last sequence's blocks.
-    fn truncate(&mut self, slot: usize, position: u32, plan: &mut Plan) -> Result<()> {
+    fn truncate(&mut self, slot: usize, position: u32, before: &mut Vec<Launch>) -> Result<()> {
         if let Some((program, _)) = self.caches.truncate {
             if position < self.context() {
                 let run = self.set.launch_row(program, slot as u32, position)?;
-                plan.before.push(run);
+                before.push(run);
             }
         }
         Ok(())
     }
 
     /// Move the slot in the one-row caches back to its own row.
-    fn evict(&mut self, plan: &mut Plan) -> Result<()> {
-        if let Some(solo) = &mut self.solo {
-            if let Some(slot) = solo.guest {
-                plan.before
-                    .push(self.set.launch_row(solo.leave, slot as u32, 0)?);
-                solo.guest = None;
+    fn evict(&mut self, before: &mut Vec<Launch>) -> Result<()> {
+        let Some(slot) = self.guest() else {
+            return Ok(());
+        };
+        self.verify(slot)?;
+        let solo = self.solo.as_mut().expect("it has a guest");
+        solo.guest = None;
+        before.push(self.set.launch_row(solo.leave, slot as u32, 0)?);
+        Ok(())
+    }
+
+    fn guest(&self) -> Option<usize> {
+        self.solo.as_ref().and_then(|s| s.guest)
+    }
+
+    /// Before a run, other than a step, that touches `slot`. The steps in flight may have to run again, and
+    /// must find what they read and wrote there untouched, so wait for them and see.
+    fn verify(&mut self, slot: usize) -> Result<()> {
+        let limited = |s: &Step| self.set.programs[s.decode.program].limit.is_some();
+        let mut unsure = (self.steps.iter()).skip_while(|s| s.ids.is_some() || !limited(s));
+        if unsure.any(|s| s.feeds(slot)) {
+            for i in 0..self.steps.len() {
+                let read = self.read(i);
+                self.failed |= read.is_err();
+                read?;
             }
         }
         Ok(())
+    }
+
+    /// Wait for queued step `i`, the ones before it being read. If its program was too small for it, it runs
+    /// again on the one that is not, and so does the step behind it. That is exact: a run writes cache rows
+    /// by position and reads none from its own on, a parked row writes nothing, and [`Self::verify`] let
+    /// nothing else follow that touches what the step did.
+    fn read(&mut self, i: usize) -> Result<()> {
+        if self.steps[i].ids.is_some() {
+            return Ok(());
+        }
+        for run in std::mem::take(&mut self.steps[i].before) {
+            self.set.finish(run)?;
+        }
+        let Step { number, decode, .. } = self.steps[i];
+        let (mut ids, over) = self.set.sampled(decode)?;
+        let over = over.zip(self.set.programs[decode.program].limit);
+        if let Some((needed, limit)) = over {
+            tracing::debug!(step = number, needed, most = limit.most, "runs again");
+            self.reruns += 1;
+            self.settle(&[])?;
+            // A token that a step took from a prefill is no longer on the device: the step replaced it.
+            while !self.ending.is_empty() {
+                self.read_first()?;
+            }
+            let exact = self.run_again(i, limit.exact as usize)?;
+            ids = self.set.sampled(exact)?.0;
+        }
+        for (row, &id) in ids.iter().enumerate() {
+            let Row { slot, fed, .. } = self.steps[i].rows[row];
+            if fed.is_some() {
+                self.learn(slot, NextId::Of(number), id);
+            }
+        }
+        self.steps[i].ids = Some(ids);
+        if over.is_some() && i + 1 < self.steps.len() {
+            let program = self.steps[i + 1].decode.program;
+            self.steps[i + 1].decode = self.run_again(i + 1, program)?;
+        }
+        Ok(())
+    }
+
+    /// Queue `program` with what step `i` gave its own. Nothing else is queued.
+    fn run_again(&mut self, i: usize, program: usize) -> Result<Launch> {
+        let (solo, rows) = (self.steps[i].solo, self.steps[i].rows.clone());
+        self.write_ids(solo, &rows)?;
+        self.launch(program, solo, &rows)
+    }
+
+    /// Give the device the tokens that the host knows. Not ordered with queued runs, which update the same
+    /// tensor.
+    fn write_ids(&self, solo: bool, rows: &[Row]) -> Result<()> {
+        for row in rows {
+            let Some(NextId::Known(id)) = row.fed.map(|f| f.id) else {
+                continue;
+            };
+            let at = if solo { 0 } else { row.slot * 4 };
+            for &t in &self.caches(solo).next_ids {
+                self.set.memory[t][0].write(at, &id.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn launch(&mut self, program: usize, solo: bool, rows: &[Row]) -> Result<Launch> {
+        let row = |r: &Row| Place::row(if solo { 0 } else { r.slot as u32 }, r.position);
+        let draw = |r: &Row| r.fed.map_or(Draw::GREEDY, |f| f.draw);
+        let draws: Vec<_> = rows.iter().map(draw).collect();
+        let rows: Vec<_> = rows.iter().map(row).collect();
+        self.set.launch(program, &rows, &[], &draws)
+    }
+
+    fn caches(&self, solo: bool) -> &Caches {
+        match &self.solo {
+            Some(s) if solo => &s.caches,
+            _ => &self.caches,
+        }
     }
 
     /// Wait until the device has nothing left to run, `also` included. Steps keep their tokens.
@@ -883,19 +995,20 @@ impl NeuronEngine {
         while self.ending.front().is_some_and(|e| e.0.copy == next) {
             self.read_first()?;
         }
-        let mut plan = Plan::default();
+        let mut before = Vec::new();
         for m in members {
+            self.verify(m.slot)?;
             let guest = self.solo.as_mut().filter(|s| s.guest == Some(m.slot));
             if m.c0 > 0 {
                 if guest.is_some() {
-                    self.evict(&mut plan)?;
+                    self.evict(&mut before)?;
                 }
                 continue;
             }
             if let Some(solo) = guest {
                 solo.guest = None;
             }
-            self.truncate(m.slot, 0, &mut plan)?;
+            self.truncate(m.slot, 0, &mut before)?;
             // Nobody reads the last prompt's first token any more.
             self.firsts.retain(|f| f.0 != m.slot);
             for (_, ended) in &mut self.ending {
@@ -912,7 +1025,7 @@ impl NeuronEngine {
         };
         let draws: Vec<_> = rows.iter().map(draw).collect();
         let run = self.set.launch(p.program, &rows, &tokens, &draws)?;
-        self.pending.append(&mut plan.before);
+        self.pending.append(&mut before);
         self.pending.push(run);
         for m in members {
             let end = m.c0 + m.rows.len() as u32;
@@ -937,14 +1050,11 @@ impl NeuronEngine {
         let Some((run, ended)) = self.ending.pop_front() else {
             return Ok(());
         };
-        let ids = self.set.sampled(run);
-        self.failed |= ids.is_err();
-        let ids = ids?;
+        let sampled = self.set.sampled(run);
+        self.failed |= sampled.is_err();
+        let (ids, _) = sampled?;
         for (row, slot) in ended {
-            if self.slots[slot].next == NextId::First(run.number) {
-                self.slots[slot].next = NextId::Known(ids[row]);
-            }
-            self.learn(slot, ids[row]);
+            self.learn(slot, NextId::First(run.number), ids[row]);
             self.firsts.push((slot, ids[row]));
         }
         // No step took them over, so nobody else will ask whether they failed.
@@ -1006,73 +1116,61 @@ impl NeuronEngine {
             solo,
         } = self.rungs[rung];
         let only = (rows == 1).then_some(first);
-        let mut plan = Plan {
-            before: std::mem::take(&mut self.pending),
-            ids: Vec::new(),
-        };
+        let mut before = std::mem::take(&mut self.pending);
         if solo {
-            let guest = self.solo.as_ref().and_then(|s| s.guest);
-            if guest != Some(first) {
-                self.evict(&mut plan)?;
+            if self.guest() != Some(first) {
+                self.evict(&mut before)?;
+                self.verify(first)?;
                 let solo = self.solo.as_mut().expect("a solo rung has its caches");
-                plan.before
-                    .push(self.set.launch_row(solo.enter, first as u32, 0)?);
+                before.push(self.set.launch_row(solo.enter, first as u32, 0)?);
                 solo.guest = Some(first);
             }
-        } else {
-            let guest = self.solo.as_ref().and_then(|s| s.guest);
-            if guest.is_some_and(|g| matches!(slots[g], SlotStep::Feed { .. })) {
-                self.evict(&mut plan)?;
-            }
+        } else if (self.guest()).is_some_and(|g| matches!(slots[g], SlotStep::Feed { .. })) {
+            self.evict(&mut before)?;
         }
 
         let stepped = only.map_or(0..slots.len(), |slot| slot..slot + 1);
         let mut run = Vec::with_capacity(rows as usize);
+        let mut unwritten = false;
         for slot in stepped {
-            let (position, fed) = match slots[slot] {
-                SlotStep::Feed { pos, id, draw } => {
-                    self.seal_before(slot, pos, solo, &mut plan)?;
-                    let held = match self.slots[slot].next {
-                        NextId::Known(held) => Some(held),
-                        _ => None,
-                    };
-                    let stale = id.filter(|id| held != Some(*id));
-                    plan.ids.extend(stale.map(|id| (slot, id)));
-                    self.slots[slot].next = NextId::Of(self.submitted);
-                    let id = id.or(held);
-                    (pos, Some(Fed { id, draw }))
-                }
-                SlotStep::Park { .. } => (self.context(), None),
+            let SlotStep::Feed { pos, id, draw } = slots[slot] else {
+                let position = self.context();
+                run.push(Row {
+                    slot,
+                    position,
+                    fed: None,
+                });
+                continue;
             };
+            self.seal_before(slot, pos, solo, &mut before)?;
+            let held = std::mem::replace(&mut self.slots[slot].next, NextId::Of(self.submitted));
+            let id = id.map_or(held, NextId::Known);
+            unwritten |= id != held;
             run.push(Row {
                 slot,
-                position,
-                fed,
+                position: pos,
+                fed: Some(Fed { id, draw }),
             });
         }
-        if !plan.ids.is_empty() {
-            // Not ordered with queued runs, which update the same tensor.
-            self.settle(&plan.before)?;
-            let caches = match &self.solo {
-                Some(s) if solo => &s.caches,
-                _ => &self.caches,
-            };
-            for &(slot, id) in &plan.ids {
-                let at = if solo { 0 } else { slot * 4 };
-                for &t in &caches.next_ids {
-                    self.set.memory[t][0].write(at, &id.to_le_bytes())?;
-                }
-            }
+        if unwritten {
+            self.settle(&before)?;
+            self.write_ids(solo, &run)?;
         }
-        let at = |r: &Row| Place::row(if solo { 0 } else { r.slot as u32 }, r.position);
-        let places: Vec<_> = run.iter().map(at).collect();
-        let draws: Vec<_> = (run.iter().map(|r| r.fed.map_or(Draw::GREEDY, |f| f.draw))).collect();
-        let decode = self.set.launch(program, &places, &[], &draws)?;
+        // A seal comes after a step that fills a block. It would wait to know that the step is right, so run
+        // the program that always is.
+        let block = self.caches(solo).seal.map(|(_, block)| block);
+        let fills =
+            |r: &Row| r.fed.is_some() && block.is_some_and(|b| (r.position + 1).is_multiple_of(b));
+        let exact = self.set.programs[program].limit.map(|l| l.exact as usize);
+        let program = exact.filter(|_| run.iter().any(fills)).unwrap_or(program);
+        let decode = self.launch(program, solo, &run)?;
         self.steps.push_back(Step {
             number: self.submitted,
             decode,
-            before: plan.before,
+            before,
+            solo,
             rows: run,
+            ids: None,
         });
         self.submitted += 1;
         Ok(())
@@ -1086,54 +1184,41 @@ impl NeuronEngine {
         slot: usize,
         position: u32,
         solo: bool,
-        plan: &mut Plan,
+        before: &mut Vec<Launch>,
     ) -> Result<()> {
-        let caches = match &self.solo {
-            Some(s) if solo => &s.caches,
-            _ => &self.caches,
-        };
-        let Some((seal, block)) = caches.seal else {
+        let Some((seal, block)) = self.caches(solo).seal else {
             return Ok(());
         };
         if let Some(last) = due_seal(&mut self.slots[slot].sealed, position, block)? {
             let row = if solo { 0 } else { slot as u32 };
-            plan.before.push(self.set.launch_row(seal, row, last)?);
+            self.verify(slot)?;
+            before.push(self.set.launch_row(seal, row, last)?);
         }
         Ok(())
     }
 
     fn complete(&mut self, out: &mut [u32]) -> Result<()> {
-        let Some(step) = self.steps.pop_front() else {
+        if self.steps.is_empty() {
             return rejected("no step is queued");
-        };
-        let ids = self.tokens(&step);
-        self.failed |= ids.is_err();
-        for (row, id) in step.rows.iter().zip(ids?) {
+        }
+        let read = self.read(0);
+        self.failed |= read.is_err();
+        let step = self.steps.pop_front().expect("one is queued");
+        read?;
+        for (row, &id) in step.rows.iter().zip(step.ids.iter().flatten()) {
             out[row.slot] = id;
-            if self.slots[row.slot].next == NextId::Of(step.number) {
-                self.slots[row.slot].next = NextId::Known(id);
-            }
-            if row.fed.is_some() {
-                self.learn(row.slot, id);
-            }
         }
         Ok(())
     }
 
-    /// `slot`'s next queued step feeds `id`, which the device had before the host.
-    fn learn(&mut self, slot: usize, id: u32) {
-        let rows = self.steps.iter_mut().flat_map(|s| &mut s.rows);
-        let mut fed = rows.filter_map(|r| r.fed.as_mut().filter(|_| r.slot == slot));
-        if let Some(Fed { id: to @ None, .. }) = fed.next() {
-            *to = Some(id);
+    /// The host knows the token `id` that `sampled` left for `slot`.
+    fn learn(&mut self, slot: usize, sampled: NextId, id: u32) {
+        if self.slots[slot].next == sampled {
+            self.slots[slot].next = NextId::Known(id);
         }
-    }
-
-    fn tokens(&mut self, step: &Step) -> Result<Vec<u32>> {
-        for run in &step.before {
-            self.set.finish(*run)?;
+        for step in &mut self.steps {
+            step.learn(slot, sampled, id);
         }
-        self.set.sampled(step.decode)
     }
 }
 
@@ -1303,17 +1388,59 @@ mod tests {
     }
 
     #[test]
+    fn a_step_learns_the_tokens_of_the_run_it_reads_them_from() {
+        let row = |slot, id: Option<NextId>| Row {
+            slot,
+            position: 9,
+            fed: id.map(|id| Fed {
+                id,
+                draw: Draw::GREEDY,
+            }),
+        };
+        let decode = Launch {
+            program: 0,
+            copy: 0,
+            number: 0,
+        };
+        // After step 6, slot 1 got a new prompt and slot 2 a token from the host; slot 3 is parked.
+        let (of, first, known) = (NextId::Of(6), NextId::First(6), NextId::Known(9));
+        let rows = [Some(of), Some(first), Some(known), None];
+        let mut step = Step {
+            number: 7,
+            decode,
+            before: Vec::new(),
+            solo: false,
+            rows: rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| row(i, id))
+                .collect(),
+            ids: None,
+        };
+        assert!(step.feeds(1) && !step.feeds(3));
+        let fed = |s: &Step| [0, 1, 2, 3].map(|i| s.rows[i].fed.map(|f| f.id));
+        (0..4).for_each(|slot| step.learn(slot, of, 40));
+        let old = Some(NextId::Known(40));
+        assert_eq!(fed(&step), [old, Some(first), Some(known), None]);
+        step.learn(1, first, 50);
+        assert_eq!(
+            fed(&step),
+            [old, Some(NextId::Known(50)), Some(known), None]
+        );
+    }
+
+    #[test]
     fn a_step_that_cannot_be_right_has_no_ids() {
         let ids = |ids: [u32; 3], limit| {
             let ids = ids_of(&ids.map(u32::to_le_bytes).concat(), limit);
             ids.map_err(|e| e.to_string())
         };
-        assert_eq!(ids([0, 262_143, 56], None).unwrap(), [0, 262_143, 56]);
+        assert_eq!(ids([0, 262_143, 56], None).unwrap().0, [0, 262_143, 56]);
         assert!(ids([7, NAN_ID, 0], None).unwrap_err().contains("row 1"));
         let limit = Some(Limit { most: 92, exact: 1 });
-        assert_eq!(ids([0, 262_143, 92], limit).unwrap(), [0, 262_143]);
-        let e = ids([0, 5, 93], limit).unwrap_err();
-        assert!(e.contains("needed 93"), "{e}");
+        let fits = (vec![0, 262_143], None);
+        assert_eq!(ids([0, 262_143, 92], limit).unwrap(), fits);
+        assert_eq!(ids([0, 5, 93], limit).unwrap().1, Some(93));
     }
 
     #[test]
