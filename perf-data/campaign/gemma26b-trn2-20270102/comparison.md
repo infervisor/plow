@@ -45,8 +45,24 @@ Limits of these tables:
 - The 64- and 128-row batches repeat 32 prompts, which makes their expert loads lighter than real traffic's.
 - Neither side uses speculative decoding, which the H100 recipe serves with. The H100 packet passed the recipe's FP32 gates.
 
-Prefill on the H100 takes 14.2 ms for 128 tokens, 19.2 for 512, 25.5 for 1,024 and 76.2 for 4,096. On Trainium2 a prototype takes
-41.3 ms for 512 tokens, and 43.8 with a 16,384-position cache, one run each; its first token equals FP32's on 29 of 32 prompts.
+### Prefill
+
+A whole-model prototype packet, 32 slots, 16,384-position cache, 512 tokens per run as 4 tiles of 128 that may belong to
+different prompts. It is the packet of plowc's decode programs plus a prefill program, run by a host script: plowrt cannot load
+the prefill yet.
+
+| Tokens per run | H100 ms | Trainium2 ms |
+|---|---|---|
+| 128 | 14.21 | not built |
+| 512 | **19.18** | 44.8 |
+| 1,024 | 25.45 | not built |
+| 4,096 | 76.20 | not built |
+
+- The first token equals FP32's on 30 of 32 prompts of 24 to 1,841 tokens packed into shared runs, and on single prompts of
+  4,991 and 12,491 tokens. Both misses have margins under 0.4.
+- The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
+- A variant that runs every expert gave one of two different caches, about half the time each, when it ran behind decodes. The
+  cause is not known. This packet showed it in none of 24 such runs; longer repeats are running.
 
 ## Whole model on one chip
 
