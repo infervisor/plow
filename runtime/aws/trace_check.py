@@ -48,7 +48,7 @@ RUNS = 4  # at most, of a program in whose trace the order of two accesses stays
 # They write registers, semaphores or an engine's own tables.
 NO_TARGET = {"", "ACT_TABLE_LOAD", "ALU_OP", "COMPARE_BRANCH", "DRAIN", "EVENT_SEMAPHORE",
              "EVENT_SEMAPHORE_RANGE_CLEAR", "LDWEIGHTS", "MATCH_VALUE_LOAD", "MOVE", "MOVE_SHAPE", "NOP", "NOTIFY",
-             "SET_ORDERING_MODE", "TENSOR_LOAD", "WRITE"}
+             "POOL_BUFFER_LOAD", "SET_ORDERING_MODE", "TENSOR_LOAD", "WRITE"}
 OPERAND = re.compile(r"(?<![a-z_])(src\d?|dst)=(?:(\w+)@)?0x(\w+)\[([-\d,]+)\]\[([\d,]+)\]")
 IN_REGISTER = re.compile(r"(?<![a-z_])(src\d?|dst)=(\w+)@\$R\[(\d+)\]@?\[([-\d,]+)\]\[([\d,]+)\]")
 # Scalars by address, one per partition. 0x0 stands for none.

@@ -90,7 +90,7 @@ class WidePieces(unittest.TestCase):
             for group in range(2):
                 for _ in pieces.rows(ops.load(x[:, :, group * half:(group + 1) * half])):
                     pass
-            for _ in pieces.plan(ops.load(routing), ops.load(row_scale), refused):
+            for _ in pieces.plan(*pieces.of_rows(ops.load(routing), ops.load(row_scale)), refused):
                 pass
             result = []
             pieces.run(ops.load(table), experts_in, experts_out, P)

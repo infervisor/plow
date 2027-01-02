@@ -559,7 +559,13 @@ class TileOps(ops.Ops):
     # Routing and the experts' input.
 
     def route(self, x, weight, expert_scale, used):
-        """`[experts, own rows]` in PSUM: the softmax over a row's best eight experts times each one's scale. Exactly
+        """`route_by_row` as `[experts, own rows]` in PSUM."""
+        by_expert = psum(self.shape["experts"], self.own)
+        nisa.nc_transpose(dst=by_expert, data=self.route_by_row(x, weight, expert_scale, used))
+        return by_expert
+
+    def route_by_row(self, x, weight, expert_scale, used):
+        """`[own rows, experts]`: the softmax over a row's best eight experts times each one's scale. Exactly
         eight: of those level with the eighth the first ones that fit. `used [own rows, 1]`: zero for a row that
         runs for nobody, which then chooses none."""
         own, experts = self.own, self.shape["experts"]
@@ -594,10 +600,7 @@ class TileOps(ops.Ops):
         binary(above, kept, nl.add, dst=kept)
         nisa.tensor_scalar(dst=kept, data=kept, op0=nl.multiply, operand0=share)
         binary(exp_below_best(logits), kept, dst=weights)
-        binary(weights, expert_scale[:own], dst=weights)
-        by_expert = psum(experts, own)
-        nisa.nc_transpose(dst=by_expert, data=weights)
-        return by_expert
+        return binary(weights, expert_scale[:own], dst=weights)
 
     def row_scale(self, x):
         """A power of two per row of `x`, over which the row fits FP8: `[128, own rows]`."""

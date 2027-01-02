@@ -503,22 +503,25 @@ def layer_kernel(mem, plan, groups, exact_norms=False):
         # The experts and the MLP.
 
         def route(self, router_in, router, expert_scale, row_scale):
-            """Every row's experts and scale, in the order of the run: two tiles `[128, rows]` BF16 once the
-            second step is through. The first one starts the exchange."""
-            mine = sbuf(P, 2, own, dtype=BF16)
-            nisa.tensor_copy(dst=mine[:, 1], src=row_scale)
+            """Every row's experts and scale, as `WidePieces.plan` wants them, once the second step is through. The
+            first one starts the exchange."""
+            # Of each block's rows the weights by expert, and behind those of all blocks the scales.
+            wide = own + blocks
+            mine, by_row, row_scale = sbuf(P, wide, dtype=BF16), psum(P, blocks), copied(row_scale, BF16)
             for j in range(blocks):
                 part = slice(j * P, (j + 1) * P)
-                routing = self.block.route(router_in[:, :, part], router, expert_scale, self.used[:, j:j + 1])
-                nisa.tensor_copy(dst=mine[:, 0, part], src=routing)
-            every = sbuf(P, CORES, 2, own, dtype=BF16)
-            all_gather([mine.reshape((P, 2 * own))], [every.reshape((P, CORES * 2 * own))], all_cores, 1)
+                routing = self.block.route_by_row(router_in[:, :, part], router, expert_scale, self.used[:, j:j + 1])
+                nisa.tensor_copy(dst=mine[:, part], src=routing)
+                nisa.nc_matmul(dst=by_row[:, j:j + 1], stationary=row_scale[:, part], moving=self.pieces.unit[:, 0:1])
+            nisa.tensor_copy(dst=mine[:, own:], src=by_row)
+            every = sbuf(P, CORES * wide, dtype=BF16)
+            all_gather([mine], [every], all_cores, 1)
             yield
-            routing, scales = sbuf(P, rows, dtype=BF16), sbuf(P, rows, dtype=BF16)
+            routing, scales = sbuf(P, rows, dtype=BF16), sbuf(P, CORES * blocks, dtype=BF16)
             for j in range(blocks):
-                for i, tile in enumerate((routing, scales)):
-                    nisa.tensor_copy(dst=tile[:, CORES * j * P:CORES * (j + 1) * P].reshape((P, CORES, P)),
-                                     src=view(every, (2 * own, CORES), (1, P), at=i * own + j * P))
+                nisa.tensor_copy(dst=routing[:, CORES * j * P:CORES * (j + 1) * P].reshape((P, CORES, P)),
+                                 src=view(every, (wide, CORES), (1, P), at=j * P))
+                nisa.tensor_copy(dst=scales[:, CORES * j:CORES * (j + 1)], src=view(every, (wide, CORES), at=own + j))
             yield routing, scales
 
         def mlp(self, x, at, gain, between):

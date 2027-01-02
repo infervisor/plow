@@ -766,6 +766,7 @@ class TileStep(Step):
         rows = self.plan["rows"] * P
         row_scale, routing = (self.ops.joined(self.value(op[k])).reshape((P, rows)) for k in ("row_scale", "routing"))
         x = self.ops.over_row_scale(self.value(op["x"]), row_scale)
+        routing, row_scale = self.pieces.of_rows(routing, row_scale)
         first = next(o["experts"]["of_model"] for o in self.plan["ops"]
                      if o["op"] == "expert_pieces" and o["layer"] == op["layer"])
 

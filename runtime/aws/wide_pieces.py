@@ -19,19 +19,15 @@ import nki.isa as nisa
 import nki.language as nl
 from nki.collectives import ReplicaGroup, all_gather
 
-from expert_pieces import (CHOICES, DOUBLE_RATE, INPUTS, FETCHED, INT16, SCALAR, ExpertPieces, chained, rounded,
+from expert_pieces import (CHOICES, DOUBLE_RATE, INPUTS, FETCHED, INT16, SCALAR, SPAN, ExpertPieces, chained,
                            through)
-from neuron_ops import (ACTIVATIONS, BANK, BF16, FP8, INT32, P, PAST, UINT32, binary, copied, psum, reduced, running,
-                        sbuf, scaled, view)
+from neuron_ops import (ACTIVATIONS, BANK, BF16, FP8, P, binary, copied, psum, reduced, sbuf, scaled, view)
 
 # Rows of a half.
 HALF = 64
 # By rows of a run: single turns and pairs of each core.
 TURNS = {1024: (32, 32), 2048: (64, 32)}
 LANES = 6
-# While a pair of row and expert has one number for its place: `SPAN` is more than the rows of an expert, and
-# `OFFSET` more than the pieces of a list.
-SPAN, OFFSET = 2048.0, 1024.0
 
 
 def holds(rows, singles, pairs):
@@ -93,6 +89,7 @@ class WidePieces(ExpertPieces):
         else:
             self.store = store
             self._check_past(store, 0)
+        self._open_plan()
 
     def experts(self, turn):
         return 1 if turn < self.singles else 2
@@ -156,32 +153,10 @@ class WidePieces(ExpertPieces):
             every = self.by_row[cores * t * P:cores * (t + 1) * P].reshape((cores, P, columns))
             all_gather([mine[t]], [every], ReplicaGroup([list(range(cores))]), 0)
 
-    def _shared_out(self, pieces, most):
-        """Of pieces by expert: where an expert's first one stands in this core's list, and how long that list is.
-        `most`: how many a core can take."""
-        of_all, of_low = copied(pieces, BF16), scaled(pieces, nl.multiply, self.first_half, dtype=BF16)
-        before, total, low = through(self.earlier, of_all), through(self.every, of_all), through(self.every, of_low)
-        fitting = scaled(low, nl.minimum, float(most))
-        split = scaled(total, nl.subtract, float(most), nl.maximum, fitting)
-        others = binary(split, self.second_core)
-        base = binary(before, others, nl.subtract)
-        rest = chained(others, nl.multiply, -2.0, nl.add, split)
-        return base, chained(self.second_core, nl.multiply, total, nl.add, rest)
-
     def plan(self, routing, row_scale, refused):
-        """As `ExpertPieces.plan`, for `singles` and `pairs`. Tiles that are mostly zero are made from BF16, four times
-        as fast on Vector."""
-        n, passes, singles, halves = self.count, self.passes, self.singles, self.halves
-        chosen, choice = scaled(routing, nl.greater, 0.0, dtype=BF16), sbuf(P, n)
-        for first in range(0, n, BANK):
-            part = slice(first, min(first + BANK, n))
-            counted = psum(P, part.stop - first)
-            nisa.nc_matmul(dst=counted, stationary=self.up_to, moving=chosen[:, part])
-            binary(counted, chosen[:, part], dst=choice[:, part])
-        kept = chained(choice, nl.less_equal, float(CHOICES), nl.multiply, chosen)
-        until = running(kept)
-        count, place = copied(until[:, n - 1:n]), binary(until, kept)
-        yield
+        """As `ExpertPieces.plan`, for `singles` and `pairs`."""
+        passes, singles, halves = self.passes, self.singles, self.halves
+        keys, count = yield from self._ranked(routing)
 
         # An expert's full pieces, and whether a half follows. `late`: a half behind the last place of the pairs.
         whole = reduced(scaled(self.starts, nl.less, scaled(count, nl.subtract, float(HALF))), nl.add)
@@ -207,92 +182,27 @@ class WidePieces(ExpertPieces):
             there = chained(index, nl.greater_equal, 0.0, nl.multiply, exists)
             chained(index, nl.less, pieces, nl.multiply, there, dst=runs[:, part])
             binary(binary(index, self.always[:, part], nl.less_equal), runs[:, part], dst=loads[:, part])
-        self.runs, loads = copied(runs, BF16), copied(loads, BF16)
+        yield from self._plan_loads(runs, loads)
+
+        place, (single_base, single, half_base), weights = self._of_choices(
+            keys, routing, (single_base, single, half_base))
         yield
 
-        loaded = through(self.numbered, loads)
-        yield
-
-        loaded = binary(loaded[0:1], scaled(self.always[0:1], nl.minimum, 1.0), nl.maximum)
-        nothing = scaled(loaded, nl.equal, 0.0)
-        self.gate_up_row, self.down_row = (
-            copied(chained(nothing, nl.multiply, PAST, nl.add, scaled(loaded, nl.multiply, each, nl.add, -each)), INT32)
-            for each in (float(P), float(self.share)))
-        yield
-
-        # Of every chosen pair of expert and row: 128 (single piece in this core's list + 1) + slot + 1. Behind the
-        # expert's single pieces: SPAN (OFFSET + its first half in the list + 1) + the row's place there, from 1.
+        # Pass and slot, as a single and as a half behind the expert's singles, and then the right one of the two.
         end = scaled(single, nl.multiply, float(P))
-        start = scaled(single_base, nl.multiply, float(P), nl.add, float(P))
-        behind = scaled(half_base, nl.multiply, SPAN, nl.add, SPAN * OFFSET)
-        further = binary(binary(behind, end, nl.subtract), start, nl.subtract)
-        code = chained(place, nl.add, start, nl.add, scaled(place, nl.greater, end, nl.multiply, further))
-        yield
-
-        # That and the routing weight as `[row of a tile, choices of every tile]`.
-        codes, weights, one = psum(P, self.choices), psum(P, self.choices), sbuf(P, 1)
-        nisa.memset(one, 1.0)
-        yield
-        for i in range(CHOICES):
-            for result, values, ones in ((codes, code, one), (weights, routing, self.every[:, 0:1])):
-                of_choice = chained(choice, nl.equal, float(i + 1), nl.multiply, values, dtype=ones.dtype)
-                for t in range(self.tiles):
-                    k = t * CHOICES + i
-                    nisa.nc_matmul(dst=result[:, k:k + 1], stationary=of_choice[:, t * P:(t + 1) * P], moving=ones)
-            yield
-
-        # Piece and slot, as a single and as a half, and then the right one of the two.
-        codes, weights = copied(codes), copied(weights)
-        is_half = scaled(codes, nl.greater, SPAN * OFFSET / 2)
-        plain = chained(is_half, nl.multiply, -SPAN * OFFSET, nl.add, codes)
-        number = rounded(scaled(plain, nl.multiply, 1 / P, nl.add, -0.504))
-        slot = chained(number, nl.multiply, -float(P), nl.add, plain)
-        first = rounded(scaled(plain, nl.multiply, 1 / SPAN, nl.add, -0.5 - 0.25 / SPAN))
-        place = chained(first, nl.multiply, -SPAN, nl.add, plain)
-        nth = rounded(scaled(place, nl.multiply, 1 / HALF, nl.add, -0.504))
-        as_half = (chained(first, nl.add, 1.0, nl.add, nth), chained(nth, nl.multiply, -float(HALF), nl.add, place))
-        number, slot = (binary(a, binary(binary(b, a, nl.subtract), is_half), nl.add)
-                        for a, b in zip((number, slot), as_half))
-        yield
-
+        is_half = binary(place, end, nl.greater)
+        of_kind = zip(self._cut(place, P, single_base), self._cut(binary(place, end, nl.subtract), HALF, half_base))
+        number, slot = (binary(a, binary(binary(b, a, nl.subtract), is_half), nl.add) for a, b in of_kind)
         own = scaled(is_half, nl.multiply, binary(half_own, single_own, nl.subtract), nl.add, single_own)
         most = scaled(is_half, nl.multiply, float(halves - singles), nl.add, float(singles))
-        here = chained(number, nl.greater_equal, 1.0, nl.multiply, binary(number, own, nl.less_equal))
-        fits = binary(here, binary(number, most, nl.less_equal))
-        number = chained(is_half, nl.multiply, float(singles), nl.add, number)
-        left_out = binary(here, fits, nl.subtract)
-        binary(refused, reduced(left_out.reshape((P, self.tiles, CHOICES)), nl.add, axis=2), nl.add, dst=refused)
-        number, self.weights = binary(number, fits), binary(weights, fits)
+        fits = self._fitting(keys, number, own, most, refused)
+        number = binary(chained(is_half, nl.multiply, float(singles), nl.add, number), fits)
+        self.weights = binary(weights, fits)
         yield
 
-        # By slot and pass: 128 choice + the slot's row in its tile + 1, and the scale of the row's input.
-        code, scales, scale_of_row = psum(P, passes), psum(P, passes), sbuf(P, self.tiles)
-        slots, counted, row_number = copied(self.slots, BF16), copied(self.counted, BF16), copied(self.numbered[:, 0:1])
-        for t in range(self.tiles):
-            chained(row_scale[:, t * P:(t + 1) * P], nl.multiply, 1.0, nl.multiply, self.unit, dtype=BF16,
-                    reduce_res=scale_of_row[:, t:t + 1])
-        for k in range(self.choices):
-            of_row, scale = slot[:, k:k + 1], scale_of_row[:, k // CHOICES:k // CHOICES + 1]
-            by_pass = scaled(counted, nl.equal, number[:, k:k + 1], dtype=BF16)
-            of_choice = [(code, float(P * k))] if k else []
-            for result, factor in ((code, row_number), *of_choice, (scales, scale)):
-                by_slot = scaled(slots, nl.equal, of_row, nl.multiply, factor, dtype=BF16)
-                nisa.nc_matmul(dst=result, stationary=by_slot, moving=by_pass, accumulate=k > 0)
-            if k % CHOICES == CHOICES - 1:
-                yield
-        self._by_turn(copied(code), copied(scales))
-        yield
-
-    def _by_turn(self, code, scales):
-        """What a turn's loads read, with both halves of a pair in one column, at `_column`."""
-        choice = rounded(scaled(code, nl.multiply, 1 / P, nl.add, -1 / P - 0.496))
-        tile = rounded(scaled(choice, nl.multiply, 1 / CHOICES, nl.add, 0.5 / CHOICES - 0.5))
-        row = chained(tile, nl.multiply, float(P), nl.add, chained(choice, nl.multiply, -float(P), nl.add, code))
-        # An empty slot gathers row 0: the core hangs on a load that turns and skips.
-        nisa.tensor_scalar(dst=row, data=row, op0=nl.subtract, operand0=1.0, op1=nl.maximum, operand1=0.0)
-        stored_at = chained(code, nl.subtract, 1.0, nl.add, scaled(code, nl.equal, 0.0, nl.multiply, PAST))
-        by_pass, by_turn = (row, scales, stored_at), [sbuf(P, self.pairs) for _ in range(3)]
-        singles = self.singles
+        by_pass = self._contents(*(yield from self._filled(number, slot, row_scale)))
+        # Both halves of a pair in one column, at `_column`.
+        by_turn = [sbuf(P, self.pairs) for _ in range(3)]
         for src, dst in zip(by_pass, by_turn):
             nisa.tensor_copy(dst=dst[:, :singles], src=src[:, :singles])
         first_of, depth, long = dealt(self.halves, self.lanes)
@@ -302,8 +212,8 @@ class WidePieces(ExpertPieces):
                     nisa.tensor_copy(
                         dst=view(dst[HALF * h:HALF * h + HALF], (deep, lanes // 2), (1, deep), at=singles + first // 2),
                         src=view(src[:HALF], (2 * deep, lanes // 2), (1, deep), at=singles + first + h * deep))
-        row, self.input_scale, stored_at = by_turn
-        self.gathered_row, self.stored_row = copied(row, UINT32), copied(stored_at, UINT32)
+        self._read_by(*by_turn)
+        yield
 
     def _slots(self, turn, half):
         return slice(0, P) if self.experts(turn) == 1 else slice(half * HALF, half * HALF + HALF)

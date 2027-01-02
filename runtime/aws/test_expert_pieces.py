@@ -99,7 +99,7 @@ class ExpertPieces(unittest.TestCase):
                                                 ops.load(masks), passes, lanes)
             for _ in pieces.rows(ops.load(x)):
                 pass
-            for _ in pieces.plan(ops.load(routing), ops.load(row_scale), refused):
+            for _ in pieces.plan(*pieces.of_rows(ops.load(routing), ops.load(row_scale)), refused):
                 pass
             result = []
             pieces.run(ops.load(table), experts_in, experts_out, P)
