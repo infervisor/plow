@@ -6,7 +6,7 @@
 | ISA table | `IsaLevel::Trn2.neuron()` = `NEURONCORE_V3` in `crates/hwspec/src/aws/isa.rs`: `matmul(a, b)` (is the pair legal, in which mode), `engines("<nki.isa name>")`, engine clocks and widths, tile limits |
 | `GpuSpec` | `TRAINIUM2` in `crates/hwspec/src/aws/trn2.rs` (`--gpu trn2`). `shared_mem` is the usable SBUF, `l1_shared_total` the whole of it |
 | Instances | trn2.3xlarge (1 chip), trn2.48xlarge and trn2u.48xlarge (16), UltraServer (64) |
-| SKUs plow ships | none. No kernels, recipes, tuning records or runtime backend. `plowc` refuses to emit for `trn2` |
+| SKUs plow ships | none: no recipe or tuning record yet. `plowc` emits one thing, the decode step of Gemma 4 26B-A4B in FP8 (§ "The decode steps plowc emits"), and `plowrt` runs it with the `neuron` feature |
 
 trn3 shares this programming model: read this file first, then [trn3.md](trn3.md) for what changes.
 
