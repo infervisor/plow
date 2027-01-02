@@ -2012,7 +2012,7 @@ fn dp_metrics(out: &mut String, router: &dp::DpRouter, state: &AppState) {
                 out,
                 "plowrt_dp_rank_up{{model_name=\"{m}\",engine=\"{}\"}} {}",
                 r.rank,
-                u8::from(r.cand().up && state.residency(&r.key).admits())
+                u8::from(r.is_up() && state.residency(&r.key).admits())
             );
         }
     }
@@ -2159,7 +2159,8 @@ fn metrics_models(state: &AppState) -> Vec<(String, Arc<Metrics>, bool)> {
                 Arc::clone(m),
                 (state.mux(slug).is_some() && state.residency(slug).admits()
                     || packet_model(state, slug))
-                    && !state.is_standby(slug),
+                    && !state.is_standby(slug)
+                    && !dead_rank(m),
             )
         })
         .collect();
@@ -2927,6 +2928,7 @@ mod health_tests {
             let line = format!("plowrt_dp_rank_up{{model_name=\"g\",engine=\"{rank}\"}} {up}\n");
             assert!(metrics.contains(&line), "{metrics}");
         }
+        assert_eq!([0, 1].map(|r| set.ranks[r].is_up()), [false, true]);
         set.ranks[1]
             .metrics
             .engine_dead

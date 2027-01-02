@@ -412,7 +412,7 @@ impl DpRank {
     pub fn cand(&self) -> Cand {
         let m = &self.metrics;
         Cand {
-            up: self.up.load(Relaxed) && !m.engine_dead.load(Relaxed),
+            up: self.is_up(),
             pending: m.queued_requests.load(Relaxed) as u32 + self.picked.load(Relaxed),
             active: m.slots_active.load(Relaxed) as u32,
             capacity: m.slots_capacity.load(Relaxed) as u32,
@@ -422,8 +422,9 @@ impl DpRank {
         }
     }
 
+    /// Whether it takes requests.
     pub fn is_up(&self) -> bool {
-        self.up.load(Relaxed)
+        self.up.load(Relaxed) && !self.metrics.engine_dead.load(Relaxed)
     }
 
     pub fn set_up(&self, up: bool) {
