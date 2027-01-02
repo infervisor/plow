@@ -161,9 +161,10 @@ run follows the one before, a few seconds in all:
 | the same with the new norms and the new plan | 141.2 | **85.6** |
 
 - The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.58 at 4,096 reach. With four runs of 512 it is 0.33.
-- **Open: with a prompt of 15,872 tokens the first token is wrong.** FP32 gives it 97%; 512-row runs have it in 3 of 3 orders of the
-  gate's cases, the wide run in 2 of 3 before the new norms and in none since. No byte check has covered positions beyond 4,096 yet.
-  At 4,096 tokens the first token is the one of 512-row runs.
+- Attention is exact at far positions: layers 10, 11 and 29 over all 15,872 rows of a real prompt, results and caches byte-equal to
+  runs of 512 rows. A 4K build as a control differs from block 36 on. What follows attention rounds differently, by 0.6 to 0.8%.
+- That rounding can change a token. On this prompt FP32 gives one token 97%; the wide run has another first in the three orders of the
+  gate's cases, and 512-row runs give the right one 43, 93 and 94%. All nine needles at 15,872 tokens are found.
 - FP32 gate, 46 cases and 1,175 positions, caches written by the wide run and read by the packet's decode, three orders of the cases:
   all pass, as do 512-row runs in the same harness. The new plan changes no byte of it.
 
@@ -173,9 +174,14 @@ run follows the one before, a few seconds in all:
   | wide, first version | 96.8% | 0.192 |
   | wide, new norms | 97.1% | 0.188 |
 
+- KL by the length of the prompt, four natural texts each, three orders: 1,024 tokens 0.353 with 512-row runs and 0.467 wide, 4,096
+  0.342 and 0.386, 8,192 0.295 and 0.348, 15,872 0.185 and 0.215; vLLM 0.579, 0.346, 0.284, 0.274.
 - Ten minutes without a pause, real rows: the chip runs above its power limit for about four minutes and then holds it. The 512-row
   run goes from 35.3 to 37.9 ms, three wide layers from 8.8 to 9.8.
-- plowc does not emit this run yet and `plowrt` does not run it.
+- Where a layer's time goes, critical path of cores 0 and 5, 2,048 rows: the experts' passes 770 us, fetching and adding their results
+  245 and its exchange 70, dense products about 530, waiting for other exchanges, loads and cache writes 360 to 500, of 2,170 to 2,480 in
+  a sliding layer. Tensor is busy 1,530. A layer with global attention takes 3,500, 550 of it products with sealed blocks.
+- plowc writes the plan of this run; its five programs give the bytes above. `plowrt` does not run it yet.
 
 ### Through plowrt serve
 
