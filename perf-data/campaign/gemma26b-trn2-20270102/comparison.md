@@ -282,6 +282,24 @@ columns:
 Chips share neither memory nor links while they serve, and the host had 192 cores at a load near 80 from other work. All 16 at
 once has not been run.
 
+**DP 4, 2 and 1 under conversations, separate servers.** Plowc's decode and the prefill with the new expert block. Four servers, all
+up the whole time, ready after 20 to 22 s; then 4, 2 and 1 of them under load at once, 0.25 new conversations per second and chip,
+each chip with its own:
+
+| | chip 0 | chip 1 | chip 2 | chip 3 |
+|---|---|---|---|---|
+| DP 4: requests per second | 1.61 | 1.19 | 1.51 | 1.55 |
+| DP 4: first token p50 ms | 1,305 | 949 | 2,063 | 1,347 |
+| DP 4: good | 20% | 32% | 13% | 19% |
+| DP 2: first token p50 ms | 1,406 | 889 | | |
+| DP 1: first token p50 ms | 1,407 | | | |
+| 32 streams on all four, between tokens p50 ms | 18.8 | 18.8 | 18.8 | 18.8 |
+
+- No errors. A chip is as fast beside three busy ones as alone.
+- The same average rate gives one chip 27% more requests than another, and twice its first-token time. Nothing spreads the
+  conversations here; `plowrt serve --dp N` has a router that does, and ignores the flag on Trainium so far.
+- These conversations bring 1.2 to 1.6 requests per second to a chip, more than the 0.9 of the tables above.
+
 ## Whole model on one chip
 
 All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script
