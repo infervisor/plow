@@ -303,7 +303,8 @@ fn arriving(
             engine.complete_step(&mut out)?;
             for (slot, first) in engine.first_tokens()? {
                 let First::Token(token) = first else {
-                    return Err(format!("the prompt in slot {slot} dropped rows").into());
+                    let what = format!("the prompt in slot {slot} dropped rows");
+                    return Err(plowrt::RuntimeError::Device(what));
                 };
                 ids[at[slot].0].insert(0, token);
             }
