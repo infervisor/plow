@@ -795,6 +795,26 @@ All eight cores without a pause, real rows [plow measured]:
 | prefill of 2,048 rows, three layers | 8.8 ms | 10.1 (minute 6) | 9.8 |
 
 * One core alone, or rows of ones, gives 111 ns for the first line: kernel times from one core are too good.
+* The limit acts within microseconds. In traces a program keeps full speed for its first 10 to 360 us, 0.422 ns a BF16 column
+  and 0.212 at the double rate, and has 0.514 and 0.257 for about 91% of its product time. Vector and Scalar keep theirs.
+* The budget is the chip's: one or two cores at once are free, four take 20% longer and eight 23 to 39%.
+* What costs power, as time of a product against BF16 rows of normal numbers, eight cores:
+
+  | | time |
+  |---|---|
+  | rows of ones or zeros | 0.77, full speed |
+  | half of the outputs of each weight tile zero | 0.88 |
+  | half of the features of every row zero | 0.93 |
+  | half of all numbers zero, anywhere | 1.00 |
+  | every second row zero | 1.07 |
+  | FP8 rows, normal rate | 0.94 |
+  | FP8 rows, `double_row` | 0.54 |
+  | twice as many loads of the stationary side | 1.02 |
+  | Vector beside it, 60% busy | 1.05 |
+  | Scalar, GpSimd or HBM copies beside it | 1.00 to 1.02 |
+
+  So changing bits draw the power. Zeros help as whole blocks or as a fixed part of the array: clear padding blocks and the
+  unused end of a tile. And hide the work of the other engines behind products, it costs almost nothing there.
 * A prefill keeps its speed for four to five minutes, products alone for seconds. So time a program for ten minutes before
   its figure is taken for a chip that serves. At 90% load a prefill of 512 rows lost nothing in ten minutes.
 * At the limit `double_row` does 1.9 times the products of BF16 rows for the same power.
