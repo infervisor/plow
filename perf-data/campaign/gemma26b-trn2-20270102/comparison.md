@@ -62,6 +62,9 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
 - Prompts that share a run change each other's rounding, and so their later tokens: 28 of 32 differ at some point within 97.
   An expert runs in FP8 or BF16 depending on how many rows of the whole run chose it. It does not cost accuracy: over 3,962
   rows the final hidden state is 0.105 from FP32 alone and 0.107 packed (median relative error), and no row lost an expert.
+- **Not ready for production: its accuracy is checked only on the 32 prompts its expert scales were fitted to.** On new text
+  they clip. In one Chinese article, layer 29, the worst 1% of rows are 62% off FP32. A check on other texts is under way. The
+  decode programs fit no scales.
 - The expert block is 57% of a traced sliding layer. The Tensor engine limits it, not memory: 699 us busy of 821.
 - A variant that runs every expert is not usable. It writes garbage where layer 8's key scale must be 0, whenever a prompt ends
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
