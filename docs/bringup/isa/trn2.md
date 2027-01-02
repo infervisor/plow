@@ -437,7 +437,7 @@ ids: at worst 0.07% of the probability at temperature 1.0, 2.5% at 1.5 and 29% a
 - Rungs share the weights, the position table and one set of caches, with a slot per row of the widest. So a
   sequence changes rungs between two steps without a copy. A narrower run finds each row's caches by
   `load_row`, and the spare rows of a run that is not full name slot 0 past the context. Against a rung with
-  caches of its own, 16 rows take 0.9% longer and 1 and 8 rows no longer [plow measured, 16K].
+  caches of its own, 8 rows take 3.2% longer, 16 rows 6.8%, and 1 and 32 rows no longer [plow measured, 16K].
 - A row at position `--max-ctx` is parked: it runs for no sequence, writes nothing, keeps its next token and
   takes no part in the other rows' results. Each table has an entry for it.
 - A step is cut at layer boundaries into NEFFs below `max_instructions`. devgen estimates from the products

@@ -284,8 +284,12 @@ only 1 and 32 rows were there, and 2 to 8 streams ran at 32:
 
 - HBM 10.71 GB per stack for the decode, 0.1 less than before. The expert slots of all nine listed programs were traced: nothing else
   writes into them.
-- The FP32 gate on this decode is still running. One long prompt gives another ninth word in 8 of 16 tries beside other prompts than
-  alone ("Total" for "Result"); with 1 and 32 rows it gave the same one in all tries.
+- FP32 gate of this decode: PASS at every row count, top-1 on decisive tokens 96.9% at 1 and 8 rows, 96.0% at 16, 96.7% at 32, mean KL
+  0.194 to 0.200 (vLLM 96.6% and 0.202). No step needed the exact program.
+- What sharing the caches costs, same prompts and steps, 16K: 1 row 3.43 ms against 3.44 with caches of its own, 8 rows 9.32 against
+  9.03 (+3.2%), 16 rows 13.47 against 12.62 (+6.8%), 32 rows 18.88 against 18.92.
+- One long prompt gives another ninth word in 8 of 16 tries beside other prompts than alone ("Total" for "Result"); with 1 and 32 rows
+  it gave the same one in all tries.
 
 **One chip at a light load.** 0.13 new conversations per second and chip for ten minutes, four chips with conversations of their own,
 each kept for itself. Package as in the table above (q6a), no prefix reuse. 1,552 requests, no error, no restart:
