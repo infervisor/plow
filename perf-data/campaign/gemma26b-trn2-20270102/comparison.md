@@ -162,6 +162,7 @@ run follows the one before, a few seconds in all:
 | both reaches from plowc's own plan, 4,096 and 16,384 | | 73.8 and 82.1 |
 | with two steps in the global layers and the MLP's last product beside an exchange | 132.5 and 141.4 | 72.2 and 82.6 |
 | a core runs whole experts, in the lab; 71.9 and 82.7 without in the same job | | **60.4** and **70.5** |
+| whole experts with 30 passes a core instead of 28; 71.7 and 82.8 without, 60.4 and 70.6 with 28, in turns in one process | | **61.0** and **71.3** |
 
 - The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.72 at 4,096 reach. With four runs of 512 it is 0.33.
 - Attention is exact at far positions: layers 10, 11 and 29 over all 15,872 rows of a real prompt, results and caches byte-equal to
@@ -185,7 +186,7 @@ run follows the one before, a few seconds in all:
   in two orders, and +0.28 and +0.45 points. So the KL in the table above is the scatter of 1,175 positions.
 - **Whole experts** (`runtime/aws/whole_experts.py`): a core runs all hidden features of an expert and not a quarter, so a row's outputs
   are scaled, stored and added once. 28 passes a core, second copies of 48 experts a layer. Layers 10 to 12: 7,959 to 6,789 us, from
-  FP32 1.707% and 1.700%. plowc does not pack it yet.
+  FP32 1.707% and 1.700%. plowc packs it with `--neuron-experts`.
 
   | against the form without, 63,583 paired rows | limit | order 1 | order 2 |
   |---|---|---|---|
@@ -196,6 +197,22 @@ run follows the one before, a few seconds in all:
   in three orders: KL 0.164, 0.195 and 0.212, top-1 where decisive 96.6, 96.5 and 95.9%.
 - A run with too many pieces for a core leaves choices out and is repeated in runs of 512 rows. On texts that did not shape the
   assignment: 1.5% of the runs with one text, 0.44% with two, none of 900 with four; code alone 3.7, 2.3 and 1.0%, mostly in layer 13.
+- **30 passes a core instead of 28**, as no assignment makes 28 enough: in layer 10 random token ids need up to 231 pieces, and eight
+  cores hold 224. Runs refused, computed from recorded choices, 1,500 runs each with 1, 2 and 4 texts side by side:
+
+  | | 28 passes | 30 passes |
+  |---|---|---|
+  | random ids, prompts of 1,024 tokens | 49, 49 and 57% | 0 |
+  | random ids, 4,096 tokens | 3, 10 and 16% | 0 |
+  | Chinese characters | 15, 27 and 24% | 0 |
+  | code | 3.9, 2.7 and 1.5% | 0 |
+  | documents | 1.1, 0.3 and 0.2% | 0.33, 0.07 and 0% |
+  | conversations | 0 | 0 |
+
+  On the chip none of 1,882 runs with 30 passes refused: random ids, code, documents and 24 unusual kinds of text. With 28 it was 11 to
+  15% for random ids in prompts of 4,096 tokens. Two passes more take 0.6 ms a run at 4,096 reach and 0.8 at 16,384, medians of 10 and
+  8 rounds by the host's clock.
+- The packet with both forms of the experts' weights and 48 kept conversations does not start: 24.8 GiB an HBM stack, of 24. It gets 32.
 - **Rejected: dense products at the double rate.** Their rows are then rounded to FP8 too. It saves time and costs accuracy. Limit set
   before the runs, for the 63,583 paired rows against today's wide form: top-1 down by 0.5 points at most, KL up by 0.03 at most.
 
