@@ -251,9 +251,11 @@ with top-1 96.8%, trimmed KL 0.104 (vLLM 96.6% and 0.124), but with less room: 1
 97.4%, trimmed KL 0.087, 197 of 200 resamples. The hidden states are as far from FP32 as before, so read this as equal accuracy, not
 as better.
 
-**On hold.** After these runs, two builds of this kernel gave different closed global blocks and hidden states for prompts longer than
-one run. One of them is wrong, and the gate and the server did not show it. Read the times below, and not the accuracy, until that is
-explained.
+**Not for serving yet, neither this prefill nor the one before it.** A skipped copy on Trainium2 reports that it is done at once,
+even while the copy before it still runs. The compiler lets later work wait only for the last copy, so a buffer can be reused before it
+has reached the cache: wrong cache bytes, no error. It happened in one experimental build, and a trace shows it. Both prefills here
+gave equal bytes in 60 repeats and from caches full of NaN, and nothing was overwritten early in their traces, but some of their
+cache writes are protected only by timing. The times below stand.
 
 | | new expert block | q6a |
 |---|---|---|
