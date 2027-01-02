@@ -54,6 +54,8 @@ pub struct StepSpec {
     pub context: u32,
     /// A decode also stores every row's final hidden state, normed, in the scratch tensors `final.*`.
     pub keep_hidden: bool,
+    /// How many copies of a slot's whole blocks there is room for beside the caches.
+    pub entries: u32,
 }
 
 /// The slots a core has for listed experts, in three groups: those a batch usually fills, then up to those
@@ -782,7 +784,7 @@ pub fn lower(
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
-    NeuronStep::new(level, cfg, rungs, spec.context, steps, pack)
+    NeuronStep::new(level, cfg, rungs, spec, steps, pack)
 }
 
 fn step_plan(

@@ -126,6 +126,17 @@ pub struct Reader {
 /// exchanged queries, the same in its key tiles, and its first open row.
 pub const RANK_COLUMNS: u32 = 3;
 
+/// Elements of a cache that one sequence owns in each of `count` partitions: `width` of them from element
+/// `at`, `step` apart, and moved by as many rows of the tensor as column `row` of `store_row` says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    pub tensor: String,
+    pub at: u32,
+    pub step: u32,
+    pub row: u32,
+}
+
 /// An op on named SBUF values, `[128, tiles, rows]` unless said otherwise. `hidden` is the residual
 /// stream; `branches` holds the dense MLP's output, then the experts'.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -298,6 +309,13 @@ pub enum Op {
     /// `ln(value scale)` per block.
     Truncate {
         slot: u32,
+    },
+    /// Copy a part of a sequence between its caches and a copy beside them.
+    CopySlot {
+        from: Span,
+        to: Span,
+        count: u32,
+        width: u32,
     },
 }
 

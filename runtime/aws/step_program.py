@@ -554,6 +554,13 @@ class Step:
         row, = self.registers("slot_row", [SLOT_GLOBAL])
         self.ops.truncate(op["slot"], row, self.values["keep"], self.mem["global_scale"])
 
+    def copy_slot(self, op):
+        def place(of):
+            row, = self.registers("store_row", [of["row"]])
+            return ops.span(self.mem[of["tensor"]], op["count"], op["width"], of["at"], of["step"], row)
+
+        ops.nisa.dma_copy(dst=place(op["to"]), src=ops.load(place(op["from"])))
+
     def registers(self, name, columns):
         """Columns of a row of places, each read once per program."""
         rows = self.slot_rows.setdefault(name, {})

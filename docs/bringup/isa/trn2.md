@@ -457,6 +457,20 @@ at 2.0. `plowrt` refuses `min_p`, penalties, `logit_bias`, `logprobs` and gramma
   method of the same name in `step_program.py`, which owns the loads. Replacing a kernel touches
   `neuron_ops.py` alone.
 
+**Kept prompts.** `--neuron-prefix-entries N` adds the programs `save` and `load` and room for N copies of a slot beside
+the caches. 0, the default, leaves all of it out. plowrt keeps the beginnings of prompts there, and a prompt goes on from the
+longest one it begins with.
+
+- A copy has all whole blocks of a slot: 72 MB per HBM stack at 16K, 7.0 GB for 96. It is used whole or not at all, because
+  a sliding cache is a ring of 9 blocks and holds nothing from before its window.
+- Never reused: the last 8 to 135 tokens of a prompt (the last 8 because a chat template may leave them out of the next turn,
+  the rest because only whole blocks are copied), the answer, which the next turn prefills as part of its prompt, and a
+  beginning that two prompts share for less than 1,024 tokens. Nothing outlives the process.
+- A slot may be copied with a part of a block behind the copy's end, but not with a whole one: that block takes the oldest one
+  out of the ring, and a prompt that goes on from the copy then computes with a gap. The FP32 gate passes with that fault.
+- Check an emitted packet with `neuron_decode DIR --store` (an example of `plowrt`, one chip, no saved caches needed). It
+  compares the bytes of prompts that go on from a copy and of one that was never copied.
+
 **Listed experts.** A rung of more than one row lists the distinct experts of the batch on the chip, and the
 two cores of a stack load and run only those, each half of them, from fixed SBUF slots.
 

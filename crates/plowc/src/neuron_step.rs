@@ -14,6 +14,7 @@ pub struct Request<'a> {
     pub batch: &'a [i64],
     pub context: u32,
     pub keep_hidden: bool,
+    pub entries: u32,
     /// `PLOW_EMIT_REWRITE`.
     pub rewrite: bool,
     /// The Neuron SDK's Python for `devblob+cubin`.
@@ -51,6 +52,7 @@ pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
             .collect::<std::result::Result<_, _>>()?,
         context: r.context,
         keep_hidden: r.keep_hidden,
+        entries: r.entries,
     };
     let step = lower(level, &serde_json::from_str(&text)?, &sites, &spec)?;
     for (node, n) in count_sites(&step) {
@@ -109,6 +111,7 @@ mod tests {
             batch: &[1],
             context: 2048,
             keep_hidden: false,
+            entries: 0,
             rewrite: false,
             neuron_python: None,
         };

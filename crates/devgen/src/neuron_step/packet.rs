@@ -10,18 +10,19 @@ use plow_asset::neuron_packet::{
     Binding, Kind, Limit, NeuronPacket, PlacedTensor, Program, Role, Stage, Table, IN_PLACE,
     VERSION,
 };
-use plow_asset::step_plan::{Arg, Cache, Op, StepOp, StepPlan, RANK_COLUMNS};
+use plow_asset::step_plan::{Arg, Cache, Op, Span, StepOp, StepPlan, RANK_COLUMNS};
 use plow_asset::tile_program::{bytes_of, Io};
 
-use super::tables::{self, CACHE_COLUMNS, SEAL_COLUMNS, SLOT_COLUMNS};
+use super::tables::{self, StoreColumn, CACHE_COLUMNS, SEAL_COLUMNS, SLOT_COLUMNS, STORE_COLUMNS};
 use super::weights::{halved, le_bytes, Files, Packer, Packing, EXPERT_LAYERS};
-use super::{step_plan, Chip, ExpertSlots, Experts, Step, BLOCK, CHUNK, TOP_K};
+use super::{step_plan, Chip, ExpertSlots, Experts, Step, StepSpec, BLOCK, CHUNK, TOP_K};
 use crate::checkpoint::TensorReader;
 use crate::config::Cfg;
 
 /// The name neuronx-cc gives the first tensor a program allocates and returns.
 const SAMPLED: &str = "output_0";
-/// Arguments of a move that are the caches it reads.
+/// Before a cache's name: its copies.
+const KEPT: &str = "kept_";
 
 /// The lowered decode steps: the plans to compile, and the packet that binds them.
 pub struct NeuronStep {
@@ -30,6 +31,7 @@ pub struct NeuronStep {
     cfg: Cfg,
     rungs: Vec<Chip>,
     context: u32,
+    entries: u32,
     pack: Packing,
 }
 
@@ -128,6 +130,7 @@ fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
             vec!["global_kv", "global_scale"],
         ),
         Op::Truncate { .. } => (vec!["keep", "slot_row"], vec!["global_scale"]),
+        Op::CopySlot { from, to, .. } => (vec![&from.tensor, "store_row"], vec![&to.tensor]),
         Op::Norm { .. }
         | Op::NormRopeSliding { .. }
         | Op::NormRopeGlobal { .. }
@@ -156,7 +159,7 @@ struct Builder<'a> {
     programs: Vec<Program>,
 }
 
-/// A program to add: its caches are `chip`'s, and a move reads those of `from`.
+/// A program to add: its caches are `chip`'s.
 struct Spec<'a> {
     role: Role,
     name: String,
@@ -165,6 +168,15 @@ struct Spec<'a> {
     rows: u32,
     slots: Option<ExpertSlots>,
     stages: Vec<Vec<StepOp>>,
+}
+
+impl Spec<'_> {
+    fn entries(&self) -> Option<u32> {
+        match self.role {
+            Role::Save { entries } | Role::Load { entries } => Some(entries),
+            _ => None,
+        }
+    }
 }
 
 impl Builder<'_> {
@@ -197,6 +209,22 @@ impl Builder<'_> {
             &shape,
             Share::Core,
             holder,
+        ))
+    }
+
+    /// The copies `name` of a cache, one behind the other, each shaped as the cache of a single slot.
+    fn copies(&self, name: &str, spec: &Spec) -> Option<Use> {
+        let one = Chip {
+            slots: 1,
+            ..*spec.chip
+        };
+        let (entries, one) = (spec.entries()?, self.cache(name.strip_prefix(KEPT)?, &one)?);
+        Some(used(
+            &format!("{name}.n{entries}"),
+            one.dtype,
+            &[entries * one.shape[0], one.shape[1]],
+            Share::Core,
+            Box::new(|_| Kind::Copies),
         ))
     }
 
@@ -327,6 +355,11 @@ impl Builder<'_> {
                     tables::by_slot(file, n, 1, SLOT_COLUMNS, context)
                 }),
             ),
+            "store_row" => {
+                let file = format!("store_row.r{n}.n{}.bin", spec.entries()?);
+                let table = move |_| tables::by_slot(file.clone(), n, 1, STORE_COLUMNS, 1);
+                (Int32, [1, STORE_COLUMNS], Box::new(table))
+            }
             "keep" => (
                 Fp32,
                 [PARTITIONS, 2 * blocks],
@@ -356,6 +389,7 @@ impl Builder<'_> {
             "needed" => Some(scratch(Fp32, &[PARTITIONS, 1])),
             _ => self
                 .cache(name, chip)
+                .or_else(|| self.copies(name, spec))
                 .or_else(|| self.host(name, spec))
                 .or_else(|| self.weight(name, spec)),
         };
@@ -491,6 +525,58 @@ fn unfused(ops: impl IntoIterator<Item = Op>) -> Vec<Vec<StepOp>> {
     vec![ops.into_iter().map(op).collect()]
 }
 
+/// The whole blocks of a sequence, from its caches to a copy of them or back.
+fn copied(chip: &Chip, save: bool) -> Vec<Op> {
+    use StoreColumn::*;
+    let (s, n) = (&chip.shape, chip.slots);
+    let (sliding, global) = (s.sliding_layers, s.global_layers);
+    let (ring, blocks) = (s.ring_blocks, s.global_blocks);
+    let kv = 2 * ring * s.sliding_head * BLOCK;
+    let pair = 2 * blocks * s.global_head * BLOCK;
+    let scale = [Scale, KeptScale];
+    // Layers, planes of each, elements per partition and plane, slots that share a partition, columns.
+    let parts = [
+        ("sliding_kv", sliding, 1, kv, s.slot_group, [Kv, KeptKv]),
+        ("sliding_k_scale", sliding, 1, ring, n, scale),
+        ("sliding_v_scale", sliding, 1, ring, n, scale),
+        ("global_kv", global, 1, pair, n, [Global, KeptGlobal]),
+        (
+            "global_scale",
+            global,
+            3,
+            blocks,
+            n,
+            [Global, KeptGlobalScale],
+        ),
+    ];
+    let mut out = vec![];
+    for (name, layers, planes, width, together, [slot, entry]) in parts {
+        for i in 0..layers * planes {
+            let span = |tensor: String, together: u32, groups: u32, row: StoreColumn| {
+                // Planes of a layer interleave within a partition.
+                let plane = together * width;
+                let step = plane * planes;
+                Span {
+                    tensor,
+                    at: i / planes * groups * BLOCK * step + i % planes * plane,
+                    step,
+                    row: row as u32,
+                }
+            };
+            let cache = span(name.into(), together, n / together, slot);
+            let copy = span(format!("{KEPT}{name}"), 1, 1, entry);
+            let (from, to) = if save { (cache, copy) } else { (copy, cache) };
+            out.push(Op::CopySlot {
+                from,
+                to,
+                count: BLOCK,
+                width,
+            });
+        }
+    }
+    out
+}
+
 fn slots(layers: u32, op: impl Fn(u32) -> Op) -> impl Iterator<Item = Op> {
     (0..layers).map(op)
 }
@@ -500,10 +586,11 @@ impl NeuronStep {
         level: IsaLevel,
         cfg: Cfg,
         rungs: Vec<Chip>,
-        context: u32,
+        spec: &StepSpec,
         steps: Vec<Vec<Step>>,
         pack: Packing,
     ) -> Result<NeuronStep, String> {
+        let (context, entries) = (spec.context, spec.entries);
         let isa = level.neuron().ok_or("not a NeuronCore")?;
         let mut b = Builder {
             level,
@@ -551,6 +638,13 @@ impl NeuronStep {
             let cut = slots(s.global_layers, |slot| Op::Truncate { slot });
             let role = Role::Truncate { block: BLOCK };
             b.program(program(role, "truncate", 1, unfused(cut)))?;
+            if entries > 0 {
+                let (save, load) = (Role::Save { entries }, Role::Load { entries });
+                for (role, name) in [(save, "save"), (load, "load")] {
+                    let ops = unfused(copied(chip, role == save));
+                    b.program(program(role, &format!("{name}_n{entries}"), 1, ops))?;
+                }
+            }
         }
         let Builder {
             tensors,
@@ -572,6 +666,7 @@ impl NeuronStep {
             cfg,
             rungs,
             context,
+            entries,
             pack,
         };
         step.check_placement(isa)?;
@@ -628,19 +723,23 @@ impl NeuronStep {
         )
     }
 
-    fn file_bytes(&self) -> HashMap<String, u64> {
-        let size = |t: &PlacedTensor| {
-            let bytes = match &t.kind {
-                Kind::ByPosition(table) => table.file_bytes(self.context),
-                _ => t.bytes()?,
-            };
-            Some((t.kind.file()?.to_string(), bytes))
-        };
-        self.packet.tensors.iter().filter_map(size).collect()
+    pub(super) fn file_bytes(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for p in &self.packet.programs {
+            for b in p.stages.iter().flat_map(|s| s.cores.iter().flatten()) {
+                let t = &self.packet.tensors[b.tensor as usize];
+                let bytes = match &t.kind {
+                    Kind::ByPosition(table) => Some(table.file_bytes(p.last())),
+                    _ => t.bytes(),
+                };
+                out.extend(t.kind.file().map(String::from).zip(bytes));
+            }
+        }
+        out
     }
 
     /// Files of the packet that no checkpoint tensor is behind.
-    fn tables(&self) -> BTreeMap<String, Vec<u8>> {
+    pub(super) fn tables(&self) -> BTreeMap<String, Vec<u8>> {
         let (chip, context) = (&self.rungs[0], self.context);
         fn ints<const N: usize>(rows: impl Iterator<Item = [u32; N]>) -> Vec<u8> {
             rows.flatten().flat_map(|v| v.to_le_bytes()).collect()
@@ -700,6 +799,11 @@ impl NeuronStep {
                 let rows = (0..2 * n).map(|i| tables::slot_row(chip, g, i % n));
                 out.insert(format!("slot_row.r{n}.g{g}.bin"), ints(rows));
             }
+            let rows = |e| (0..n).map(move |slot| tables::store_row(chip, slot, e));
+            out.insert(
+                format!("store_row.r{n}.n{}.bin", self.entries),
+                ints((0..self.entries).flat_map(rows)),
+            );
             // Key scale, ln(value scale) and 1 / value scale of each block, per layer, partition and row.
             let blocks = (n * chip.shape.global_blocks) as usize;
             let rows = (chip.shape.global_layers * PARTITIONS) as usize;

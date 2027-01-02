@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use plow_asset::neuron_packet::{Kind, Limit, Place, PlacedTensor, Role};
+use plow_asset::step_plan::Span;
 
 use super::*;
 
@@ -56,6 +57,7 @@ fn spec(rows: &[u32], context: u32) -> StepSpec {
         rows: rows.into(),
         context,
         keep_hidden: false,
+        entries: 0,
     }
 }
 
@@ -642,6 +644,79 @@ fn rungs_share_the_caches_of_the_widest() {
     let caches = step.packet.tensors.iter().filter(caches);
     assert!(caches.clone().all(|t| t.name.contains(".r32.")));
     assert_eq!(caches.count(), 8 * 8);
+}
+
+/// Every whole block of a sequence goes to one place of its entry and back, and nothing else is touched.
+#[test]
+fn a_copy_covers_a_sequence_and_nothing_else() {
+    let spec = StepSpec {
+        entries: 5,
+        ..spec(&[32], 2048)
+    };
+    let step = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec).unwrap();
+    let (_, wide) = chip(32, 2048);
+    let save = plan(&step, "save_n5_r32_c2048");
+    let load = plan(&step, "load_n5_r32_c2048");
+    let copies = |p: &StepPlan| -> Vec<(Span, Span, u32, u32)> {
+        let each = |o: &StepOp| match o.op.clone() {
+            Op::CopySlot {
+                from,
+                to,
+                count,
+                width,
+            } => (from, to, count, width),
+            op => panic!("{op:?}"),
+        };
+        p.ops.iter().map(each).collect()
+    };
+    let there = copies(save);
+    let back = copies(load).into_iter().map(|(f, t, n, w)| (t, f, n, w));
+    assert_eq!(back.collect::<Vec<_>>(), there);
+    let shape = |name: &str| {
+        let arg = save.args.iter().find(|a| a.name == name).unwrap();
+        (arg.shape[0], arg.shape[1])
+    };
+    for name in [
+        "sliding_kv",
+        "sliding_k_scale",
+        "sliding_v_scale",
+        "global_kv",
+        "global_scale",
+    ] {
+        // The rows of the cache that a slot owns, or of the copies that an entry does.
+        let owned = |kept: bool, slot: u32, entry: u32| -> Vec<u32> {
+            let row = tables::store_row(&wide, slot, entry);
+            let mut out = vec![];
+            for (cache, copy, count, width) in there.iter().filter(|c| c.0.tensor == name) {
+                let at = if kept { copy } else { cache };
+                let columns = shape(&at.tensor).1;
+                assert_eq!((at.at % columns, width % columns), (0, 0));
+                for p in 0..*count {
+                    let first = (at.at + p * at.step) / columns + row[at.row as usize];
+                    out.extend(first..first + width / columns);
+                }
+            }
+            out
+        };
+        // Together they fill the tensor, and no two share a row.
+        let fill = |mut rows: Vec<u32>, tensor: &str| {
+            rows.sort_unstable();
+            assert!(rows.into_iter().eq(0..shape(tensor).0), "{tensor}");
+        };
+        fill((0..32).flat_map(|s| owned(false, s, 3)).collect(), name);
+        let entries = (0..5).flat_map(|e| owned(true, 7, e)).collect();
+        fill(entries, &format!("kept_{name}"));
+    }
+    let stored = step
+        .packet
+        .tensors
+        .iter()
+        .filter(|t| t.kind == Kind::Copies);
+    assert_eq!(stored.count(), 5 * 8);
+    let file = "store_row.r32.n5.bin";
+    let bytes = step.file_bytes()[file];
+    assert_eq!(bytes, 5 * 32 * 4 * u64::from(tables::STORE_COLUMNS));
+    assert_eq!(step.tables()[file].len() as u64, bytes);
 }
 
 #[test]

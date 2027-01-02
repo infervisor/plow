@@ -173,6 +173,11 @@ struct Cli {
     #[arg(long)]
     neuron_keep_hidden: bool,
 
+    /// Trainium devblob only: how many beginnings of prompts the packet has room to keep for prompts that
+    /// go on from them, each a copy of a slot's caches: 72 MB per HBM stack at 16K. 0: none.
+    #[arg(long, default_value_t = 0)]
+    neuron_prefix_entries: u32,
+
     /// devblob only: target executor (SM/CU) count. 0 = use the `--gpu`
     /// spec's `sm_count`.
     #[arg(long, default_value_t = 0)]
@@ -1255,6 +1260,7 @@ fn run_neuron_step(
             batch: &cli.batch,
             context: cli.max_ctx,
             keep_hidden: cli.neuron_keep_hidden,
+            entries: cli.neuron_prefix_entries,
             rewrite: cli.emit_cfg.emit_rewrite,
             neuron_python: cli.neuron_python.as_deref().filter(|_| compile),
         },

@@ -169,6 +169,35 @@ pub(super) fn slot_row(chip: &Chip, group_rank: u32, slot: u32) -> [u32; SLOT_CO
     [p.open, p.global_open, p.global, slot]
 }
 
+/// Columns of `store_row`: a slot's place in its caches, then an entry's in each of the store's.
+#[derive(Clone, Copy)]
+pub(super) enum StoreColumn {
+    Kv,
+    Scale,
+    Global,
+    KeptKv,
+    KeptScale,
+    KeptGlobal,
+    KeptGlobalScale,
+}
+pub(super) const STORE_COLUMNS: u32 = 7;
+
+/// `store_row [1, STORE_COLUMNS]` of a slot and an entry. An entry is laid out as the caches of one slot.
+pub(super) fn store_row(chip: &Chip, slot: u32, entry: u32) -> [u32; STORE_COLUMNS as usize] {
+    let (s, p) = (&chip.shape, place(chip, 0, slot));
+    let sliding = entry * s.sliding_layers * BLOCK * s.ring_blocks;
+    let global = entry * s.global_layers * BLOCK * s.global_blocks;
+    [
+        p.kv,
+        p.scale,
+        p.global,
+        2 * sliding,
+        sliding,
+        global,
+        3 * global,
+    ]
+}
+
 /// Columns of `cache_row`.
 pub(super) const CACHE_COLUMNS: u32 = 6;
 

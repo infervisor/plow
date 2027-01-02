@@ -16,6 +16,10 @@
 //!
 //! A packet with a prefill gets one more run: prompts that arrive between queued steps.
 //!
+//! `neuron_decode PACKET_DIR --store` checks the copies that a packet keeps of its slots, and needs no saved
+//! caches: a prompt that goes on from a copy in another slot must leave the same bytes in the caches as one
+//! that was never copied.
+//!
 //! `--save` writes the tokens of every run. Two packets that differ only in their limited programs must
 //! give the same file.
 
@@ -25,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use plowrt::device::neuron::Nrt;
-use plowrt::exec::cpu::engine::Chunk;
+use plowrt::exec::cpu::engine::{Chunk, PackMember};
 use plowrt::exec::neuron::NeuronEngine;
 use plowrt::serve::cpu_serve::{CpuServe, First, SlotEngine, SlotStep};
 use plowrt::serve::engine::{Ahead, SeqEngine};
@@ -337,12 +341,159 @@ fn arriving(
     Ok(ids)
 }
 
+/// Queue the prefill of `prompt[from..to]` in whole runs.
+fn prefill(
+    engine: &mut NeuronEngine,
+    slot: usize,
+    prompt: &[u32],
+    (from, to): (usize, usize),
+) -> plowrt::Result<()> {
+    let run = engine.pack_rows().expect("a packet with a prefill") as usize;
+    for at in (from..to).step_by(run) {
+        let end = (at + run).min(to);
+        engine.prefill_packed(&[PackMember {
+            slot,
+            c0: at as u32,
+            rows: &prompt[at..end],
+            sample: end == to && end % run != 0,
+        }])?;
+    }
+    Ok(())
+}
+
+type Copy = Vec<(String, Vec<u8>)>;
+
+/// Print what differs, and whether nothing does.
+fn same(what: &str, a: &Copy, b: &Copy) -> bool {
+    let differ = a.iter().zip(b).filter(|(a, b)| a != b);
+    let differ: Vec<_> = differ.map(|(a, _)| &a.0).collect();
+    let bytes: usize = a.iter().map(|t| t.1.len()).sum();
+    println!(
+        "{}",
+        serde_json::json!({ "check": what, "bytes": bytes, "different": differ })
+    );
+    differ.is_empty() && a.len() == b.len() && bytes > 0
+}
+
+/// End `slot`'s prompt a few tokens after `edge` and decode alone until the block is full and sealed.
+fn finish(engine: &mut NeuronEngine, slot: usize, prompt: &[u32], edge: usize) -> Result<Vec<u32>> {
+    let block = engine.prefill_block().expect("a packet with a prefill") as usize;
+    let tail = 10;
+    prefill(engine, slot, &prompt[..edge + tail], (edge, edge + tail))?;
+    let first = engine.first_tokens()?.into_iter().find(|t| t.0 == slot);
+    let Some((_, First::Token(mut token))) = first else {
+        return Err("no first token".into());
+    };
+    let (mut tokens, mut out) = (vec![token], vec![0; engine.batch()]);
+    for pos in edge + tail..edge + block + tail {
+        let mut steps = vec![SlotStep::Park { pos: 0 }; engine.batch()];
+        steps[slot] = SlotStep::Feed {
+            pos: pos as u32,
+            id: Some(token),
+            draw: Draw::GREEDY,
+        };
+        engine.submit_step(&steps)?;
+        engine.complete_step(&mut out)?;
+        token = out[slot];
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
+fn check_store(engine: &mut NeuronEngine) -> Result<()> {
+    let (places, run) = (engine.places(), engine.pack_rows().unwrap_or(0) as usize);
+    if run == 0 || places < 4 {
+        return Err(format!("{places} copies and prefills of {run} rows: nothing to check").into());
+    }
+    let text = |seed: usize, n: usize| -> Vec<u32> {
+        (0..n)
+            .map(|i| (1000 + (i * seed) % 50_000) as u32)
+            .collect()
+    };
+    let edge = (engine.context() as usize / 2).min(4 * run);
+    let prompt = text(7919, edge + run + run / 2 + 52);
+    let (last, spare) = (places - 1, places - 2);
+    let (never, source, target, alone) = (5, 3, 9, 6);
+    let untouched = engine.copy_for_test(spare)?;
+    let mut ok = true;
+
+    // The target held another prompt.
+    prefill(engine, target, &text(31, edge + 300), (0, edge + 300))?;
+    prefill(engine, never, &prompt, (0, edge))?;
+    prefill(engine, source, &prompt, (0, edge))?;
+    engine.save(source, last)?;
+    engine.restore(last, target, edge as u32)?;
+    engine.save(target, 0)?;
+    engine.save(never, 1)?;
+    let (start, loaded) = (engine.copy_for_test(1)?, engine.copy_for_test(0)?);
+    ok &= same(
+        "a loaded slot, and one that was never copied",
+        &loaded,
+        &start,
+    );
+
+    // Now the source goes on for a part of a block before it is copied. Its values are in the ring already,
+    // in place of the oldest block. Nobody may read them.
+    prefill(engine, source, &prompt[..edge + 52], (edge, edge + 52))?;
+    engine.save(source, last)?;
+    engine.restore(last, target, edge as u32)?;
+    let copy = engine.copy_for_test(last)?;
+    engine.first_tokens()?;
+    for (slot, place) in [(never, 1), (target, 0)] {
+        prefill(engine, slot, &prompt, (edge, prompt.len()))?;
+        engine.save(slot, place)?;
+    }
+    let (a, b) = (engine.copy_for_test(1)?, engine.copy_for_test(0)?);
+    ok &= same("both after the same runs", &a, &b);
+    let moved = a != start;
+    let tokens = engine.first_tokens()?;
+    let token = |slot| match tokens.iter().find(|t| t.0 == slot) {
+        Some((_, First::Token(token))) => Some(*token),
+        _ => None,
+    };
+    ok &= token(never).is_some() && token(never) == token(target);
+
+    // With a short rest the steps run beside those values. In one slot: a step's last bits depend on it. And
+    // in a new one: a slot keeps the masked blocks of a longer prompt before, and a load replaces them.
+    prefill(engine, alone, &prompt, (0, edge))?;
+    let a = finish(engine, alone, &prompt, edge)?;
+    engine.save(alone, 1)?;
+    engine.restore(last, alone, edge as u32)?;
+    let b = finish(engine, alone, &prompt, edge)?;
+    engine.save(alone, 0)?;
+    let (x, y) = (engine.copy_for_test(1)?, engine.copy_for_test(0)?);
+    ok &= same("both after a short rest and a block of steps", &x, &y) && a == b;
+    println!(
+        "{}",
+        serde_json::json!({ "check": "their tokens", "steps": a.len(), "same": a == b })
+    );
+
+    ok &= same(
+        "the copy itself since then",
+        &copy,
+        &engine.copy_for_test(last)?,
+    );
+    ok &= same(
+        "a copy that nobody wrote",
+        &untouched,
+        &engine.copy_for_test(spare)?,
+    );
+    if !moved || x == start {
+        return Err("the runs changed nothing, so the comparison shows nothing".into());
+    }
+    match ok {
+        true => Ok(()),
+        false => Err("a prompt does not go on from a copy as from its own caches".into()),
+    }
+}
+
 fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 
 fn main() -> Result<()> {
     let (mut dirs, mut steps, mut save) = (Vec::<PathBuf>::new(), 96, None);
+    let mut store = false;
     let mut params = SamplingParams {
         temperature: 0.0,
         ..Default::default()
@@ -353,14 +504,19 @@ fn main() -> Result<()> {
         match arg.as_str() {
             "--steps" => steps = value()?.parse()?,
             "--save" => save = Some(value()?),
+            "--store" => store = true,
             "--temperature" => params.temperature = value()?.parse()?,
             "--top-k" => params.top_k = value()?.parse()?,
             "--top-p" => params.top_p = value()?.parse()?,
             _ => dirs.push(arg.into()),
         }
     }
+    if let ([packet], true) = (&dirs[..], store) {
+        return check_store(&mut NeuronEngine::load(&Nrt::open()?, 0, packet)?);
+    }
     let [packet, caches, mirrored] = &dirs[..] else {
-        let usage = "neuron_decode PACKET_DIR CACHES MIRRORED [--steps N] [--save FILE]";
+        let usage =
+            "neuron_decode PACKET_DIR (--store | CACHES MIRRORED [--steps N] [--save FILE])";
         return Err(format!("usage: {usage}").into());
     };
     let caches = Arc::new(Image::read(caches.clone())?);
