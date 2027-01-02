@@ -420,6 +420,42 @@ no fault, no restart:
 - Chips 4 to 11 are on one CPU socket, 0 to 3 and 12 to 15 on the other. So both runs have four chips to a socket; DP 16 has eight.
 - Not comparable with the table above line by line: the packages differ.
 
+**DP 4 with prefix reuse, one address against four servers.** Each rank keeps 96 whole-slot copies, and the router asks the ranks for
+them. Chips 4 to 7, decode for 1, 8, 16 and 32 rows, q6a prefill without the 4K form, seeds 100 to 103 at 0.25 new conversations
+per second and chip. Three runs of each in turn, each cell with the three values, no error, no fault:
+
+| | `--dp 4`, one address | four servers, a client each |
+|---|---|---|
+| requests | 559 / 555 / 558 | 562 / 561 / 559 |
+| good | 100 / 99.6 / 99.6% | 100 / 100 / 100% |
+| first token p50 ms | 52 / 52 / 58 | 52 / 53 / 51 |
+| first token p90 ms | 164 / 176 / 164 | 152 / 141 / 145 |
+| first token p99 ms | 422 / 454 / 405 | 352 / 331 / 332 |
+| per token p50 / p90 ms, worst run | 3.4 / 11.0 | 3.4 / 10.7 |
+| first turns that reused nothing, of 131 | 53 / 56 / 47 | 32 / 32 / 32 |
+
+- Without reuse the same conversations on these chips gave 30% good and a first token p50 of 955 ms behind one address, 28% and 976 ms
+  on four servers (one run each, prefill of an earlier package).
+- Behind one address all 1,799 later turns, warm-up included, found their prefix. No conversation changed its rank.
+- The four servers have the better tail because each client brings four system prompts of its own and keeps them on one chip. Behind
+  one address the 16 prompts spread. Real traffic is not sorted by server.
+- A rank keeps a beginning after the second prompt with it, and until then the router does not know it. So a system prompt comes in
+  cold until one chip has had it twice: 2.9 to 3.5 times here, 3.2 in theory for 4 chips, 5.7 for 16 (not measured). After that, one
+  of about 80 first turns was cold. A cold first turn takes 331 ms to the first token, one that reuses 58 to 78 ms (p50).
+
+Start, seconds until all engines are loaded / the port is open, from files in the page cache. Means of three starts for 1, 2 and 4 ranks on
+chips 4 to 7; two starts for 8 ranks on chips 4 to 11, which are all on one socket. Only the package for 8 has the copies:
+
+| ranks | weights mapped | weights read |
+|---|---|---|
+| 1 | 9.1 / 22.0 | 9.6 / 23.2 |
+| 2 | 11.4 / 24.6 | 10.3 / 23.2 |
+| 4 | 15.4 / 28.7 | 13.2 / 25.5 |
+| 8 | 21.6 / 35.8 | 16.9 / 31.2 |
+
+The table above has 20.8 s for 8 mapped ranks with four chips on each socket. So the time grows with the ranks of the process, not with
+the chips of a socket.
+
 ## Whole model on one chip
 
 All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script
