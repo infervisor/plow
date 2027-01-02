@@ -188,6 +188,36 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(leases, [["--devices", "aws:3", "2"], ["--vendor", "aws", "-n", "1", "1"]])
             self.assertTrue(all(json.loads((root / f"{n}.json").read_text())["state"] == "done" for n in (1, 2)))
 
+    def test_a_job_for_a_taken_chip_does_not_hold_back_one_for_a_free_chip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for n, chip in ((1, 3), (2, 3), (3, 4)):
+                gpuq.save(root / f"{n}.json", dict(state="queued", ngpu=1, label=str(n), command=["true"],
+                                                   cwd=directory, vendor="aws", devices=f"aws:{chip}"))
+            state = lambda n: json.loads((root / f"{n}.json").read_text())["state"]
+            other_chip, second = threading.Event(), []
+
+            def launch(command, **_):
+                label = command[3]
+                def wait():
+                    if label == "1":
+                        self.assertTrue(other_chip.wait(10), "the job for the free chip never started")
+                        second.append(state(2))
+                    elif label == "3":
+                        other_chip.set()
+                    return 0
+                return Mock(pid=123, wait=wait)
+            clock = iter(range(0, 10000000, 60))
+            with patch.object(gpuq, "gpu_count", return_value=2), \
+                 patch.object(gpuq.platform, "system", return_value="Linux"), \
+                 patch.object(gpuq.os, "access", return_value=True), \
+                 patch.object(gpuq.time, "monotonic", side_effect=lambda: next(clock)), \
+                 patch.object(gpuq.time, "sleep", side_effect=lambda s: threading.Event().wait(0.01)), \
+                 patch.object(gpuq.subprocess, "Popen", side_effect=launch):
+                gpuq.work(root)
+            self.assertEqual(second, ["queued"])
+            self.assertEqual([state(n) for n in (1, 2, 3)], ["done"] * 3)
+
 
 if __name__ == "__main__":
     unittest.main()

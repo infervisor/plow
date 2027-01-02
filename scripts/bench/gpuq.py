@@ -128,6 +128,10 @@ def run_job(root, path, job):
     save(path, job)
 
 
+def named_devices(job):
+    return set(filter(None, (job.get("devices") or "").split(",")))
+
+
 def work(root):
     render_nodes = list(Path("/dev/dri").glob("renderD*"))
     if Path("/dev/kfd").exists() and (not render_nodes or not all(os.access(p, os.R_OK | os.W_OK) for p in render_nodes)):
@@ -138,10 +142,10 @@ def work(root):
         except BlockingIOError:
             return
         idle = time.monotonic()
-        pool, running = ThreadPoolExecutor(max_workers=gpu_count("aws") or 1), []
+        pool, running = ThreadPoolExecutor(max_workers=gpu_count("aws") or 1), {}
         while time.monotonic() - idle < 1800:
             for job in [job for job in running if job.done()]:
-                running.remove(job)
+                del running[job]
                 job.result()
             pending = []
             for path in sorted(root.glob("*.json")):
@@ -156,7 +160,14 @@ def work(root):
             idle = time.monotonic()
             # Do not run a benchmark alongside a server that bypassed the lease locks.
             metal = platform.system() == "Darwin"
-            path, job = pending[0]
+            # A job whose chip is taken waits here: in the pool it would hold the place of one whose chip is free.
+            taken = set().union(*running.values())
+            ready = [(path, job) for path, job in pending
+                     if path.with_suffix(".cancel").exists() or not taken & named_devices(job)]
+            if not ready:
+                time.sleep(1)
+                continue
+            path, job = ready[0]
             cancellation = path.with_suffix(".cancel")
             if cancellation.exists():
                 job.update(state="cancelled", rc=0, finished=time.time())
@@ -173,7 +184,7 @@ def work(root):
             job.update(state="running", runner_pid=os.getpid(), started=time.time())
             save(path, job)
             if job.get("vendor") == "aws":
-                running.append(pool.submit(run_job, root, path, job))
+                running[pool.submit(run_job, root, path, job)] = named_devices(job)
                 continue
             run_job(root, path, job)
             idle = time.monotonic()
