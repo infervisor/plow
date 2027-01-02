@@ -401,8 +401,10 @@ def stage(mem, plan, exact_norms=False):
                 if g % 2:
                     received.append(exchanged(send[g // 2]))
 
+            fetched = self.fetch_group_global(0, slot, keys_values, queries)
             for g, group in enumerate(self.groups):
-                scales, own_blocks, asked = self.fetch_group_global(g, slot, keys_values, queries)
+                scales, own_blocks, asked = fetched
+                del fetched
                 loads = [load_sealed(g, *turn) for turn in turns[:2]]
                 mine = copied(view(asked, (1, GLOBAL_QUERIES * GROUP), register=own_queries), BF16)
                 run = attention.attention_run(mine.reshape((P, GLOBAL_QUERIES, GROUP)), own_blocks, group["pairs"],
@@ -419,6 +421,9 @@ def stage(mem, plan, exact_norms=False):
                     if first + count == held:
                         attention.send_sums(sums, i, *of_block)
                 del asked, cached, scales
+                # Before the exchange in `finish`, which holds up every load behind it.
+                if g + 1 < groups:
+                    fetched = self.fetch_group_global(g + 1, slot, keys_values, queries)
                 if waiting:
                     finish(*waiting)
                 waiting = g, attention.scatter(sums, attention.halves), *run
