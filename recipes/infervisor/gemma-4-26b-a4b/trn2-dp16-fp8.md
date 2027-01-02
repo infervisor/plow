@@ -8,6 +8,9 @@ the markers is hand-written.
 
 **Not validated yet:** the packet of this recipe has passed no gate against FP32 and has no measured speed.
 
+**Not complete yet:** the 2,048-row run is meant to run whole experts, in 28 passes and with a second copy of 48 experts
+a layer. plowc does not take their plan yet. Until then the command below builds the slower form of that run.
+
 ## 1. Prepare the checkpoint
 
 The published checkpoint has no `tokenizer.json`, here as in the H100 recipe of this model. Make a directory that
@@ -41,10 +44,10 @@ nix develop --command env \
   --emit devblob+cubin \
   --max-ctx 16384 \
   --served-name gemma-4-26b-a4b-it-fp8 \
-  --batch 1,8,16,32 \
-  --neuron-prefix-entries 96 \
-  --neuron-prefill-tiles 4 \
-  --neuron-prefill-reach 4096,8192 \
+  --batch 1,4,8,16,32 \
+  --neuron-prefix-entries 48 \
+  --neuron-prefill-tiles 2,4,16 \
+  --neuron-prefill-reach 4096,8192,12288 \
   --neuron-python {env:PLOW_NEURON_PYTHON} \
   --out $ASSETS
 ```
@@ -69,7 +72,13 @@ scripts/bench/neuron_check.sh --packet $ASSETS/neuron
 
 - A trn2.48xlarge with `libnrt.so.1` of the Neuron runtime. Only version 2.36.47 is tested; `load` refuses one without
   the calls that plowrt needs, and warns about any other than the executables were checked on.
-- `load` packs the weights from the checkpoint and needs 28.3 GB for them, beside the checkpoint itself.
+- Build `plowrt` with its default features and `neuron`: `cargo build --release -p plowrt --features neuron`. `load`
+  needs `dist` too.
+- `load` packs the weights from the checkpoint and needs room for them beside the checkpoint itself: 28.3 GB without
+  the 2,048-row run, more with it.
+- `PLOW_PF_STAGES=1` puts a decode step behind every stage of a 2,048-row run. Running answers get their tokens at
+  shorter intervals and short prompts start sooner, for a later first token of the long prompt
+  (`docs/flags-reference.md`).
 - The settings below are in the bundle and `serve --model` takes them from there. On a host with fewer chips give
   their number: `--dp 1`.
 
@@ -83,6 +92,7 @@ plowrt serve --model infervisor/gemma-4-26b-a4b:trn2-dp16-fp8 --port 8080
 nix develop --command env \
   PLOW_DP=16 \
   PLOW_EXIT_ON_ENGINE_DEATH=1 \
+  PLOW_PF_STAGES=1 \
   ./target/release/plowrt serve --assets $ASSETS --port 8080
 ```
 <!-- /plow:recipe:serve -->
