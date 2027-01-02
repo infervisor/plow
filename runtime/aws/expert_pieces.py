@@ -46,6 +46,8 @@ EXPONENT = -(1 << 23)
 ROUND = 12582912.0
 # Pairs whose inputs are in SBUF, and stored outputs that are loaded ahead of their sum.
 INPUTS, FETCHED = 3, 6
+# Tiles for the diagonals of `add`, in turns.
+DIAGONALS = 4
 # The root mean square of a slot's hidden values in FP8. None of 176 can then exceed 213.
 HIDDEN_RMS = 16
 # The bits of `1 / sqrt(x)` are about this minus half the bits of `x`. It is up to 3.4% off.
@@ -548,10 +550,14 @@ class ExpertPieces:
         the scales, turns a choice's outputs and adds them in FP32."""
         cores, out = P // own, sbuf(P, P // own, self.hidden, own, dtype=BF16)
         groups = [(h, min(4, self.hidden - h)) for h in range(0, self.hidden, 4)]
-        summed = [psum(P, n, P) for _, n in groups]
+        if tile == 0:
+            # The same tiles for every call: the compiler gave the place of new ones away without a wait for their
+            # last readers (docs/bringup/isa/trn2.md, section 8).
+            self.adding = [psum(P, n, P) for _, n in groups], [sbuf(P, P, dtype=BF16) for _ in range(DIAGONALS)]
+        summed, diagonals = self.adding
         for i in range(CHOICES):
             k = tile * CHOICES + i
-            outputs, factor, diagonal = self.fetched.pop(k), sbuf(P, 1), sbuf(P, P, dtype=BF16)
+            outputs, factor, diagonal = self.fetched.pop(k), sbuf(P, 1), diagonals[i % DIAGONALS]
             binary(self._undo(outputs), self.weights[:, k:k + 1], dst=factor)
             nisa.tensor_scalar(dst=diagonal, data=self.unit, op0=nl.multiply, operand0=factor)
             for (first, n), result in zip(groups, summed):
