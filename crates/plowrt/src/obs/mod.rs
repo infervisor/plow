@@ -73,6 +73,14 @@ pub struct Metrics {
     pub prefill_restarts: AtomicU64,
     /// Decode steps that ran again because their batch needed more experts than the program has.
     pub decode_reruns: AtomicU64,
+    /// Prompts that went on from a kept beginning.
+    pub prefix_store_hits: AtomicU64,
+    /// Prompt tokens they did not prefill.
+    pub prefix_store_tokens: AtomicU64,
+    /// Beginnings kept.
+    pub prefix_store_saved: AtomicU64,
+    /// Kept beginnings that made room for another.
+    pub prefix_store_replaced: AtomicU64,
     /// Engine slots the dispatcher can seat (set once at spawn); the DP router's load divisor.
     pub slots_capacity: AtomicU64,
     /// Admitted sequences' reserved KV rows over the KV budget, ×1000 (0 without a budget).
@@ -129,6 +137,22 @@ impl Metrics {
         );
         self.decode_reruns.fetch_add(
             other.decode_reruns.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_hits.fetch_add(
+            other.prefix_store_hits.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_tokens.fetch_add(
+            other.prefix_store_tokens.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_saved.fetch_add(
+            other.prefix_store_saved.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefix_store_replaced.fetch_add(
+            other.prefix_store_replaced.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.prefill_restarts.fetch_add(
@@ -310,6 +334,18 @@ impl Metrics {
              # HELP plowrt_decode_reruns_total Decode steps run again because their batch needed more experts than the program has.\n\
              # TYPE plowrt_decode_reruns_total counter\n\
              plowrt_decode_reruns_total {}\n\
+             # HELP plowrt_prefix_store_hits_total Prompts that went on from a kept beginning.\n\
+             # TYPE plowrt_prefix_store_hits_total counter\n\
+             plowrt_prefix_store_hits_total {}\n\
+             # HELP plowrt_prefix_store_tokens_total Prompt tokens they did not prefill.\n\
+             # TYPE plowrt_prefix_store_tokens_total counter\n\
+             plowrt_prefix_store_tokens_total {}\n\
+             # HELP plowrt_prefix_store_saved_total Beginnings kept.\n\
+             # TYPE plowrt_prefix_store_saved_total counter\n\
+             plowrt_prefix_store_saved_total {}\n\
+             # HELP plowrt_prefix_store_replaced_total Kept beginnings that made room for another.\n\
+             # TYPE plowrt_prefix_store_replaced_total counter\n\
+             plowrt_prefix_store_replaced_total {}\n\
              # HELP plowrt_kv_used Admitted sequences' reserved KV rows over the KV budget; zero without a budget.\n\
              # TYPE plowrt_kv_used gauge\n\
              plowrt_kv_used {:.3}\n",
@@ -341,6 +377,10 @@ impl Metrics {
             g(&self.kv_budget_denials),
             g(&self.prefill_restarts),
             g(&self.decode_reruns),
+            g(&self.prefix_store_hits),
+            g(&self.prefix_store_tokens),
+            g(&self.prefix_store_saved),
+            g(&self.prefix_store_replaced),
             g(&self.kv_used_milli) as f64 / 1000.0,
         )
     }

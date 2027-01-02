@@ -288,6 +288,10 @@ pub trait SeqEngine {
     fn take_reruns(&mut self) -> u64 {
         0
     }
+    #[cfg(feature = "cpu")]
+    fn take_store_counts(&mut self) -> super::prefix_store::StoreCounts {
+        Default::default()
+    }
     /// The softcapped logits behind `slot`'s most recent token (host logprobs); `false` = the
     /// engine keeps them on device.
     fn logits_row(&self, _slot: usize, _out: &mut Vec<f32>) -> bool {

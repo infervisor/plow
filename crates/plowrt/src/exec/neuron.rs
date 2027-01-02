@@ -89,6 +89,8 @@ struct Loaded {
     rows: u32,
     slots: u32,
     context: u32,
+    /// The last position a row can have.
+    last: u32,
     limit: Option<Limit>,
     stages: Vec<Code>,
     /// By copy of the host's tensors, then stage and core.
@@ -260,7 +262,7 @@ impl NeuronPrograms {
                         file
                     }
                 };
-                let expect = table.file_bytes(p.context);
+                let expect = table.file_bytes(p.last());
                 if file.len() as u64 != expect {
                     let len = file.len();
                     return device(format!("{}: {len} bytes, not {expect}", table.file));
@@ -277,6 +279,7 @@ impl NeuronPrograms {
                 rows: p.rows,
                 slots: p.slots,
                 context: p.context,
+                last: p.last(),
                 limit: p.limit,
                 stages,
                 running: bound.iter().map(|_| (0, Vec::new())).collect(),
@@ -338,7 +341,7 @@ impl NeuronPrograms {
             match t.kind {
                 Kind::State | Kind::Scratch | Kind::NextToken => self.memory[i][0].zero()?,
                 Kind::StateFrom { .. } => self.memory[i][0].write(0, &self.initial[&i])?,
-                Kind::Weight { .. } | Kind::Sampled | Kind::Dropped => {}
+                Kind::Weight { .. } | Kind::Copies | Kind::Sampled | Kind::Dropped => {}
                 Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. } | Kind::Draw { .. } => {
                 }
             }
@@ -361,9 +364,9 @@ impl NeuronPrograms {
         draws: &[Draw],
     ) -> Result<Launch> {
         let p = &mut self.programs[program];
-        if let Some(row) = misplaced(rows, p.slots, p.context) {
-            let (slots, context) = (p.slots, p.context);
-            return device(format!("{row:?} on {slots} slots of {context}"));
+        if let Some(row) = misplaced(rows, p.slots, p.last) {
+            let (role, slots, last) = (p.role, p.slots, p.last);
+            return device(format!("{role:?}: {row:?} on {slots} slots up to {last}"));
         }
         let copy = p.turn;
         p.turn = (copy + 1) % p.bound.len();
@@ -501,8 +504,8 @@ impl Loaded {
 }
 
 /// A cache skips a write past its end without an error.
-fn misplaced(rows: &[Place], slots: u32, context: u32) -> Option<&Place> {
-    let fits = |r: &&Place| r.slot < slots && r.first <= r.last && r.last <= context;
+fn misplaced(rows: &[Place], slots: u32, last: u32) -> Option<&Place> {
+    let fits = |r: &&Place| r.slot < slots && r.first <= r.last && r.last <= last;
     rows.iter().find(|r| !fits(r))
 }
 
@@ -759,6 +762,15 @@ fn due_seal(sealed: &mut u32, position: u32, block: u32) -> Result<Option<u32>> 
     }
 }
 
+/// The programs that copy a slot's whole blocks to one of `entries` places, and back.
+#[derive(Clone, Copy)]
+struct Store {
+    save: usize,
+    load: usize,
+    entries: u32,
+    block: u32,
+}
+
 /// A queued prefill that ends prompts or counts dropped rows, until it is read.
 struct Prefilled {
     run: Launch,
@@ -773,6 +785,7 @@ pub struct NeuronEngine {
     rungs: Vec<Rung>,
     caches: Caches,
     prefill: Option<Prefill>,
+    store: Option<Store>,
     slots: Vec<Slot>,
     /// Queued since the last step.
     pending: Vec<Launch>,
@@ -841,10 +854,33 @@ impl NeuronEngine {
             tiles: set.programs[program].rows,
             block,
         });
+        let save = set.find(slots, |role| match role {
+            Role::Save { entries } => Some(entries),
+            _ => None,
+        });
+        let load = set.find(slots, |role| match role {
+            Role::Load { entries } => Some(entries),
+            _ => None,
+        });
+        let store = match (save, load, prefill) {
+            (None, None, _) | (_, _, None) => None,
+            (Some((save, entries)), Some((load, same)), Some(Prefill { block, .. }))
+                if entries == same =>
+            {
+                Some(Store {
+                    save,
+                    load,
+                    entries,
+                    block,
+                })
+            }
+            _ => return device("the packet's save, load and prefill do not go together"),
+        };
         let engine = NeuronEngine {
             rungs,
             caches,
             prefill,
+            store,
             slots: vec![Slot::EMPTY; slots as usize],
             pending: Vec::new(),
             prefilled: VecDeque::new(),
@@ -893,6 +929,24 @@ impl NeuronEngine {
             };
         }
         Ok(())
+    }
+
+    /// Test only: the bytes of a copy, by tensor.
+    pub fn copy_for_test(&mut self, place: usize) -> Result<Vec<(String, Vec<u8>)>> {
+        self.settle(&[])?;
+        let entries = self.store.map_or(0, |s| s.entries as usize);
+        if place >= entries {
+            return rejected(format!("no copy {place} of {entries}"));
+        }
+        let memory = self.set.tensors.iter().zip(&self.set.memory);
+        let copies = memory.filter(|(t, _)| t.kind == Kind::Copies);
+        let read = copies.map(|(t, m)| {
+            let bytes = m[0].bytes() / entries;
+            let mut out = vec![0; bytes];
+            m[0].read(place * bytes, &mut out)?;
+            Ok((t.name.clone(), out))
+        });
+        read.collect()
     }
 
     /// Forget what `slot` holds from `position` on, a multiple of the block: 0 starts a new sequence. A
@@ -1048,13 +1102,8 @@ impl NeuronEngine {
             if m.c0 > 0 {
                 continue;
             }
+            self.vacate(m.slot);
             self.truncate(m.slot, 0, &mut before)?;
-            // Nobody reads what came of the slot's last prompt any more.
-            self.firsts.retain(|f| f.0 != m.slot);
-            self.dropped[m.slot].clear();
-            for p in &mut self.prefilled {
-                p.tiles.retain(|(_, t)| t.slot as usize != m.slot);
-            }
         }
         let mut rows: Vec<_> = tiles.iter().map(|t| t.0).collect();
         fill_up(&mut rows, p.tiles);
@@ -1083,6 +1132,27 @@ impl NeuronEngine {
             let tiles = rows.into_iter().enumerate().filter(used).collect();
             self.prefilled.push_back(Prefilled { run, tiles });
         }
+        Ok(())
+    }
+
+    /// Drop what is left of `slot`'s last prompt. Nobody reads its tokens any more.
+    fn vacate(&mut self, slot: usize) {
+        self.firsts.retain(|f| f.0 != slot);
+        self.dropped[slot].clear();
+        for p in &mut self.prefilled {
+            p.tiles.retain(|(_, t)| t.slot as usize != slot);
+        }
+    }
+
+    fn queue_load(&mut self, store: Store, place: usize, slot: usize, rows: u32) -> Result<()> {
+        self.verify(slot)?;
+        self.vacate(slot);
+        let run = (self.set).launch_row(store.load, slot as u32, place as u32)?;
+        self.pending.push(run);
+        self.slots[slot] = Slot {
+            sealed: rows / store.block,
+            next: NextId::Unknown,
+        };
         Ok(())
     }
 
@@ -1285,6 +1355,28 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
     }
     fn take_reruns(&mut self) -> u64 {
         std::mem::take(&mut self.reruns)
+    }
+    fn places(&self) -> usize {
+        self.store.map_or(0, |s| s.entries as usize)
+    }
+    fn save(&mut self, slot: usize, place: usize) -> Result<()> {
+        self.alive()?;
+        let Some(store) = self.store else {
+            return rejected("the packet keeps no copies");
+        };
+        // Behind the prefill whose rows it copies: a core runs what is queued in order.
+        let run = (self.set).launch_row(store.save, slot as u32, place as u32);
+        let run = self.latch(run)?;
+        self.pending.push(run);
+        Ok(())
+    }
+    fn restore(&mut self, place: usize, slot: usize, rows: u32) -> Result<()> {
+        self.alive()?;
+        let Some(store) = self.store else {
+            return rejected("the packet keeps no copies");
+        };
+        let queued = self.queue_load(store, place, slot, rows);
+        self.latch(queued)
     }
     fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
         let ends = |p: &Prefilled| p.tiles.iter().any(|(_, t)| ends_prompt(t));

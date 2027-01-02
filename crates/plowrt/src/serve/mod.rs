@@ -37,6 +37,8 @@ pub mod placement;
 pub mod policy;
 #[cfg(feature = "cpu")]
 pub mod portable;
+#[cfg(feature = "cpu")]
+pub mod prefix_store;
 pub mod reasoning;
 pub mod reply_guard;
 pub mod residency_contract;

@@ -51,6 +51,9 @@ pub enum Kind {
     State,
     /// Caches that start from this file.
     StateFrom { file: String },
+    /// Copies of sequences, for [`Role::Save`] and [`Role::Load`]. What is there before the first save does
+    /// not matter.
+    Copies,
     /// Handed from one stage of a program to the next. No run reads what an earlier one left.
     Scratch,
     /// Each slot's next token id. The host writes it when a sequence starts; a decode run updates it.
@@ -76,8 +79,8 @@ pub enum Kind {
 }
 
 /// A row at `position` takes entry `position / every` of `file`, cut into `parts`. The last entry is for
-/// position [`Program::context`]: a decode's row there runs for no sequence, writes nothing and changes no
-/// other row's result.
+/// position [`Program::last`]: a decode's row there, at the context, runs for no sequence, writes nothing
+/// and changes no other row's result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
@@ -178,6 +181,7 @@ impl Kind {
             Kind::Weight { file } | Kind::StateFrom { file } => Some(file),
             Kind::ByPosition(table) => Some(&table.file),
             Kind::State
+            | Kind::Copies
             | Kind::Scratch
             | Kind::NextToken
             | Kind::Sampled
@@ -227,6 +231,15 @@ pub enum Role {
     /// sequence. Runs before the prefill that continues there.
     Truncate {
         block: u32,
+    },
+    /// Copies the whole blocks of a run's slot to one of `entries` places beside the caches. The run's
+    /// position is the number of the place.
+    Save {
+        entries: u32,
+    },
+    /// And back. A prefill goes on behind the last of those blocks.
+    Load {
+        entries: u32,
     },
 }
 
@@ -291,6 +304,14 @@ pub struct Short {
 }
 
 impl Program {
+    /// The last position a row of it can have.
+    pub fn last(&self) -> u32 {
+        match self.role {
+            Role::Save { entries } | Role::Load { entries } => entries.saturating_sub(1),
+            _ => self.context,
+        }
+    }
+
     fn bindings(&self) -> impl Iterator<Item = &Binding> {
         self.stages.iter().flat_map(|s| s.cores.iter().flatten())
     }
@@ -412,6 +433,7 @@ impl NeuronPacket {
         let block = match p.role {
             Role::Decode => 1,
             Role::Prefill { block } | Role::Seal { block } | Role::Truncate { block } => block,
+            Role::Save { entries } | Role::Load { entries } => entries.min(1),
         };
         let rows = match p.role {
             Role::Decode => p.slots,
@@ -519,6 +541,10 @@ impl NeuronPacket {
                     return Err(format!("{} {why}", t.name));
                 }
                 (Kind::NextToken, _) => p.slots,
+                (Kind::Copies, Role::Save { .. } | Role::Load { .. }) => continue,
+                (Kind::Copies, role) => {
+                    return Err(format!("{}: {role:?} uses the copies", t.name))
+                }
                 _ => continue,
             };
             if t.bytes() != Some(u64::from(values) * 4) {
@@ -577,8 +603,8 @@ impl Table {
 
     /// Every read is inside an entry, and the rows of a run write each byte of the tensor once.
     fn check(&self, p: &Program, bytes: u64) -> Result<(), String> {
-        if self.every == 0 || !p.context.is_multiple_of(self.every) {
-            return Err(format!("every {} positions of {}", self.every, p.context));
+        if self.every == 0 || !p.last().is_multiple_of(self.every) {
+            return Err(format!("every {} positions of {}", self.every, p.last()));
         }
         // The end of the last of `bytes`-sized ranges that `(step, count)` loops lay out from `at`.
         let end = |at: u64, loops: [(u64, u64); 3], bytes: u64| {
@@ -623,9 +649,9 @@ impl Table {
         }
     }
 
-    /// Bytes of its file, for caches of `context` positions.
-    pub fn file_bytes(&self, context: u32) -> u64 {
-        (u64::from(context / self.every) + 1) * self.entry
+    /// Bytes of its file, for a program whose rows have positions up to `last`.
+    pub fn file_bytes(&self, last: u32) -> u64 {
+        (u64::from(last / self.every) + 1) * self.entry
     }
 
     /// Write row `row` of a run, which works at `place`, into the tensor's bytes. `None` if the file
@@ -1118,6 +1144,50 @@ mod tests {
         assert!(e.contains("every prefill run has"), "{e}");
         assert!(refused(|p| p.programs[1].role = Role::Decode).contains("does not fit"));
         assert!(refused(|p| p.programs[1].stages[0].cores[2][2].io = Io::In).contains("in place"));
+    }
+
+    #[test]
+    fn a_copy_of_a_slot_is_picked_by_position() {
+        let store = |p: &mut NeuronPacket, entries| {
+            let copies = PlacedTensor {
+                shape: vec![3, 16384],
+                ..tensor("copies", 0, Kind::Copies)
+            };
+            let row = Table {
+                entry: 8,
+                ..rows_of(8, 1)
+            };
+            let at = p.tensors.len() as u32;
+            p.tensors.push(copies);
+            p.tensors.push(PlacedTensor {
+                shape: vec![4],
+                ..tensor("store_row", 0, Kind::ByPosition(row))
+            });
+            let mut save = p.programs[0].clone();
+            save.role = Role::Save { entries };
+            save.stages[0].cores = vec![vec![]; 8];
+            save.stages[0].cores[0] = vec![
+                bind("from_kv", Io::In, 4, 0, 16384),
+                bind("store_row", Io::In, at + 1, 0, 8),
+                bind("kv.must_alias_input", Io::In, at, 0, 3 * 16384),
+                bind("kv", Io::Out, at, 0, 3 * 16384),
+            ];
+            p.programs.push(save);
+        };
+        let mut p = packet();
+        store(&mut p, 3);
+        p.check(&NEURONCORE_V3).unwrap();
+        assert_eq!((p.programs[0].last(), p.programs[1].last()), (4096, 2));
+        let Kind::ByPosition(row) = &p.tensors.last().unwrap().kind else {
+            unreachable!();
+        };
+        assert_eq!(row.file_bytes(p.programs[1].last()), 24);
+        assert!(refused(|p| store(p, 0)).contains("does not fit"));
+        let misused = refused(|p| {
+            store(p, 3);
+            p.programs[1].role = Role::Seal { block: 128 };
+        });
+        assert!(misused.contains("uses the copies"), "{misused}");
     }
 
     #[test]
