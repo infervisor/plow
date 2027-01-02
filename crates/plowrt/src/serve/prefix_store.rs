@@ -17,6 +17,8 @@ const LEAST_SHARED: usize = 1024;
 /// Tokens at the end of a prompt that the next turn may not repeat, whatever its last message is: a chat
 /// template can close it with an empty thought, say, and leave that out of the history.
 const CLOSING: usize = 8;
+/// Later turns that tell what becomes of last messages, and how many of them are enough.
+const TURNS: (usize, usize) = (256, 64);
 /// Prompts that a new one is compared with to find what it shares.
 const SEEN: usize = 256;
 
@@ -104,6 +106,8 @@ struct User {
     started: bool,
     /// Its tokens before its last message, if that is known.
     history: Option<usize>,
+    /// Where the next turn goes on from it.
+    turn: usize,
     hashes: Vec<BlockHash>,
     from: Option<usize>,
     /// Where it parts from an earlier prompt, if an entry should end there.
@@ -115,7 +119,11 @@ pub struct PrefixStore {
     /// Only the engine's thread changes them.
     entries: Arc<Mutex<Vec<Entry>>>,
     users: Vec<User>,
-    seen: VecDeque<Vec<BlockHash>>,
+    /// With the whole blocks of each before its last message, and before its last [`CLOSING`] tokens.
+    seen: VecDeque<(Vec<BlockHash>, [usize; 2])>,
+    /// By later turn, about the prompt before it: whether a copy with its last message was of no use, and
+    /// whether one without it takes a run more.
+    turns: VecDeque<[bool; 2]>,
     clock: u64,
     counts: StoreCounts,
 }
@@ -127,6 +135,7 @@ impl PrefixStore {
             entries: Arc::new(Mutex::new((0..entries).map(|_| Entry::default()).collect())),
             users: (0..slots).map(|_| User::default()).collect(),
             seen: VecDeque::with_capacity(SEEN),
+            turns: VecDeque::with_capacity(TURNS.0),
             clock: 0,
             counts: StoreCounts::default(),
         }
@@ -145,6 +154,13 @@ impl PrefixStore {
         self.users[slot].history = history;
     }
 
+    /// Whether copies end before the last message, and not with it.
+    fn before_last(&self) -> bool {
+        let count = |k: usize| self.turns.iter().filter(|t| t[k]).count();
+        // To find no copy costs about 250 ms of prefill, and a run more 24.
+        self.turns.len() < TURNS.1 || count(0) * 10 > count(1)
+    }
+
     /// The entry that `slot`'s new `prompt` goes on from, and its rows.
     pub fn start(&mut self, slot: usize, prompt: &[u32]) -> Option<(usize, u32)> {
         if std::mem::replace(&mut self.users[slot].started, true) {
@@ -152,7 +168,11 @@ impl PrefixStore {
         }
         self.clock += 1;
         let hashes = hash_blocks(prompt, self.block as u32);
-        let parts = self.remember(&hashes) * self.block;
+        let history = self.users[slot].history;
+        let most = prompt.len().saturating_sub(CLOSING);
+        let ends = [history.map_or(most, |h| h.min(most)), most].map(|n| n / self.block);
+        let parts = self.remember(&hashes, ends) * self.block;
+        let turn = if self.before_last() { ends[0] } else { ends[1] } * self.block;
         let mut entries = self.entries.lock();
         let found = longest(&entries, self.block, &hashes, prompt);
         if let Some((i, _)) = found {
@@ -162,7 +182,8 @@ impl PrefixStore {
         let rows = found.map_or(0, |(_, rows)| rows);
         self.users[slot] = User {
             started: true,
-            history: self.users[slot].history,
+            history,
+            turn,
             hashes,
             from: found.map(|(i, _)| i),
             parts: Some(parts).filter(|p| *p >= rows + LEAST_SHARED && *p < prompt.len()),
@@ -172,7 +193,7 @@ impl PrefixStore {
 
     /// The blocks a prompt shares with an earlier one that goes on differently. A prompt that goes on
     /// where an earlier one ended parts from nothing.
-    fn remember(&mut self, hashes: &[BlockHash]) -> usize {
+    fn remember(&mut self, hashes: &[BlockHash], ends: [usize; 2]) -> usize {
         // The hashes are chained: equal ones have equal beginnings.
         let common = |s: &Vec<BlockHash>| {
             let (mut low, mut high) = (0, s.len().min(hashes.len()));
@@ -185,27 +206,34 @@ impl PrefixStore {
             }
             low
         };
-        let shared = self.seen.iter().map(|s| (common(s), s.len())).enumerate();
+        // A later turn has more history. Another conversation with the same beginning does not.
+        let before = self.seen.iter().map(|(s, e)| (common(s), e));
+        let before = before.filter(|(n, e)| e[0] < ends[0] && *n >= e[0]);
+        if let Some((n, e)) = before.max_by_key(|(n, e)| (*n, *n >= e[1])) {
+            self.turns.truncate(TURNS.0 - 1);
+            self.turns.push_front([n < e[1], e[0] < e[1]]);
+        }
+        let shared = (self.seen.iter().map(|(s, _)| (common(s), s.len()))).enumerate();
         let most = shared.max_by_key(|&(_, (blocks, of))| (blocks, blocks < of));
         let (at, blocks, parts) = most.map_or((0, 0, false), |(i, (n, of))| (i, n, n < of));
-        if blocks > 0 && !parts {
+        // Another conversation does not take the place of this one.
+        let next = |e: [usize; 2]| e[0] < ends[0] || e == ends;
+        if blocks > 0 && !parts && next(self.seen[at].1) {
             self.seen.remove(at);
         } else if self.seen.len() == SEEN {
             self.seen.pop_front();
         }
-        self.seen.push_back(hashes.to_vec());
+        self.seen.push_back((hashes.to_vec(), ends));
         match parts {
             true => blocks,
             false => 0,
         }
     }
 
-    /// The rows of `slot`'s prompt of `len` tokens that are worth a copy: what the next turn will repeat,
-    /// and where it parts from another prompt.
-    fn ends(&self, slot: usize, len: usize) -> impl Iterator<Item = usize> {
-        let history = self.users[slot].history.unwrap_or(len);
-        let turn = len.saturating_sub(CLOSING).min(history) / self.block * self.block;
-        let parts = self.users[slot].parts;
+    /// The rows of `slot`'s prompt that are worth a copy: what the next turn will repeat, and where it parts
+    /// from another prompt.
+    fn ends(&self, slot: usize) -> impl Iterator<Item = usize> {
+        let User { turn, parts, .. } = self.users[slot];
         [Some(turn), parts].into_iter().flatten().filter(|&e| e > 0)
     }
 
@@ -214,7 +242,7 @@ impl PrefixStore {
     /// which a prompt that goes on from the copy still needs, out of the rings.
     pub fn stop(&self, slot: usize, done: u32, len: u32) -> Option<u32> {
         let (done, len) = (done as usize, len as usize);
-        let ends = self.ends(slot, len);
+        let ends = self.ends(slot);
         let next = ends.filter(|&e| e > done && len - e >= self.block).min();
         next.map(|e| e as u32)
     }
@@ -224,7 +252,7 @@ impl PrefixStore {
     pub fn keep(&mut self, slot: usize, prompt: &[u32], done: u32) -> Option<usize> {
         let (done, len) = (done as usize, prompt.len());
         let due = |e: &usize| done == *e || done == len && len - e < self.block;
-        let rows = self.ends(slot, len).filter(due).max()?;
+        let rows = self.ends(slot).filter(due).max()?;
         let user = &self.users[slot];
         let end = *user.hashes.get(rows / self.block - 1)?;
         let shared = user.parts == Some(rows);
@@ -467,6 +495,60 @@ mod tests {
         // It is for one prompt: the next one may come without messages.
         assert_eq!(serve(&mut s, &text(9, 1000)), (0, 1));
         assert_eq!(serve(&mut s, &text(9, 1000)), (896, 0));
+    }
+
+    #[test]
+    fn a_copy_has_the_last_message_where_it_is_hardly_ever_rewritten() {
+        let mut s = store(64);
+        // Turns of four conversations with the same beginning. After every `nth` its last message is rewritten.
+        let talk = |s: &mut PrefixStore, seed: u32, turns: u32, nth: u32| {
+            let mut chats: Vec<_> = (0..4).map(|_| text(seed, 1300)).collect();
+            for turn in 0..turns {
+                for (i, chat) in (0u32..).zip(&mut chats) {
+                    let n = seed + 10 * turn + i + 1;
+                    s.expect(0, Some(chat.len()));
+                    let last = text(n, 150);
+                    serve(s, &[&chat[..], &last].concat());
+                    let same = (4 * turn + i) % nth != nth - 1;
+                    chat.extend(if same { last } else { text(n + 5000, 150) });
+                    chat.extend(text(n + 7000, 20));
+                }
+            }
+            s.before_last()
+        };
+        // New conversations are no later turns: their last messages differ because they are others.
+        assert!(talk(&mut s, 1000, 1, u32::MAX));
+        assert_eq!(s.turns.len(), 0);
+        assert!(talk(&mut s, 2000, 16, u32::MAX), "it has seen too little");
+        assert!(!talk(&mut s, 3000, 2, u32::MAX));
+        assert!(s.turns.iter().all(|t| !t[0]));
+        assert!(talk(&mut s, 4000, 40, 4));
+        assert!(!talk(&mut s, 5000, 70, 20));
+        assert_eq!(s.turns.len(), TURNS.0);
+    }
+
+    #[test]
+    fn a_later_turn_is_compared_with_the_turn_before_it() {
+        let mut s = store(8);
+        let history = text(1, 1300);
+        let ask = |s: &mut PrefixStore, history: &[u32], last: &[u32]| {
+            s.expect(0, Some(history.len()));
+            serve(s, &[history, last].concat());
+        };
+        // The last message of the other conversation goes over the end of a block.
+        ask(&mut s, &history, &text(2, 20));
+        ask(&mut s, &history, &text(2, 20));
+        assert_eq!(s.seen.len(), 1);
+        ask(&mut s, &history, &text(3, 150));
+        ask(
+            &mut s,
+            &[&history[..], &text(2, 20), &text(4, 120)].concat(),
+            &[5],
+        );
+        assert_eq!(s.turns, [[false; 2]]);
+        // None of the turns before it was served here.
+        ask(&mut s, &text(6, 2000), &text(7, 150));
+        assert_eq!(s.turns.len(), 1);
     }
 
     #[test]
