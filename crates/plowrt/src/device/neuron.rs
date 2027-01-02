@@ -12,9 +12,9 @@
 
 use std::ffi::{c_char, c_void, CString};
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use plow_asset::neuron_packet::IN_PLACE;
 
 use crate::{DeviceErrorInfo, Result, RuntimeError};
@@ -78,6 +78,17 @@ macro_rules! nrt_api {
                     .map_err(|e| RuntimeError::Device(format!("resolve {}: {e}", stringify!($name))))?;
                 )+
                 Ok(Api { _lib: lib, $( $name, )+ })
+            }
+
+            /// Every call succeeds and does nothing.
+            #[cfg(test)]
+            fn fake() -> Api {
+                $(
+                    unsafe extern "C" fn $name($(_: $arg),*) $(-> $ret)? {
+                        Default::default()
+                    }
+                )+
+                Api { _lib: libloading::os::unix::Library::this().into(), $( $name, )+ }
             }
         }
     };
@@ -166,6 +177,18 @@ fn check_in_place(inputs: &[(&str, usize)], outputs: &[(&str, usize)]) -> Result
     Ok(())
 }
 
+/// libnrt's state is the process's: an `nrt_close` ends whatever runs, whoever opened it.
+struct Shared {
+    nrt: Weak<Nrt>,
+    open: bool,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    nrt: Weak::new(),
+    open: false,
+});
+static CLOSED: Condvar = Condvar::new();
+
 /// The process's connection to the Neuron runtime. `NEURON_RT_VISIBLE_CORES` picks its cores.
 pub struct Nrt {
     api: Api,
@@ -174,36 +197,57 @@ pub struct Nrt {
 }
 
 impl Nrt {
+    /// The connection that the process has, or a new one.
     pub fn open() -> Result<Arc<Self>> {
-        set_runtime_env()?;
-        let mut last = String::new();
-        for name in SONAMES {
-            // SAFETY: loading runs the library's initializers; libnrt is the vendor's own runtime.
-            match unsafe { libloading::Library::new(name) } {
-                Ok(lib) => return Self::start(Api::resolve(lib)?),
-                Err(e) => last = e.to_string(),
+        Self::shared(|| {
+            set_runtime_env()?;
+            let mut last = String::new();
+            for name in SONAMES {
+                // SAFETY: loading runs the library's initializers; libnrt is the vendor's own runtime.
+                match unsafe { libloading::Library::new(name) } {
+                    Ok(lib) => return Api::resolve(lib),
+                    Err(e) => last = e.to_string(),
+                }
             }
-        }
-        Err(RuntimeError::Device(format!(
-            "no Neuron runtime (libnrt.so.1): {last}"
-        )))
+            Err(RuntimeError::Device(format!(
+                "no Neuron runtime (libnrt.so.1): {last}"
+            )))
+        })
     }
 
-    fn start(api: Api) -> Result<Arc<Self>> {
+    fn shared(api: impl FnOnce() -> Result<Api>) -> Result<Arc<Self>> {
+        let mut shared = SHARED.lock();
+        while shared.open {
+            if let Some(nrt) = shared.nrt.upgrade() {
+                return Ok(nrt);
+            }
+            // Its last user is about to close it.
+            CLOSED.wait(&mut shared);
+        }
+        let nrt = Arc::new(Self::start(api()?)?);
+        *shared = Shared {
+            nrt: Arc::downgrade(&nrt),
+            open: true,
+        };
+        Ok(nrt)
+    }
+
+    fn start(api: Api) -> Result<Self> {
         let version = c"";
         check("nrt_init", unsafe {
             (api.nrt_init)(NRT_FRAMEWORK_TYPE_NO_FW, version.as_ptr(), version.as_ptr())
         })?;
-        // From here on `Drop` owns `nrt_close`.
-        let mut nrt = Nrt {
+        let mut cores = 0;
+        let rc = unsafe { (api.nrt_get_visible_vnc_count)(&mut cores) };
+        if let Err(e) = check("nrt_get_visible_vnc_count", rc) {
+            unsafe { (api.nrt_close)() };
+            return Err(e);
+        }
+        Ok(Nrt {
             api,
-            cores: 0,
+            cores,
             meeting: Mutex::new(()),
-        };
-        check("nrt_get_visible_vnc_count", unsafe {
-            (nrt.api.nrt_get_visible_vnc_count)(&mut nrt.cores)
-        })?;
-        Ok(Arc::new(nrt))
+        })
     }
 
     pub fn cores(&self) -> u32 {
@@ -400,8 +444,11 @@ impl Nrt {
 
 impl Drop for Nrt {
     fn drop(&mut self) {
+        let mut shared = SHARED.lock();
         // SAFETY: tensors, sets and programs hold an `Arc<Nrt>`, so none outlives this call.
-        unsafe { (self.api.nrt_close)() }
+        unsafe { (self.api.nrt_close)() };
+        shared.open = false;
+        CLOSED.notify_all();
     }
 }
 
@@ -643,6 +690,60 @@ mod tests {
             let e = check_in_place(&inputs, outputs).unwrap_err();
             assert!(e.to_string().contains("kv is updated in place"), "{e}");
         }
+    }
+
+    /// A test with a fake libnrt has the process's connection for itself.
+    static FAKE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_process_opens_the_runtime_once_and_its_last_user_closes_it() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static OPENED: AtomicU32 = AtomicU32::new(0);
+        static CLOSES: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn init(_: i32, _: *const c_char, _: *const c_char) -> i32 {
+            assert_eq!(OPENED.fetch_add(1, Relaxed), CLOSES.load(Relaxed));
+            0
+        }
+        unsafe extern "C" fn close() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            CLOSES.fetch_add(1, Relaxed);
+        }
+        let _alone = FAKE.lock();
+        let open = || {
+            Nrt::shared(|| {
+                Ok(Api {
+                    nrt_init: init,
+                    nrt_close: close,
+                    ..Api::fake()
+                })
+            })
+        };
+        let serving = open().unwrap();
+        drop(open().unwrap());
+        assert_eq!((OPENED.load(Relaxed), CLOSES.load(Relaxed)), (1, 0));
+        drop(serving);
+        // A new one waits until the old one is closed.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..20).for_each(|_| drop(open().unwrap())));
+            }
+        });
+        assert_eq!(OPENED.load(Relaxed), CLOSES.load(Relaxed));
+        // One that cannot count its cores is closed, and is not in the way of the next.
+        unsafe extern "C" fn no_count(_: *mut u32) -> i32 {
+            1
+        }
+        let failed = Nrt::shared(|| {
+            Ok(Api {
+                nrt_init: init,
+                nrt_close: close,
+                nrt_get_visible_vnc_count: no_count,
+                ..Api::fake()
+            })
+        });
+        assert!(failed.is_err());
+        drop(open().unwrap());
+        assert_eq!(OPENED.load(Relaxed), CLOSES.load(Relaxed));
     }
 
     #[test]

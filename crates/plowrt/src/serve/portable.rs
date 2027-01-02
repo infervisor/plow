@@ -223,10 +223,10 @@ impl SlotDevice {
             blob: blob.to_path_buf(),
             #[cfg(feature = "neuron")]
             chips: match trainium {
-                true => Some((
-                    crate::device::neuron::Nrt::open()?,
-                    crate::exec::neuron::packet_cores(packet_dir(blob))?,
-                )),
+                true => {
+                    let cores = crate::exec::neuron::packet_cores(packet_dir(blob))?;
+                    Some((crate::device::neuron::Nrt::open()?, cores))
+                }
                 false => None,
             },
         })
@@ -342,6 +342,19 @@ mod tests {
             assert_eq!(ranks(chips, "all"), Ok(1));
             assert!(ranks(chips, "2").is_err());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "neuron")]
+    fn a_packet_is_read_before_the_runtime_opens() {
+        let dir = std::env::temp_dir().join(format!("plow_no_cores_{}", std::process::id()));
+        let blob = dir.join(plow_asset::neuron_packet::BUNDLE_PATH);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        let packet = r#"{"version":4,"target":"trn2","cores":0,"tensors":[],"programs":[]}"#;
+        std::fs::write(&blob, packet).unwrap();
+        let e = SlotDevice::open(&blob).err().unwrap().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(e.contains("0 cores"), "{e}");
     }
 
     #[test]

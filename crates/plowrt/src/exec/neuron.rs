@@ -134,7 +134,10 @@ struct NeuronPrograms {
 
 /// The cores the packet in `dir` runs on.
 pub fn packet_cores(dir: &Path) -> Result<u32> {
-    Ok(read_packet(dir)?.cores)
+    match read_packet(dir)?.cores {
+        0 => device("a packet for 0 cores"),
+        cores => Ok(cores),
+    }
 }
 
 fn read_packet(dir: &Path) -> Result<NeuronPacket> {
