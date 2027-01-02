@@ -481,8 +481,13 @@ penalties, `logit_bias`, `logprobs` and grammars, which need the logits on the h
   prefill programs of about 300,000 gave NaN from their 11th layer on with neuronx-cc 2.29, and were right in
   shorter parts.
 - A row whose values are NaN returns an id of 2^30 or more, because comparing scores with a NaN finds none of
-  them the best and reads as token 0. plowrt refuses a packet whose programs do so while it loads, and fails
-  a step that does. plowc has no chip to run what it emits on, so it cannot check this itself.
+  them the best and reads as token 0. plowrt refuses a packet whose programs do so while it loads. Later it
+  ends the request of that row, and the packet needs a store for it: a slot is clean again once an empty copy
+  is loaded over it. Without a store the engine stops. plowc has no chip to run what it emits on, so it cannot
+  check this itself.
+- NaN in a row of a decode step does not reach the other rows [plow measured]: GpSimd's maximum over the rows, which
+  lists the experts, skips NaN in any place. In a prefill it reaches every prompt of the run, because products
+  with a diagonal multiply it by zero. In tests every prompt that shared a run with the one at fault became NaN.
 - A new op takes a variant in `plow_asset::step_plan::Op`, its arguments in `touches`
   (`devgen::neuron_step::packet`), a method in `neuron_ops.py` with its check in `test_neuron_ops.py`, and a
   method of the same name in `step_program.py`, which owns the loads. Replacing a kernel touches
@@ -501,6 +506,21 @@ longest one it begins with.
   out of the ring, and a prompt that goes on from the copy then computes with a gap. The FP32 gate passes with that fault.
 - Check an emitted packet with `neuron_decode DIR --store` (an example of `plowrt`, one chip, no saved caches needed). It
   compares the bytes of prompts that go on from a copy and of one that was never copied.
+
+**Runs of the prefill.** A run takes up to 4 blocks of 128 positions, of one prompt or several. A packet may have a second
+prefill of 2 blocks, and plowrt takes the narrowest that holds what waits. Both write the same caches, so a prompt may
+go from one to the other.
+
+- Each core has a fixed number of places for (expert, 64 rows). What finds none is left out and counted for its block, and
+  the block is wrong. The prompt then starts over with such a block in a run of its own, on the widest prefill: only
+  there a lone block always has room.
+- **A run cannot be repeated in place.** It overwrites up to 3 blocks of the ring of 9 that its own first blocks need,
+  and a repeat would read later blocks for them without any error. So the prompt starts over, from its first block or a
+  copy.
+- The number of places decides which core of a stack runs what the other has no room for, so it changes the order in
+  which a row's experts are added, and the last bits. A program with other places needs its own FP32 gate.
+- 768 rows a run fit in SBUF and save 8% per token, measured on 4 layers; 1,024 do not fit [plow measured]. The input of the
+  MLP and the experts, 48 KB at 1,024 rows, finds no room beside the two tiles that are made from it.
 
 **Listed experts.** A rung of more than one row lists the distinct experts of the batch on the chip, and the
 two cores of a stack load and run only those, each half of them, from fixed SBUF slots.
@@ -640,6 +660,8 @@ Write these down before code. They are what reviewers and the next agent check.
   modulo 2^32, and NKI's simulator does not. Row 1e7 of 7,744 bytes is 77.4 GB past the start and 130 MB after the
   wrap, so the load is not skipped: it brings foreign rows. Keep an index that is to be skipped behind the
   tensor and, with all that is added to it, below 4 GiB.
+* **A `dma_transpose` with a skipped index hangs the core** [plow measured], in `oob_mode=skip` too. Let an absent
+  entry read row 0 and give it the weight zero.
 * **A skipped plain write can let the copy before it be overwritten** [plow measured]. A copy with a
   `scalar_offset` and `oob_mode=skip` that is skipped at run time raises its semaphore before its own waits
   are over: 46 of 48 in a test program, up to 6 us early. neuronx-cc 2.29 counts on the order of copies to

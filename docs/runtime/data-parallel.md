@@ -84,6 +84,10 @@ are those of the GPU ranks.
   that rank with an error and marks it dead. The other ranks do not notice, and the router and the
   rank's sessions go to them. `/health` stays 200 and says `degraded: DP ranks dead: <model>#<rank>`,
   `plowrt_dp_rank_up` is 0 for that rank and `GET /v1/models/status` has `"dead": true`.
+* **A request whose values become NaN** ends alone, with HTTP 500 and the code `non_finite_output`; its slot is cleaned
+  before the next prompt. Prompts that shared a prefill run with it are computed again. Such requests are in
+  `plowrt_nan_requests_total`. Eight in a row, with none between that ends well, count as a fault of the chip, and so
+  does the first one if the packet has no store for kept prompts.
 * **A dead rank needs a restart of the process**, and so of every rank. libnrt does not run anything
   on the chip again before `nrt_close`. Nothing restarts by itself while a rank lives:
   `--exit-on-engine-death` exits when the last one is dead.
