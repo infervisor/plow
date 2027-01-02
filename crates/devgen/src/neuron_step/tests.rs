@@ -941,6 +941,59 @@ fn a_prefill_changes_nothing_in_the_decode() {
     assert_eq!(bytes, [30 * 128 * 3200 * 2; 4]);
 }
 
+/// An address wraps at 4 GiB, so a row that is not to be copied must not lie too far past the end.
+#[test]
+fn no_address_wraps() {
+    let build = |context, entries, prefill: bool| {
+        let prefill = prefill.then(|| PrefillSpec {
+            tiles: 4,
+            reach: vec![],
+        });
+        let spec = StepSpec {
+            entries,
+            prefill,
+            ..spec(&[1, 32], context)
+        };
+        lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec)
+    };
+    let step = build(16384, 96, true).unwrap();
+    let most = |tensor: &str, skipped: bool| {
+        let of = step
+            .reaches
+            .iter()
+            .filter(|r| r.tensor == tensor && r.skipped == skipped);
+        of.map(|r| r.bytes).max()
+    };
+    assert_eq!(most("kept_global_kv", false), Some(2_013_265_920));
+    assert_eq!(most("global_kv", true), Some(4 * 671_088_640));
+    assert_eq!(
+        most("experts_in_0", true),
+        Some((1280 * 128 + (1 << 18)) * 7744)
+    );
+    // Both core kinds, a decode's and a prefill's rows, and every tensor at least once.
+    for name in [
+        "sliding_kv",
+        "sliding_open",
+        "sliding_v_scale",
+        "global_open",
+        "global_scale",
+        "token",
+    ] {
+        assert!(
+            most(name, true).unwrap() > most(name, false).unwrap(),
+            "{name}"
+        );
+    }
+    let refused = |context, entries, prefill| match build(context, entries, prefill) {
+        Ok(_) => panic!("{context} positions, {entries} entries"),
+        Err(e) => assert!(e.contains("would wrap"), "{e}"),
+    };
+    // At twice the context a decode's seals still do not wrap, but what a prefill does not seal does.
+    build(32768, 0, false).unwrap();
+    refused(32768, 0, true);
+    refused(16384, 224, false);
+}
+
 #[test]
 fn a_prefill_that_is_not_covered_is_refused() {
     for (tiles, reach) in [

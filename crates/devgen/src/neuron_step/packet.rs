@@ -38,6 +38,7 @@ const KEPT: &str = "kept_";
 pub struct NeuronStep {
     pub plans: Vec<StepPlan>,
     pub packet: NeuronPacket,
+    pub reaches: Vec<Reach>,
     cfg: Cfg,
     rungs: Vec<Chip>,
     context: u32,
@@ -721,6 +722,87 @@ impl Builder<'_> {
     }
 }
 
+/// How far from its start a tensor is addressed where a table or a register moves the address.
+#[derive(Clone, Debug)]
+pub struct Reach {
+    pub tensor: String,
+    pub bytes: u64,
+    /// For a row that is not copied: it lies past the end of the tensor.
+    pub skipped: bool,
+}
+
+/// An address counts up to here, then it wraps (docs/bringup/isa/trn2.md, section 8).
+const ADDRESSES: u64 = 1 << 32;
+
+/// The rows that tell a copy of a tensor to do nothing, as the tables hold them.
+fn skipped(chip: &Chip, run: Option<&Run>) -> Vec<(&'static str, u64)> {
+    let idle = tables::cache_row(chip, 0, 0, None);
+    let other_core = tables::seal_row(chip, chip.cores_per_half - 1, 0, 0);
+    let mut rows = vec![
+        ("sliding_open", idle[0]),
+        ("sliding_kv", idle[1]),
+        ("sliding_v_scale", idle[2]),
+        ("global_open", idle[3]),
+        ("token", idle[5]),
+        ("global_kv", other_core[5]),
+        ("global_scale", other_core[6]),
+        // A slot without an expert. To its row of down adds the place of one that the expert does not have.
+        ("experts_in", tables::PAST),
+        ("experts_out", tables::PAST),
+        ("experts_out", 2 * tables::PAST),
+    ];
+    if let Some(run) = run {
+        let unused = run.index_entry(0, 0);
+        rows.extend([
+            ("sliding_kv", unused[1]),
+            ("sliding_open", unused[2]),
+            ("sliding_k_scale", unused[4].min(unused[5])),
+            ("global_open", unused[7]),
+            ("global_kv", unused[8]),
+            ("global_scale", unused[8]),
+            ("token", unused[10]),
+        ]);
+    }
+    rows.into_iter().map(|(n, row)| (n, row.into())).collect()
+}
+
+/// A copy that is done stays inside its tensor. To a row that is to be skipped the program adds where the layer and
+/// the partition start, which is less than the tensor. An error if an address could wrap, or if such a row were one
+/// of the tensor's.
+fn reaches(tensors: &[PlacedTensor], skipped: &[(&str, u64)]) -> Result<Vec<Reach>, String> {
+    let mut seen = BTreeSet::new();
+    let mut out = vec![];
+    for t in tensors {
+        // `token.r32.c0`, `experts_in_0.s0`.
+        let name = t.name.split('.').next().unwrap_or_default();
+        let bytes = t.bytes().ok_or("a tensor without a size")?;
+        if !seen.insert((name, bytes)) {
+            continue;
+        }
+        let reach = |bytes, skipped| Reach {
+            tensor: name.into(),
+            bytes,
+            skipped,
+        };
+        out.push(reach(bytes, false));
+        let of_all = name.trim_end_matches(|c: char| c == '_' || c.is_ascii_digit());
+        let row = bytes_of(t.dtype) * t.shape.last().copied().unwrap_or(1);
+        for (_, at) in skipped.iter().filter(|(n, _)| *n == of_all) {
+            if at * row < bytes {
+                return Err(format!("{name}: row {at} is to be skipped but exists"));
+            }
+            out.push(reach(at * row + bytes, true));
+        }
+    }
+    match out.iter().find(|r| r.bytes > ADDRESSES) {
+        Some(r) => Err(format!(
+            "{}: an address {} bytes past its start would wrap at 4 GiB",
+            r.tensor, r.bytes
+        )),
+        None => Ok(out),
+    }
+}
+
 fn unfused(ops: impl IntoIterator<Item = Op>) -> Vec<Vec<StepOp>> {
     let op = |op| StepOp {
         layer: None,
@@ -881,9 +963,11 @@ impl NeuronStep {
             tensors,
         };
         packet.check(isa)?;
+        let reaches = reaches(&packet.tensors, &skipped(&rungs[0], run.as_ref()))?;
         let step = NeuronStep {
             plans,
             packet,
+            reaches,
             cfg,
             rungs,
             context,

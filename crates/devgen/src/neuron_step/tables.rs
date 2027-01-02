@@ -12,6 +12,8 @@ const P: usize = BLOCK as usize;
 pub(super) const MASKED: f32 = -1e9;
 /// The same for a block of a global layer, where the score is also multiplied.
 pub(super) const MASKED_BLOCK: f32 = -200.0;
+/// A row behind those of any expert tensor, so it is not loaded. Exact in FP32.
+pub(super) const PAST: u32 = 1 << 18;
 
 /// Columns of `position` in the program: cos and sin of sliding and of global layers per row, each row's
 /// ring mask, which of its ring blocks is open, the open block's mask of this core's open rows, and one for
@@ -414,8 +416,6 @@ fn slot_order(slots: ExpertSlots) -> Vec<u32> {
 /// chosen experts of each slot's; then for each row of a pair's load of gate and up, and of down, `[128,
 /// pairs, 2]` and `[128, pairs, 3]`, the rank of its slot's; then the same rows' places in their expert.
 pub(super) fn expert_places(chip: &Chip, core: u32, slots: ExpertSlots) -> Vec<f32> {
-    /// Past the end of every tensor, so the row is not loaded. Exact in FP32.
-    const NOWHERE: f32 = 1e7;
     let order = slot_order(slots);
     let (cores, rest) = (chip.cores_per_stack, chip.shape.expert_hidden - BLOCK);
     let rank = |slot: u32| (order[slot as usize] * cores + core % cores) as f32;
@@ -436,7 +436,7 @@ pub(super) fn expert_places(chip: &Chip, core: u32, slots: ExpertSlots) -> Vec<f
             out.extend((0..2).map(|c| (gate_up(c) / 2) as f32));
         }
         for _ in 0..pairs {
-            out.extend((0..3).map(|c| down(c).1.map_or(NOWHERE, |r| r as f32)));
+            out.extend((0..3).map(|c| down(c).1.map_or(PAST as f32, |r| r as f32)));
         }
     }
     out

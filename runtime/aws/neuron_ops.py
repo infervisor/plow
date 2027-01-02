@@ -23,6 +23,9 @@ P = 128
 FP8_MAX = 240.0
 # FP32 columns of a PSUM bank. A matmul result must not cross banks.
 BANK = 512
+# A row behind those of any expert tensor, `PAST` of `devgen::neuron_step::tables`. An address wraps at 4 GiB, so a
+# much larger number would name a row of the tensor again.
+PAST = 2 ** 18
 # What a score is replaced by once it is taken.
 LOWEST = -3e38
 # Up to this many columns it is faster to gather every core's tile and add them here than to all-reduce.
@@ -726,7 +729,7 @@ class Ops:
             # A slot with no expert points past the end, and its rows are not loaded.
             skipped, first_row, index = (sbuf(P, pairs, n) for _ in range(3))
             nisa.tensor_scalar(dst=skipped, data=ranks, op0=nl.greater_equal, operand0=needed, op1=nl.multiply,
-                               operand1=1e7)
+                               operand1=float(PAST))
             binary(skipped, offsets, nl.add, dst=skipped)
             nisa.tensor_scalar(dst=first_row, data=view(expert, (1, pairs), (pairs, n)), op0=nl.multiply,
                                operand0=float(rows_each))

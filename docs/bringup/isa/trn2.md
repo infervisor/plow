@@ -635,6 +635,10 @@ Write these down before code. They are what reviewers and the next agent check.
   - No cure: spare bytes that no load fills, read at the end of the program (holds in short programs, fails in
     longer ones), and `disable_address_rotation()`. One tile for all buffers gives right results but runs 3.5
     times slower, because every load then blocks all of them.
+* **An index can wrap into the tensor again** [plow measured]. The chip counts the address of a row in bytes
+  modulo 2^32, and NKI's simulator does not. Row 1e7 of 7,744 bytes is 77.4 GB past the start and 130 MB after the
+  wrap, so the load is not skipped: it brings foreign rows. Keep an index that is to be skipped behind the
+  tensor and, with all that is added to it, below 4 GiB.
 * **A skipped plain write can let the copy before it be overwritten** [plow measured]. A copy with a
   `scalar_offset` and `oob_mode=skip` that is skipped at run time raises its semaphore before its own waits
   are over: 46 of 48 in a test program, up to 6 us early. neuronx-cc 2.29 counts on the order of copies to

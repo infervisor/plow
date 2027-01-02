@@ -71,6 +71,14 @@ pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
         tracing::info!(role = ?p.role, rows = p.rows, slots = p.slots, executables = p.stages.len());
     }
     tracing::info!(bytes = ?step.stack_bytes(), "HBM per stack");
+    for r in step.reaches.iter().filter(|r| r.bytes > 1 << 31) {
+        tracing::info!(
+            tensor = r.tensor,
+            bytes = r.bytes,
+            skipped = r.skipped,
+            "address above 2 of 4 GiB"
+        );
+    }
     std::fs::create_dir_all(&r.out)?;
     let out = r.out.canonicalize()?;
     step.write(r.checkpoint, &out)?;

@@ -348,7 +348,7 @@ class Ops(unittest.TestCase):
             at, column = divmod(i, 3)
             if column < 2:
                 return column, at
-            return at // 64, P + at % 64 if at % 64 < rest else 1e7
+            return at // 64, P + at % 64 if at % 64 < rest else ops.PAST
 
         ids, tiles = np.arange(experts)[:, None], np.arange(P)[None]
         column = np.arange(3 * P).reshape(3, 1, P)
