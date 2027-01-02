@@ -553,7 +553,7 @@ two cores of a stack load and run only those, each half of them, from fixed SBUF
   in 22% of the steps at 32 rows, that cost the whole gain. So plowrt runs a step that fills a block on the
   exact program.
 - A slot that stays empty still costs its products. Spread between full ones, empty slots give the next load
-  time: 8 rows take 0.25 ms less so than with the empty ones last.
+  time: 8 rows take 0.25 ms less so than with the empty ones last, and 4 rows 0.14 ms.
 - The order of a sum depends on the whole batch, so a prompt's tokens can change with its neighbours, in
   near ties.
 - Choose slots from prompts of many languages and topics. 64 prompts of one kind never needed more than 99
@@ -582,6 +582,10 @@ The prompts are the same short ones at both contexts: a global layer reads every
 plowrt, one step ahead and with the seals, 1, 8, 16 and 32 rows take 3.25, 8.89, 11.30 and 15.75 ms at 2048
 positions, and 3.38, 8.97, 12.55 and 18.89 ms at 16384. Two NEFFs cost about 0.6 ms more than one: a 32-row
 step of 295,000 instructions took 13.8 ms whole and 14.4 ms in two parts.
+
+A rung of 4 rows has 16 slots per core and 104,218 instructions at 16384 positions. There it takes 6.38 ms with
+four live rows, 6.10 with three and 5.84 with two [plow measured]. With 8 slots, enough for two live rows only,
+two take 5.26 ms. That was not worth a program that loses experts unseen if it ever gets a third row.
 
 `--neuron-keep-hidden` adds one op that stores each row's final hidden state, normed, in the scratch tensors
 `final.r<rows>.c<core>`, BF16 `[feature % 128, feature / 128, row]`. Score a packet's logits from it. The

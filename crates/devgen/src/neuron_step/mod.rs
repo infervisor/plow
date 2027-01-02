@@ -88,6 +88,7 @@ impl ExpertSlots {
     fn of(chip: &Chip) -> Vec<ExpertSlots> {
         let most = chip.most_listed();
         let (usual, limited) = match chip.rows {
+            4 => (8, most),
             8 => (28, most),
             16 => (40, 46),
             32 => (54, 58),
