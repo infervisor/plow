@@ -1635,8 +1635,9 @@ fn spawn_scoped(
     let dispatcher_name = format!("plow-mux-{slug}");
     let dp_cpus = state
         .dp_rank(&slug)
-        .map(|(set, r)| set.ranks[r].cpus.clone())
-        .filter(|cpus| !cpus.is_empty() && crate::config::RuntimeConfig::get().dp_numa_pin);
+        .filter(|_| crate::config::RuntimeConfig::get().dp_numa_pin)
+        .map_or_else(Vec::new, |(set, r)| set.ranks[r].cpus.clone());
+    let engine_cpus = dp_cpus.clone();
     let downstream = state.downstream(&slug);
 
     let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1717,8 +1718,10 @@ fn spawn_scoped(
         // on ONE persistent OS thread (CUDA context bound once, no
         // blocking-pool dispatch). CPU-reference models keep spawn_blocking.
         // An inline dispatcher already is that thread.
-        let engine_thread = (has_gpu && !inline_tick)
-            .then(|| crate::exec::engine_thread::EngineThread::spawn(format!("plow-eng-{slug}")));
+        let engine_thread = (has_gpu && !inline_tick).then(|| {
+            let name = format!("plow-eng-{slug}");
+            crate::exec::engine_thread::EngineThread::spawn_on(name, engine_cpus)
+        });
         let token_group = bundle.decode_token_group();
         #[cfg(feature = "cuda")]
         let (mut kv_refreshed, mut kv_pressure_seen) = (Instant::now(), (0u64, 0u64));
@@ -2744,14 +2747,7 @@ fn spawn_scoped(
             .name(dispatcher_name)
             .spawn(move || {
                 crate::exec::engine_thread::pin_serving();
-                #[cfg(any(feature = "hsa", feature = "cuda"))]
-                if let Some(cpus) = dp_cpus {
-                    if let Err(e) = crate::exec::engine_affinity::pin_current_thread(&cpus) {
-                        tracing::warn!(error = %e, "dp: pinning the rank's dispatcher failed; left unpinned");
-                    }
-                }
-                #[cfg(not(any(feature = "hsa", feature = "cuda")))]
-                let _ = dp_cpus;
+                crate::exec::engine_thread::pin_rank(&dp_cpus);
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

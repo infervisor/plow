@@ -367,7 +367,7 @@ fn main() -> Result<()> {
     let mirrored = Arc::new(Image::read(mirrored.clone())?);
     let nrt = Nrt::open()?;
     let clock = Instant::now();
-    let engine = NeuronEngine::load(&nrt, packet)?;
+    let engine = NeuronEngine::load(&nrt, 0, packet)?;
     let load_s = clock.elapsed().as_secs_f64();
     let recorder = Arc::new(Mutex::new(Recorder {
         engine,

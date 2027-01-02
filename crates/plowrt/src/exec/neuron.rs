@@ -130,26 +130,31 @@ struct NeuronPrograms {
     launches: u64,
 }
 
+/// The cores the packet in `dir` runs on.
+pub fn packet_cores(dir: &Path) -> Result<u32> {
+    Ok(read_packet(dir)?.cores)
+}
+
+fn read_packet(dir: &Path) -> Result<NeuronPacket> {
+    let path = dir.join("packet.json");
+    let text = std::fs::read(&path).map_err(|source| RuntimeError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    serde_json::from_slice(&text).map_err(|source| RuntimeError::Json { path, source })
+}
+
 impl NeuronPrograms {
-    fn load(nrt: &Arc<Nrt>, dir: &Path) -> Result<Self> {
-        let path = dir.join("packet.json");
-        let text = std::fs::read(&path).map_err(|source| RuntimeError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let packet: NeuronPacket =
-            serde_json::from_slice(&text).map_err(|source| RuntimeError::Json {
-                path: path.clone(),
-                source,
-            })?;
+    fn load(nrt: &Arc<Nrt>, first: u32, dir: &Path) -> Result<Self> {
+        let packet = read_packet(dir)?;
         let isa = hwspec::IsaLevel::from_arch_flag(&packet.target).and_then(|l| l.neuron());
         let Some(isa) = isa else {
             return device(format!("{}: not a NeuronCore", packet.target));
         };
         packet.check(isa).map_err(RuntimeError::Device)?;
-        if nrt.cores() < packet.cores {
+        if nrt.cores() < first + packet.cores {
             return device(format!(
-                "the packet runs on {} cores, {} are visible",
+                "the packet runs on {} cores from core {first} on, {} are visible",
                 packet.cores,
                 nrt.cores()
             ));
@@ -163,10 +168,20 @@ impl NeuronPrograms {
         }
         let mut memory = Vec::with_capacity(packet.tensors.len());
         for (t, copies) in packet.tensors.iter().zip(copies) {
-            let copy = |_| nrt.alloc(t.home, &t.name, bytes(t)).map(Arc::new);
+            let copy = |_| nrt.alloc(first + t.home, &t.name, bytes(t)).map(Arc::new);
             memory.push((0..copies).map(copy).collect::<Result<Vec<_>>>()?);
         }
         let initial = upload(dir, &packet, &memory)?;
+        if packet
+            .programs
+            .iter()
+            .any(|p| p.stages.iter().any(|s| s.collective))
+        {
+            let _alone = nrt.meeting();
+            on_every_core(packet.cores, |core| {
+                nrt.meet(first + core, core, packet.cores)
+            })?;
+        }
         let mut files = HashMap::new();
         let mut slices = HashMap::new();
         let mut programs = Vec::with_capacity(packet.programs.len());
@@ -177,8 +192,8 @@ impl NeuronPrograms {
                     let neff = map(dir.join(neff))?;
                     on_every_core(packet.cores, |core| {
                         let program = match stage.collective {
-                            true => nrt.load_ranked(core, core, packet.cores, &neff),
-                            false => nrt.load(core, &neff),
+                            true => nrt.load_ranked(first + core, core, packet.cores, &neff),
+                            false => nrt.load(first + core, &neff),
                         };
                         program.map(Arc::new)
                     })
@@ -777,8 +792,9 @@ pub struct NeuronEngine {
 }
 
 impl NeuronEngine {
-    pub fn load(nrt: &Arc<Nrt>, dir: &Path) -> Result<Self> {
-        let set = NeuronPrograms::load(nrt, dir)?;
+    /// On the chip whose cores start at logical core `first`.
+    pub fn load(nrt: &Arc<Nrt>, first: u32, dir: &Path) -> Result<Self> {
+        let set = NeuronPrograms::load(nrt, first, dir)?;
         let decodes = || {
             let all = set.programs.iter().enumerate();
             all.filter(|(_, p)| p.role == Role::Decode)
@@ -841,7 +857,7 @@ impl NeuronEngine {
             failed: None,
             set,
         };
-        tracing::info!(packet = %dir.display(), context = engine.context(), slots, "trainium engine ready");
+        tracing::info!(packet = %dir.display(), core = first, context = engine.context(), slots, "trainium engine ready");
         Ok(engine)
     }
 

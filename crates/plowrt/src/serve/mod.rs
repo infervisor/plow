@@ -2010,7 +2010,7 @@ fn dp_metrics(out: &mut String, router: &dp::DpRouter, state: &AppState) {
                 out,
                 "plowrt_dp_rank_up{{model_name=\"{m}\",engine=\"{}\"}} {}",
                 r.rank,
-                u8::from(r.is_up() && state.residency(&r.key).admits())
+                u8::from(r.cand().up && state.residency(&r.key).admits())
             );
         }
     }
@@ -2918,6 +2918,13 @@ mod health_tests {
         );
         // A degraded DP set still serves: no exit for it.
         assert!(super::dead_engines(&state).0.is_empty());
+        set.ranks.iter().for_each(|r| r.set_up(true));
+        let mut metrics = String::new();
+        super::dp_metrics(&mut metrics, state.dp().unwrap(), &state);
+        for (rank, up) in [(0, 0), (1, 1)] {
+            let line = format!("plowrt_dp_rank_up{{model_name=\"g\",engine=\"{rank}\"}} {up}\n");
+            assert!(metrics.contains(&line), "{metrics}");
+        }
         set.ranks[1]
             .metrics
             .engine_dead

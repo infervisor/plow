@@ -14,6 +14,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::ptr::null_mut;
 use std::sync::Arc;
 
+use parking_lot::{Mutex, MutexGuard};
 use plow_asset::neuron_packet::IN_PLACE;
 
 use crate::{DeviceErrorInfo, Result, RuntimeError};
@@ -49,6 +50,12 @@ fn status_name(rc: i32) -> &'static str {
         1004 => "NRT_EXEC_COMPLETED_WITH_ERR",
         1005 => "NRT_EXEC_NC_BUSY",
         1006 => "NRT_EXEC_OOB",
+        1200 => "NRT_EXEC_HW_ERR_COLLECTIVES",
+        1201 => "NRT_EXEC_HW_ERR_HBM_UE",
+        1202 => "NRT_EXEC_HW_ERR_NC_UE",
+        1203 => "NRT_EXEC_HW_ERR_DMA_ABORT",
+        1204 => "NRT_EXEC_SW_NQ_OVERFLOW",
+        1205 => "NRT_EXEC_HW_ERR_REPAIRABLE_HBM_UE",
         _ => "NRT_STATUS_UNKNOWN",
     }
 }
@@ -80,6 +87,8 @@ nrt_api! {
     nrt_init: fn(i32, *const c_char, *const c_char) -> i32;
     nrt_close: fn();
     nrt_get_visible_vnc_count: fn(*mut u32) -> i32;
+    nrt_get_total_vnc_count: fn(*mut u32) -> i32;
+    nrt_build_global_comm: fn(i32, u32, u32) -> i32;
     nrt_load: fn(*const c_void, usize, i32, i32, *mut *mut c_void) -> i32;
     nrt_load_collectives: fn(*const c_void, usize, i32, i32, u32, u32, *mut *mut c_void) -> i32;
     nrt_unload: fn(*mut c_void) -> i32;
@@ -95,6 +104,8 @@ nrt_api! {
     nrt_tensor_memset: fn(*mut c_void, u64, i32, usize) -> i32;
     nrt_tensor_read: fn(*const c_void, *mut c_void, usize, usize) -> i32;
     nrt_tensor_write: fn(*mut c_void, *const c_void, usize, usize) -> i32;
+    nec_get_device_count: fn(*mut i32, u32) -> i32;
+    nec_get_device_pci_bdf: fn(i32, *mut u32, *mut u32, *mut u8, *mut u8) -> i32;
     nrta_tensor_read: fn(*mut c_void, *mut c_void, u64, u64, i32, i32, *mut i32, *mut u64) -> i32;
 }
 
@@ -134,6 +145,11 @@ pub fn set_runtime_env() -> Result<()> {
     Ok(())
 }
 
+/// The first core of a `NEURON_RT_VISIBLE_CORES`, which libnrt only takes as one run of cores.
+fn first_visible(cores: &str) -> Option<u32> {
+    cores.split([',', '-']).next()?.trim().parse().ok()
+}
+
 /// An input named `<x>.must_alias_input` and the output `x` are one tensor the program updates in
 /// place. libnrt accepts two different ones and then writes only the output.
 fn check_in_place(inputs: &[(&str, usize)], outputs: &[(&str, usize)]) -> Result<()> {
@@ -154,6 +170,7 @@ fn check_in_place(inputs: &[(&str, usize)], outputs: &[(&str, usize)]) -> Result
 pub struct Nrt {
     api: Api,
     cores: u32,
+    meeting: Mutex<()>,
 }
 
 impl Nrt {
@@ -178,7 +195,11 @@ impl Nrt {
             (api.nrt_init)(NRT_FRAMEWORK_TYPE_NO_FW, version.as_ptr(), version.as_ptr())
         })?;
         // From here on `Drop` owns `nrt_close`.
-        let mut nrt = Nrt { api, cores: 0 };
+        let mut nrt = Nrt {
+            api,
+            cores: 0,
+            meeting: Mutex::new(()),
+        };
         check("nrt_get_visible_vnc_count", unsafe {
             (nrt.api.nrt_get_visible_vnc_count)(&mut nrt.cores)
         })?;
@@ -187,6 +208,44 @@ impl Nrt {
 
     pub fn cores(&self) -> u32 {
         self.cores
+    }
+
+    /// The CPUs on the socket of logical core `core`'s chip. None if the host does not say.
+    pub fn socket_cpus(&self, core: u32) -> Vec<usize> {
+        let socket = || {
+            let (mut total, mut chips) = (0, [0; 64]);
+            // SAFETY: both fill in what they are given, at most `chips.len()` entries.
+            let (rc, count) = unsafe {
+                let rc = (self.api.nrt_get_total_vnc_count)(&mut total);
+                let len = chips.len() as u32;
+                (rc, (self.api.nec_get_device_count)(chips.as_mut_ptr(), len))
+            };
+            check("nrt_get_total_vnc_count", rc).ok()?;
+            let per_chip = total.checked_div(u32::try_from(count).ok()?)?;
+            let env = |key| std::env::var(key).ok();
+            let first = match env("NEURON_RT_VISIBLE_CORES") {
+                Some(cores) => first_visible(&cores)?,
+                // libnrt then takes any that are free.
+                None if env("NEURON_RT_NUM_CORES").is_some() => return None,
+                None => 0,
+            };
+            let chip = (first + core).checked_div(per_chip)?;
+            let (mut domain, mut bus, mut slot, mut function) = (0, 0, 0, 0);
+            // SAFETY: live out-parameters.
+            let rc = unsafe {
+                (self.api.nec_get_device_pci_bdf)(
+                    chip as i32,
+                    &mut domain,
+                    &mut bus,
+                    &mut slot,
+                    &mut function,
+                )
+            };
+            check("nec_get_device_pci_bdf", rc).ok()?;
+            let bdf = format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}");
+            crate::exec::engine_affinity::socket_cpus_of_pci(std::path::Path::new("/sys"), &bdf)
+        };
+        socket().map_or_else(Vec::new, |(_, _, cpus)| cpus)
     }
 
     /// Allocate device memory in the HBM stack of logical core `core`.
@@ -235,6 +294,20 @@ impl Nrt {
             bytes,
             core: tensor.core,
             _whole: Some(tensor.clone()),
+        })
+    }
+
+    /// Hold this while the cores of one group [`Self::meet`]. The process has one address for it
+    /// (`NEURON_RT_ROOT_COMM_ID`): two groups at once take each other's cores and wait for ever.
+    pub fn meeting(&self) -> MutexGuard<'_, ()> {
+        self.meeting.lock()
+    }
+
+    /// Connect logical core `core`, as `rank` of `world`, with the others it runs programs with. Waits for
+    /// them, so each needs its own thread. Without it, the group's first launch would do this.
+    pub fn meet(&self, core: u32, rank: u32, world: u32) -> Result<()> {
+        check("nrt_build_global_comm", unsafe {
+            (self.api.nrt_build_global_comm)(core as i32, rank, world)
         })
     }
 
@@ -569,6 +642,18 @@ mod tests {
         for outputs in [&[("kv", 3)][..], &[("out", 2)], &[]] {
             let e = check_in_place(&inputs, outputs).unwrap_err();
             assert!(e.to_string().contains("kv is updated in place"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_process_knows_its_first_core() {
+        for (visible, first) in [
+            ("32,33,34", Some(32)),
+            ("32-47", Some(32)),
+            ("40", Some(40)),
+            ("all", None),
+        ] {
+            assert_eq!(first_visible(visible), first, "{visible}");
         }
     }
 

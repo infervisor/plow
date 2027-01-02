@@ -76,7 +76,7 @@ pub mod ctx_bound;
 /// that lets `gpu` stop being CUDA-only. Not gated on a vendor feature: it is
 /// the definition both backends implement.
 pub mod device_api;
-#[cfg(any(feature = "hsa", feature = "cuda"))]
+#[cfg(any(feature = "hsa", feature = "cuda", feature = "neuron"))]
 pub mod engine_affinity;
 pub mod engine_thread;
 #[cfg(feature = "cuda")]

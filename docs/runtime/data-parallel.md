@@ -65,3 +65,25 @@ plowrt serve --model gemma-4-26b --dp 4 --start-unloaded --control-bind 10.0.0.5
 curl -H "Authorization: Bearer $KEY" -d '{"model":"gemma-4-26b","device":0}' http://10.0.0.5:9100/v1/models/load
 curl -H "Authorization: Bearer $KEY" -d '{"model":"gemma-4-31b","device":3}' http://10.0.0.5:9100/v1/models/load
 ```
+
+---
+
+## 5. Trainium
+
+One rank per chip, one process, one address: `NEURON_RT_VISIBLE_CORES=0-31 plowrt serve --dp 4
+--assets <bundle>`. Rank `r` runs on the `r`-th visible chip; `--dp all` takes every visible one. More
+ranks than visible chips are refused. Sessions, routing, metrics and status are those of the GPU ranks.
+
+* **Neighbouring chips only:** libnrt takes one run of cores per process. Ranks on both sides of a
+  broken chip need two processes.
+* **Engine threads** run on the CPU socket of their chip (`PLOW_DP_NUMA_PIN`). Not with
+  `NEURON_RT_NUM_CORES`, where libnrt picks the chips.
+* **A fault on one chip** (out of bounds, a hang past `NEURON_RT_EXEC_TIMEOUT`) ends the requests on
+  that rank with an error and marks it dead. The other ranks do not notice, and the router and the
+  rank's sessions go to them. `/health` stays 200 and says `degraded: DP ranks dead: <model>#<rank>`,
+  `plowrt_dp_rank_up` is 0 for that rank and `GET /v1/models/status` has `"dead": true`.
+* **A dead rank needs a restart of the process**, and so of every rank. libnrt does not run anything
+  on the chip again before `nrt_close`. Nothing restarts by itself while a rank lives:
+  `--exit-on-engine-death` exits when the last one is dead.
+* **A panic or a crash** ends every rank: the release profile aborts.
+* Ranks are loaded at startup and stay loaded: no `--start-unloaded`, no load or unload of a rank.
