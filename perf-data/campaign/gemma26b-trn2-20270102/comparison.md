@@ -258,9 +258,13 @@ as better.
 out of bounds reports that it is done at once, even while the copy before it still runs (indexed copies do not: none of about 9,000
 traced). The compiler lets later work wait only for the last copy, so a buffer can be reused before it has reached the cache: wrong
 cache bytes, no error. It happened in one experimental build, and a trace shows it. Both prefills here gave equal bytes in 60 repeats and
-from caches full of NaN, and nothing was overwritten early in their traces. q6a has no cache write that could lose by less than 5.6 us;
-the new expert block before it has one at 0.6 us, in layers 10 to 20, and is dropped. The next build writes the caches with indexed
-copies, which do not depend on timing. The times below stand.
+from caches full of NaN, and nothing was overwritten early in their traces. In neither is a cache write that the
+checker cannot place closer than about 5 us to the reuse of its source. The next build writes the caches with indexed copies, which do
+not depend on timing. The times below stand.
+
+Of the two, only q6a goes on. In a test that moves the cut of a 4,231-token prompt, the new expert block before it gave another word than
+FP32 in 8 of 16 tries, each time with the cut moved by two blocks; FP32 has that word 1.26 nats behind. q6a was right in all 16. The
+cause is not known.
 
 | | new expert block | q6a |
 |---|---|---|
