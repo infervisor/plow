@@ -70,9 +70,11 @@ curl -H "Authorization: Bearer $KEY" -d '{"model":"gemma-4-31b","device":3}' htt
 
 ## 5. Trainium
 
-One rank per chip, one process, one address: `NEURON_LOGICAL_NC_CONFIG=1 NEURON_RT_VISIBLE_CORES=0-31
-plowrt serve --dp 4 --assets <bundle>` (1: eight cores per chip, as the programs are built; a lease sets both). Rank `r` runs on the `r`-th visible chip; `--dp all` takes every visible one. More
-ranks than visible chips are refused. Sessions, routing, metrics and status are those of the GPU ranks.
+One rank per chip, one process, one address: `NEURON_LOGICAL_NC_CONFIG=1
+NEURON_RT_VISIBLE_CORES=0-31 plowrt serve --dp 4 --assets <bundle>` (1: eight cores per chip, as the
+programs are built; a lease sets both). Rank `r` runs on the `r`-th visible chip; `--dp all` takes
+every visible one. More ranks than visible chips are refused. Sessions, routing, metrics and status
+are those of the GPU ranks.
 
 * **Neighbouring chips only:** libnrt takes one run of cores per process. Ranks on both sides of a
   broken chip need two processes.
