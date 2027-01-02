@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use devgen::neuron_step::{lower, NeuronStep, StepSpec};
+use devgen::neuron_step::{lower, NeuronStep, PrefillSpec, StepSpec};
 use hwspec::{IsaLevel, Vendor};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -15,6 +15,8 @@ pub struct Request<'a> {
     pub context: u32,
     pub keep_hidden: bool,
     pub entries: u32,
+    /// Blocks of 128 positions per run of a prefill, and the positions that its faster forms read.
+    pub prefill: Option<(u32, &'a [u32])>,
     /// `PLOW_EMIT_REWRITE`.
     pub rewrite: bool,
     /// The Neuron SDK's Python for `devblob+cubin`.
@@ -42,6 +44,9 @@ pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
     if !r.rewrite {
         return Err("PLOW_EMIT_REWRITE=0: the Trainium emitter has no hand fusions".into());
     }
+    if r.prefill.is_some() && r.neuron_python.is_some() {
+        return Err("the prefill's ops have no kernels yet: emit devblob without +cubin".into());
+    }
     let text = std::fs::read_to_string(r.checkpoint.join("config.json"))?;
     let sites = rewrite::fused_sites_for_config(&text)?;
     let spec = StepSpec {
@@ -53,7 +58,10 @@ pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
         context: r.context,
         keep_hidden: r.keep_hidden,
         entries: r.entries,
-        prefill: None,
+        prefill: r.prefill.map(|(tiles, reach)| PrefillSpec {
+            tiles,
+            reach: reach.into(),
+        }),
     };
     let step = lower(level, &serde_json::from_str(&text)?, &sites, &spec)?;
     for (node, n) in count_sites(&step) {
@@ -113,6 +121,7 @@ mod tests {
             context: 2048,
             keep_hidden: false,
             entries: 0,
+            prefill: None,
             rewrite: false,
             neuron_python: None,
         };
