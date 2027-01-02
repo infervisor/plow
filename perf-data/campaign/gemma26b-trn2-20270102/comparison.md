@@ -193,9 +193,10 @@ run follows the one before, a few seconds in all:
 
   The FP32 gate passes both in three orders and does not see the loss. It is plain rounding: in three layers the MLP adds 1.05% in
   quadrature on the chip and 1.03% in ideal arithmetic.
-- **Not safe to serve yet.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
+- **Order of accesses, repaired.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
   programs with layers; in the traced runs every pair came in the right order. They came from tiles made anew in the loop over the
-  experts' outputs. With one set of tiles a sliding and a global layer have none. The whole packet is not checked yet.
+  experts' outputs. With one set of tiles none are left: plowc's packet with runs of 256, 512 and 2,048 rows in three reaches passes,
+  48 of 48 programs.
 - Tensor has two speeds: 0.422 and 0.514 ns a BF16 column, 0.212 and 0.257 at the double rate. A program is fast for its first 10 to
   360 us and slow for about 91% of its product time, in traces of several layers. So a short benchmark flatters a kernel.
 - Ten minutes without a pause, real rows: the chip runs above its power limit for about four minutes and then holds it. The 512-row
@@ -566,7 +567,8 @@ minutes: 19,240 requests, no error, no device fault, no restart.
 | prompt tokens taken from the store | 91 to 92% |
 
 The later stretches are as fast as the first. The process grew from 30.2 to 30.7 GB in the 100 minutes that were logged, in the second
-hour still by about 3.5 MB a minute, which is 5 GB a day. The growth is in some 16 malloc arenas; its cause is not proven.
+hour still by about 3.5 MB a minute, which is 5 GB a day. The growth is in some 16 malloc arenas; its cause is not proven. A build with
+mimalloc and fastokens grows as well, by 75 MB from minute 10 to 29 of the same traffic, so it is neither malloc nor the tokenizer.
 
 ## Whole model on one chip
 
