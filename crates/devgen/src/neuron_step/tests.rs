@@ -898,6 +898,10 @@ fn a_prefill_has_ten_layers_a_stage_and_its_head_alone() {
         head,
         ["head_inputs", "receive", "last_rows", "head", "next_token"]
     );
+    // The last layer applies the head's norm, so that stage reads its gain and the head's does not.
+    let reads = |i: usize, arg: &str| stages[i].args.iter().any(|a| a.name == arg);
+    assert!(reads(2, "constants") && !reads(3, "constants"));
+    assert!(reads(3, "head") && !reads(2, "head"));
 
     // A form of less reach is the same program but for the global blocks it reads.
     for (i, stage) in program.stages.iter().enumerate() {

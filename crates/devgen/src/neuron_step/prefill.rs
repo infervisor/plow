@@ -32,6 +32,10 @@ pub(super) fn prefill(
     plan.push(None, Op::TileInputs {}, &[])?;
     plan.embedding(cfg, |scale| Op::EmbedTiles { scale })?;
     plan.first_norm(cfg, first, &NextLayer::of_tiles(first))?;
+    let last = NextLayer {
+        inputs: Op::NormInputs { columns: head.gain },
+        ..head.clone()
+    };
     for (i, l) in layers.iter().enumerate() {
         let next = layers.get(i + 1);
         let cut = next.filter(|n| n.index % EXPERT_LAYERS == 0);
@@ -40,7 +44,7 @@ pub(super) fn prefill(
             (Some(next), None) => Some(NextLayer::of_tiles(next)),
             (Some(next), Some(_)) => Some(NextLayer::in_next_stage(next, chip, Experts::Routed)),
         };
-        plan.tiles_layer(run, reach, l, feeds.as_ref().unwrap_or(head))?;
+        plan.tiles_layer(run, reach, l, feeds.as_ref().unwrap_or(&last))?;
         if let Some(next) = cut {
             let values: Vec<String> = ["hidden", "normed", "refused"].map(String::from).into();
             plan.push(
@@ -66,7 +70,7 @@ pub(super) fn prefill(
         &[],
     )?;
     plan.stages.push(vec![]);
-    plan.push(None, head.inputs.clone(), &[])?;
+    plan.push(None, Op::HeadInputs { columns: None }, &[])?;
     plan.push(None, Op::Receive { values }, &[])?;
     let (x, out) = ("normed".into(), "last".to_string());
     plan.push(
@@ -83,6 +87,7 @@ pub(super) fn prefill(
         top_k: TOP_K,
         counted: false,
         nan: NAN_ID,
+        ordered: true,
     };
     plan.push(None, token, &[])?;
     Ok(plan.stages)

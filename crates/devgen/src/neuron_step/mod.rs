@@ -599,6 +599,7 @@ impl Plan<'_> {
 }
 
 /// What a layer's last op feeds: the next layer, the next stage, or the head.
+#[derive(Clone)]
 struct NextLayer {
     index: Option<u32>,
     norm: String,
@@ -743,6 +744,7 @@ fn decode(
         top_k: TOP_K,
         counted,
         nan: NAN_ID,
+        ordered: false,
     };
     plan.push(None, token, &[])?;
     Ok(plan.stages)
@@ -793,7 +795,7 @@ pub fn lower(
         norm: final_norm,
         gain: final_gain,
         inputs: Op::HeadInputs {
-            columns: final_gain,
+            columns: Some(final_gain),
         },
     };
     let mut steps = vec![];

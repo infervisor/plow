@@ -131,7 +131,8 @@ fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
             (reads, vec![])
         }
         Op::NormInputs { .. } => (vec!["constants"], vec![]),
-        Op::HeadInputs { .. } => (vec!["constants", "core", "head"], vec![]),
+        Op::HeadInputs { columns: Some(_) } => (vec!["constants", "core", "head"], vec![]),
+        Op::HeadInputs { columns: None } => (vec!["core", "head"], vec![]),
         Op::Linear { .. } | Op::GatedLinear { .. } => (vec!["dense"], vec![]),
         Op::AttentionSliding { .. } => (vec!["sliding_kv", "sliding_open"], vec![]),
         Op::AttentionGlobal { .. } => (vec!["global_kv", "global_open"], vec![]),

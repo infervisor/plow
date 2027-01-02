@@ -185,9 +185,10 @@ pub enum Op {
     NormInputs {
         columns: Columns,
     },
-    /// The same for the head, with `core` and the first chunks of the vocabulary.
+    /// `core` and the first chunks of the vocabulary, and the same constants if the norm is in this stage.
     HeadInputs {
-        columns: Columns,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        columns: Option<Columns>,
     },
     /// `out = rmsnorm(hidden) * gain`.
     Norm {
@@ -305,6 +306,9 @@ pub enum Op {
         top_k: u32,
         counted: bool,
         nan: u32,
+        /// Of level scores the lower id comes first, and a draw gives each its turn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ordered: bool,
     },
     /// Store `x` in `final` for a test that scores it. Changes nothing else.
     KeepHidden {

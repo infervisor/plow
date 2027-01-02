@@ -67,10 +67,10 @@ def tiles_of(y):
 
 def sampled(logits, per_degree, u, top_p, top_k):
     """`text::sample` of plowrt over the best eight ids of each chunk, and whether it went past the 64 most
-    likely ids, where it takes them chunk by chunk."""
+    likely ids, where it takes them chunk by chunk. Of level scores the lower id comes first."""
     flat = logits.reshape(-1)
-    chunks = np.argsort(-flat.reshape(-1, 512), 1)[:, :8] + np.arange(flat.size // 512)[:, None] * 512
-    order = np.argsort(-flat[chunks.ravel()])
+    chunks = np.argsort(-flat.reshape(-1, 512), 1, kind="stable")[:, :8] + np.arange(flat.size // 512)[:, None] * 512
+    order = np.argsort(-flat[chunks.ravel()], kind="stable")
     ids = chunks.ravel()[np.concatenate([order[:64], np.sort(order[64:])])]
     squashed = SOFTCAP * np.tanh(np.float64(flat[ids]) / SOFTCAP)
     weight = np.exp((squashed - squashed[0]) * per_degree)
@@ -582,7 +582,7 @@ class Ops(unittest.TestCase):
         for i, buffer in issued:
             self.assertIs(buffer, stream.buffers[i % 3])
 
-    def next_tokens(self, logits, draws, nan=None):
+    def next_tokens(self, logits, draws, nan=None, ordered=True):
         """The ids `[rows]` for `logits [cores, chunks, 512]`, the same for every row of `draws`, and those the
         host gets. `nan`: where a core's input is one."""
         (cores, chunks, _), rows = logits.shape, len(draws)
@@ -593,9 +593,9 @@ class Ops(unittest.TestCase):
             best, where = o.head(x, iter([ops.load(chunk[c]) for c in range(chunks)]))
             token, nan, most = o.next_token(
                 best, where, core[:, :cores], core[:, cores:], ops.load(draw), SOFTCAP, 64,
-                o.nan_rows(ops.copied(x, ops.BF16)), ops.load(needed))
+                o.nan_rows(ops.copied(x, ops.BF16)), ops.load(needed), ordered)
             out = nl.ndarray((2 * rows + 1, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
-            values = ops.copied(token, ops.UINT32), o.flagged(token, nan, 2 ** 30), most
+            values = o.fed(token, cores), o.flagged(token, nan, 2 ** 30), most
             for at, value in zip((0, rows, 2 * rows), values):
                 ops.nisa.dma_copy(dst=out[at:at + value.shape[0]], src=value)
             return out
@@ -621,24 +621,57 @@ class Ops(unittest.TestCase):
         logits = random(4, 8, 512)
         # Whatever else a greedy row draws.
         draws = [[0, 0, 1, 1e9], [0, 0.99, 0.5, 3]]
-        for ids in self.next_tokens(logits, draws):
-            self.assertEqual(ids.tolist(), [logits.argmax()] * 2)
+        for ordered in (True, False):
+            for ids in self.next_tokens(logits, draws, ordered=ordered):
+                self.assertEqual(ids.tolist(), [logits.argmax()] * 2)
         # A NaN on one core, in its last tile, reaches the ids every core reports.
         ids, reported = self.next_tokens(logits, draws, nan=(2, 5, 2, 1))
         self.assertEqual([ids[0], reported[0]], [logits.argmax()] * 2)
         self.assertGreaterEqual(reported[1], 2 ** 30)
+        # The step behind it reads the row's id in the embedding table, whatever it is.
+        for draw in ([0, 0, 1, 1e9], [1, 0.5, 1, 1e9], [1, 0.99, 0.5, 3]):
+            ids, _ = self.next_tokens(logits, [draws[0], draw], nan=(2, 5, 2, 1))
+            self.assertLess(ids[1], logits.size)
 
     def test_next_token_samples_like_the_host(self):
+        for ordered in (True, False):
+            self.samples_like_the_host(2 * random(4, 8, 512), ordered)
+
+    def test_level_scores_are_taken_in_the_order_of_their_ids(self):
         logits = 2 * random(4, 8, 512)
+        top = logits.max()
+        # In one chunk, in two of a core and on two cores; then nearly everywhere.
+        logits[1, 2, [7, 300]] = logits[1, 5, 9] = logits[3, 0, 500] = top + 1
+        self.samples_like_the_host(logits)
+        self.samples_like_the_host(np.round(logits * 2) / 2)
+
+    def samples_like_the_host(self, logits, ordered=True):
         limits = [(1, 1e9), (1, 64), (0.95, 64), (0.5, 1e9), (1, 5), (0.9, 1)]
         u = np.random.default_rng(5).random(64)
         # The most likely id, and ids past the 64 most likely ones.
         u[0], u[6:24:6] = 0, [0.9, 0.97, 0.9999]
         draws = [(1 / (0.5 + i % 4 / 2), u[i], *limits[i % 6]) for i in range(64)]
+        draws[63] = (0, 0, 1, 1e9)
         want = [sampled(logits, *draw) for draw in draws]
-        self.assertGreater(sum(past for _, past in want), 3)
-        for ids in self.next_tokens(logits, draws):
+        want[63] = (logits.argmax(), False)
+        self.assertGreaterEqual(sum(past for _, past in want), 3)
+        for ids in self.next_tokens(logits, draws, ordered=ordered):
             self.assertEqual(ids.tolist(), [token for token, _ in want])
+
+    def test_every_core_gets_the_last_row_of_each_prompt(self):
+        cores, own, rows = 4, 8, 3
+        x = random(cores, P, SHAPE["hidden"], own).astype(tile_program.numpy_dtype("bfloat16"))
+        last = np.array([17, 5, 31])
+
+        def kernel(x, row, here):
+            tile = ops.Ops(shape(rows), cores, rows).last_rows(ops.load(x), ops.load(row), ops.load(here))
+            out = nl.ndarray(tile.shape, dtype=tile.dtype, buffer=nl.shared_hbm)
+            ops.nisa.dma_copy(dst=out, src=tile)
+            return out
+
+        args = [(x[c], np.int32(last % own)[None], np.float32(last // own == c)[None]) for c in range(cores)]
+        for got in simulate_kernel_multi_rank(nki.jit(kernel), args, [{}] * cores, cores):
+            np.testing.assert_array_equal(np.asarray(got), np.moveaxis(x[last // own, :, :, last % own], 0, 2))
 
     def test_rows_read_and_write_the_tokens_of_their_slots(self):
         table = np.tile(np.arange(9, dtype=np.float32)[:, None], (1, SHAPE["hidden"] * P))
