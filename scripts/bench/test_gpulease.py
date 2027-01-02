@@ -99,6 +99,22 @@ def test_killing_the_lease_stops_the_whole_job_tree(env, tmp_path):
     wait_for(lambda: not alive(child))
 
 
+@pytest.mark.parametrize("vendor,finishes", [("aws", True), ("none", False)])
+def test_a_trainium_server_has_the_time_to_drain(env, tmp_path, vendor, finishes):
+    ready, drained = tmp_path / "ready", tmp_path / "drained"
+    server = ("import signal, time; stop = []; signal.signal(signal.SIGTERM, lambda *_: stop.append(1)); "
+              f"open({str(ready)!r}, 'w').close()\n"
+              "while not stop: time.sleep(0.1)\n"
+              "end = time.monotonic() + 15\n"
+              "while time.monotonic() < end: time.sleep(0.1)\n"
+              f"open({str(drained)!r}, 'w').close()")
+    run = lease(dict(env, GPU_LEASE_VENDOR=vendor), "drain", sys.executable, "-c", server)
+    wait_for(ready.exists)
+    run.send_signal(signal.SIGTERM)
+    run.wait(40)
+    assert drained.exists() == finishes
+
+
 def test_strays_left_by_the_command_are_stopped_with_the_lease(env, tmp_path):
     pidfile = tmp_path / "pid"
     run = lease(env, "stray", "bash", "-c", f"sleep 300 & echo $! > {pidfile}")

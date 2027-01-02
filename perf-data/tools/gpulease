@@ -480,9 +480,11 @@ job_procs() {
 }
 # Each pass re-scans, so a process forked after the previous scan is caught by the next one.
 stop_child() {
-  local i p sig=TERM
-  for i in $(seq 1 30); do
-    [ "$i" -gt 20 ] && sig=KILL
+  local i p sig=TERM patience=20
+  # plowrt drains for up to 30 s. After a server was killed under load, no start could use its Trainium chip any more.
+  [ "$VENDOR" = aws ] && patience=90
+  for i in $(seq 1 $((patience + 10))); do
+    [ "$i" -gt "$patience" ] && sig=KILL
     kill -"$sig" -- "-$CHILD" 2>/dev/null
     p=$(job_procs)
     [ -n "$p" ] && kill -"$sig" $p 2>/dev/null
