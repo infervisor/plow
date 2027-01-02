@@ -126,7 +126,7 @@ different prompts. It is the packet of plowc's decode programs plus a prefill pr
   in the third tile of a run (12 of 56 passes). Old keys in that cache block then count again, and the decode that follows
   overflows to NaN. This packet had no such write in the same 56 passes.
 
-### A wide prefill run, first layer
+### A wide prefill run
 
 The H100 takes 10.7 ms a run and 15.9 us a token (a line through its four widths above), plowc's 512-row run 12.0 ms and
 44.9 us (35.0 ms at 512 rows, 23.5 at 256, full 16,384 reach). A run of 2,048 rows, `runtime/aws/wide_layer.py`, gives each core
@@ -144,10 +144,27 @@ its own rows in the dense products and passes over the experts once. One sliding
 - Distance of the layer's output to FP32 on those rows, 512 against 2,048: median 1.01% both, 99% of the rows below 4.28 and
   4.33%, all together 1.289 and 1.293%. Rows that take the ninth expert for the eighth: 191 and 199.
 - Experts alone, per 512 rows, all cores, with their plan: 506 to 529 us at 512 rows, 379 to 394 at 1,024, 297 to 306 at 2,048.
-- Not done: layers with global attention, the other 29 layers, padding and runs of several prompts, the FP32 gate. plowc does not
-  emit this run and `plowrt` does not run it. A whole run of 2,048 rows is about 80 ms by simulation, against 127 for four of 512.
+- Since then: norms beside the products take 9% off a layer alone with its program's start (2,813 to 2,565 us), and a new plan of
+  the experts takes 3% off three layers (8,307 to 8,038) with the same bytes.
 - With all 8 cores at work and real rows a product takes about 20% longer than on one core or with rows of ones: 135 against
   111 ns for 128 x 128 x 256, BF16. Kernel times from one core alone are too good by that much.
+
+**All 30 layers**, five programs of six and the head, 2,048 rows from the tokens to the first token, real prompts, one chip. Each
+run follows the one before, a few seconds in all:
+
+| ms | four runs of 512 | one wide run |
+|---|---|---|
+| 4,096 reach, first version | 132 | 81.7 |
+| 4,096 reach, with the new norms | 132.3 | **76.5** |
+| 16,384 reach, a prompt of 15,872 tokens, first version | 141.3 | 93.9 |
+
+- The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.56 at 4,096 reach. With four runs of 512 it is 0.33.
+- The first token is the one of 512-row runs. FP32 gate of the first version, 46 cases and 1,175 positions, caches written by the wide
+  run and read by the packet's decode, three orders of the cases: 3 of 3 pass, and so do the 512-row runs in the same harness. Top-1
+  where decisive 96.8% against 96.4%, mean KL 0.192 against 0.164 and higher in each of the three, needles 18 of 18 in the first.
+- Not done: the gate with the new norms, the new plan in a whole run, the cause of the higher KL, and minutes of load without a pause:
+  under pure products a chip reaches its power limit, and a product takes up to 1.6 times as long after five minutes.
+- plowc does not emit this run yet and `plowrt` does not run it.
 
 ### Through plowrt serve
 
