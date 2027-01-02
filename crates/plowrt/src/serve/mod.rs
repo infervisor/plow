@@ -296,6 +296,9 @@ mod tests {
     fn status_maps_fatal_fault_to_503_and_transient_to_500() {
         assert_eq!(status_for(&fault(true)), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(status_for(&fault(false)), StatusCode::INTERNAL_SERVER_ERROR);
+        let nan = RuntimeError::NotFinite;
+        assert_eq!(status_for(&nan), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(super::stream_error_code(&nan), Some("non_finite_output"));
         // Existing mappings preserved.
         assert_eq!(
             status_for(&RuntimeError::UnknownModel("x".into())),
@@ -2810,9 +2813,14 @@ pub(crate) fn api_error_for(err: &RuntimeError) -> axum::response::Response {
         RuntimeError::Rejected(_) | RuntimeError::Oom(_) | RuntimeError::Overloaded(_) => {
             ("rate_limit_error", Some("server_overloaded"))
         }
-        _ => ("server_error", None),
+        _ => ("server_error", stream_error_code(err)),
     };
     api_error(status, err.to_string(), kind, code, None)
+}
+
+/// The code of an error that can end a stream after its first token.
+pub(crate) fn stream_error_code(err: &RuntimeError) -> Option<&'static str> {
+    matches!(err, RuntimeError::NotFinite).then_some("non_finite_output")
 }
 
 #[cfg(test)]

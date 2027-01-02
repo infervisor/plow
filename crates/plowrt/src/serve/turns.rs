@@ -548,6 +548,8 @@ impl ServerTiming {
 
 pub struct StageRun {
     pub kind: Kind,
+    /// Its `X-Request-Id`, for the log.
+    pub request: Arc<str>,
     pub joined: Option<Joined>,
     pub trace_id: u128,
     span_id: u64,
@@ -610,6 +612,7 @@ impl StageRun {
         let device_at_arrival = metrics.as_ref().map_or(0, |m| m.serving.device_us());
         Self {
             kind,
+            request: ids.request.clone(),
             joined,
             trace_id,
             span_id: minted::span(),

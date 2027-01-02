@@ -2851,6 +2851,11 @@ pub(super) fn run_one_tick(
                     if let (Some(p), Some(rows)) = (&mut decode_progress, e.stepped_rows()) {
                         p.extent = rows;
                     }
+                    for i in e.take_lost() {
+                        crate::obs::Metrics::inc(&model_metrics.nan_requests);
+                        fail_slot(&mut slots[i], &arena, crate::RuntimeError::NotFinite);
+                        seq_release_slot(e, i, &mut pd_exports, &mut tick_fault);
+                    }
                 }
                 Err(err) => {
                     // The batched launch failed — every fed slot loses.

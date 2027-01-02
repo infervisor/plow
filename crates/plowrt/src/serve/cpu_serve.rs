@@ -41,7 +41,17 @@ pub enum First {
     /// These blocks of it were computed wrongly, for want of room in the runs they shared. The prompt has to
     /// start over, with each of them in a run of its own.
     Dropped(Vec<u32>),
+    /// Its values became NaN. In a prefill that spreads to every prompt of a run, so another one of them may
+    /// have caused it.
+    NotFinite,
 }
+
+/// In place of a token: the model's values for the row became NaN. That does not reach the other rows of a
+/// step.
+pub const NOT_FINITE: u32 = u32::MAX;
+
+/// So many requests that end in NaN, with none between that does not, are the engine's fault.
+const ENGINE_FAULT: u32 = 8;
 
 pub trait SlotEngine: Send {
     fn prefill_buckets(&self) -> Vec<(usize, u32)>;
@@ -71,7 +81,7 @@ pub trait SlotEngine: Send {
             "queued steps are not supported by this engine".into(),
         ))
     }
-    /// Wait for the oldest queued step. `out`: a token per slot, arbitrary for a parked one.
+    /// Wait for the oldest queued step. `out`: a token per slot or [`NOT_FINITE`], arbitrary for a parked one.
     fn complete_step(&mut self, _out: &mut [u32]) -> Result<()> {
         Err(RuntimeError::Rejected(
             "queued steps are not supported by this engine".into(),
@@ -126,6 +136,11 @@ pub trait SlotEngine: Send {
     /// there.
     fn restore(&mut self, _place: usize, _slot: usize, _rows: u32) -> Result<()> {
         Err(RuntimeError::Rejected("no copy to restore".into()))
+    }
+    /// Queue that `slot` holds nothing, behind every step that still writes it. NaN in it would reach a next
+    /// prompt's steps. An engine that reports [`NOT_FINITE`] can do this.
+    fn clean(&mut self, _slot: usize) -> Result<()> {
+        Ok(())
     }
     /// Row `row` of the last program's softcapped logits as f32; `false` = not available.
     fn logits_row(&self, _row: usize, _out: &mut Vec<f32>) -> bool {
@@ -266,6 +281,17 @@ pub struct CpuServe {
     store: Option<PrefixStore>,
     /// Counts each slot's sequences, so a queued step's token cannot reach the slot's next one.
     sequence: Vec<u64>,
+    /// Slots with NaN in their caches, or whose last prompt left before anybody knew.
+    dirty: Vec<bool>,
+    /// The sequence that each slot's caches were last replaced for. What earlier ones left is gone.
+    replaced: Vec<u64>,
+    /// Slots where a step of the sequence before left NaN, found when the next prompt had begun.
+    spoiled: Vec<bool>,
+    /// Slots whose prompt shares no run with another: [`First::NotFinite`].
+    alone: Vec<bool>,
+    /// Slots whose request a step ended: [`SeqEngine::take_lost`].
+    lost: Vec<usize>,
+    lost_in_a_row: u32,
 }
 
 /// A slot's sequence and the position a queued step feeds it at.
@@ -376,6 +402,12 @@ impl CpuServe {
             lone: vec![Vec::new(); batch],
             store,
             sequence: vec![0; batch],
+            dirty: vec![false; batch],
+            replaced: vec![0; batch],
+            spoiled: vec![false; batch],
+            alone: vec![false; batch],
+            lost: Vec::new(),
+            lost_in_a_row: 0,
         })
     }
 
@@ -505,14 +537,28 @@ impl CpuServe {
 
     /// Start a new prompt of `slot` from the longest beginning of it that the engine keeps.
     fn start_kept(&mut self, slot: usize, prompt: &[u32]) -> Result<()> {
-        let Some(store) = self.store.as_mut().filter(|_| self.pf_pos[slot] == 0) else {
+        if self.pf_pos[slot] > 0 {
             return Ok(());
-        };
-        if let Some((place, rows)) = store.start(slot, prompt) {
-            self.eng.restore(place, slot, rows)?;
-            (self.pf_pos[slot], self.resumed[slot]) = (rows, rows);
         }
-        Ok(())
+        let from = (self.store.as_mut()).and_then(|store| store.start(slot, prompt));
+        self.seat(slot, from)
+    }
+
+    /// Queue what the present prompt of `slot` starts from: a copy and its rows, or nothing.
+    fn seat(&mut self, slot: usize, from: Option<(usize, u32)>) -> Result<()> {
+        let dirty = std::mem::take(&mut self.dirty[slot]);
+        if dirty || from.is_some() {
+            self.replaced[slot] = self.sequence[slot];
+        }
+        match from {
+            Some((place, rows)) => {
+                self.eng.restore(place, slot, rows)?;
+                (self.pf_pos[slot], self.resumed[slot]) = (rows, rows);
+                Ok(())
+            }
+            None if dirty => self.eng.clean(slot),
+            None => Ok(()),
+        }
     }
 
     /// Queue the copy that is due after what was just queued of `slot`'s prompt. It must come before the
@@ -542,19 +588,83 @@ impl CpuServe {
             )));
         }
         self.lone[slot].extend(blocks);
+        let from = self.store.as_mut().and_then(|s| s.reject(slot));
+        self.restart(slot, from)
+    }
+
+    /// Prefill `slot` again from its first row, without another prompt in its runs. The NaN may have come from
+    /// the copy it started from, so that one is never used again.
+    fn start_alone(&mut self, slot: usize) -> Result<()> {
+        self.alone[slot] = true;
+        self.dirty[slot] = true;
+        if let Some(store) = &mut self.store {
+            store.condemn(slot);
+        }
+        self.restart(slot, None)
+    }
+
+    fn restart(&mut self, slot: usize, from: Option<(usize, u32)>) -> Result<()> {
         self.sequence[slot] += 1;
         self.live[slot] = false;
         self.pend[slot] = self.pos[slot];
-        let from = self.store.as_mut().and_then(|s| s.reject(slot));
-        let rows = from.map_or(0, |(_, rows)| rows);
-        (self.pos[slot], self.pf_pos[slot]) = (0, rows);
+        (self.pos[slot], self.pf_pos[slot]) = (0, 0);
         // The rings have moved on, so the last sequence's rows are no beginning either.
-        self.kept[slot] = 0;
-        self.resumed[slot] = rows;
-        match from {
-            Some((place, rows)) => self.eng.restore(place, slot, rows),
-            None => Ok(()),
+        (self.kept[slot], self.resumed[slot]) = (0, 0);
+        self.seat(slot, from)
+    }
+
+    /// The request of `slot` ends here, for NaN. Only that one, unless they all do.
+    fn lose(&mut self, slot: usize) -> Result<()> {
+        self.live[slot] = false;
+        self.dirty[slot] = true;
+        self.lost_in_a_row += 1;
+        if self.lost_in_a_row < ENGINE_FAULT {
+            return Ok(());
         }
+        Err(RuntimeError::DeviceFault {
+            info: crate::DeviceErrorInfo {
+                operation: "slot engine".into(),
+                code: -1,
+                name: format!("{ENGINE_FAULT} requests in a row computed NaN"),
+                fatal: true,
+            },
+        })
+    }
+
+    /// Wait for the oldest queued step, and see what its rows of NaN mean.
+    fn complete(&mut self, out: &mut [u32]) -> Result<()> {
+        let step = self.queued.pop_front().expect("one is queued");
+        self.eng.complete_step(out)?;
+        for (slot, fed) in step.iter().enumerate() {
+            let Some(fed) = fed.filter(|_| out[slot] == NOT_FINITE) else {
+                continue;
+            };
+            if fed.sequence < self.replaced[slot] {
+                continue;
+            }
+            self.dirty[slot] = true;
+            if fed.sequence != self.sequence[slot] {
+                let begun = self.live[slot] || self.pf_pos[slot].max(self.pend[slot]) > 0;
+                self.spoiled[slot] = begun;
+            } else if self.live[slot] && !self.unread.contains(&slot) {
+                self.lost.push(slot);
+                self.lose(slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Complete the steps that no sequence waits for. One may have left NaN to a prompt that came after it.
+    fn complete_stale(&mut self) -> Result<()> {
+        let mut out = vec![0; self.batch];
+        let waits = |e: &Self, step: &[Option<Fed>]| {
+            let mut fed = step.iter().zip(&e.sequence);
+            fed.any(|(f, now)| f.is_some_and(|f| f.sequence == *now))
+        };
+        while self.queued.front().is_some_and(|step| !waits(self, step)) {
+            self.complete(&mut out)?;
+        }
+        Ok(())
     }
 
     /// How many blocks of `slot` come before the next one that may not share a run.
@@ -656,8 +766,7 @@ impl CpuServe {
             if feeds.iter().any(|f| fed(self, step, f.slot)) {
                 break;
             }
-            self.queued.pop_front();
-            self.eng.complete_step(&mut out)?;
+            self.complete(&mut out)?;
         }
         let overtaken = self.queued.is_empty();
         if overtaken {
@@ -704,9 +813,9 @@ impl CpuServe {
                 self.submit(next)?;
             }
         }
-        self.queued.pop_front();
-        self.eng.complete_step(&mut out)?;
-        let answered = feeds.iter().zip(&answers).filter(|(_, a)| **a);
+        self.complete(&mut out)?;
+        let answered = feeds.iter().zip(&answers);
+        let answered = answered.filter(|(f, a)| **a && out[f.slot] != NOT_FINITE);
         let answered: Vec<_> = answered.map(|(f, _)| (f.slot, out[f.slot])).collect();
         for &(s, token) in &answered {
             self.pos[s] += 1;
@@ -740,6 +849,12 @@ impl CpuServe {
     /// fed. Its rows stay for a session resume; any other next request rewrites what it reads.
     pub fn release(&mut self, slot: usize) {
         if slot < self.batch {
+            let unread = self.unread.contains(&slot);
+            if self.live[slot] && !unread {
+                self.lost_in_a_row = 0;
+            }
+            self.dirty[slot] |= unread || self.pf_pos[slot] > 0;
+            (self.spoiled[slot], self.alone[slot]) = (false, false);
             self.kept[slot] = if self.live[slot] {
                 self.pos[slot].min(self.max_ctx as u32 - 1)
             } else {
@@ -769,14 +884,15 @@ impl CpuServe {
         };
         let run = widest / block;
         // Blocks it takes, and the room it leaves.
-        let take = |room: u32, s: usize| match (left(s).div_ceil(block), self.before_lone(s, block))
-        {
-            (0, _) => (0, room),
-            (_, 0) if room == run => (1, 0),
-            (_, 0) => (0, room),
-            (blocks, together) => {
-                let blocks = blocks.min(together).min(room);
-                (blocks, room - blocks)
+        let take = |room: u32, s: usize| {
+            let together = self.before_lone(s, block);
+            let alone = together == 0 || self.alone[s];
+            if alone && room < run {
+                return (0, room);
+            }
+            match left(s).div_ceil(block).min(together.max(1)).min(room) {
+                blocks if alone && blocks > 0 => (blocks, 0),
+                blocks => (blocks, room - blocks),
             }
         };
         let earlier = |s: &usize| left(*s) > 0 && self.pend_seq[*s] < self.pend_seq[slot];
@@ -949,22 +1065,37 @@ impl SeqEngine for CpuServe {
         self.eng.take_reruns()
     }
 
+    fn take_lost(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.lost)
+    }
+
     fn take_store_counts(&mut self) -> StoreCounts {
         (self.store.as_mut()).map_or_else(StoreCounts::default, PrefixStore::take_counts)
     }
 
     fn first_tokens(&mut self) -> Result<Vec<(usize, Result<u32>)>> {
-        let unread = std::mem::take(&mut self.unread);
-        if unread.is_empty() {
+        if self.unread.is_empty() {
             return Ok(Vec::new());
         }
+        self.complete_stale()?;
+        let unread = std::mem::take(&mut self.unread);
         let mut tokens = Vec::with_capacity(unread.len());
         for (slot, first) in self.eng.first_tokens()? {
             if !unread.contains(&slot) {
                 continue;
             }
-            match first {
+            let spoiled = std::mem::take(&mut self.spoiled[slot]);
+            match if spoiled { First::NotFinite } else { first } {
+                First::NotFinite if self.alone[slot] && !spoiled => {
+                    self.lose(slot)?;
+                    tokens.push((slot, Err(RuntimeError::NotFinite)));
+                }
+                First::NotFinite => {
+                    let again = self.start_alone(slot);
+                    tokens.extend(again.err().map(|e| (slot, Err(e))));
+                }
                 First::Token(token) => {
+                    self.alone[slot] = false;
                     if let Some(store) = &mut self.store {
                         store.accept(slot);
                     }
@@ -1404,7 +1535,17 @@ pub(crate) mod tests {
         /// The tokens behind each slot's caches, and whether a step has moved its rings since.
         held: [Vec<u32>; 4],
         moved: [bool; 4],
+        /// Slots whose prompt computed NaN, and those where an earlier one did: its blocks stay, and steps
+        /// read them.
+        nan: [bool; 4],
+        stale: [bool; 4],
+        /// The slot and position of steps that compute NaN, and the places whose copies hold some.
+        breaks: Vec<(usize, u32)>,
+        bad_copies: Vec<usize>,
     }
+
+    /// A prompt with this token computes NaN, and so does every other one in its runs.
+    pub(crate) const POISON: u32 = 66_666;
 
     impl Queue {
         fn run_blocks(&mut self, members: &[PackMember<'_>], block: u32) {
@@ -1467,6 +1608,8 @@ pub(crate) mod tests {
                 *log += &format!("{}:{}+{}{end} ", m.slot, m.c0, m.rows.len());
                 if m.c0 == 0 {
                     self.held[m.slot].clear();
+                    self.stale[m.slot] |= std::mem::take(&mut self.nan[m.slot]);
+                    self.ended.retain(|slot| *slot != m.slot);
                 }
                 assert_eq!(self.held[m.slot].len(), m.c0 as usize);
                 self.held[m.slot].extend(m.rows);
@@ -1478,6 +1621,10 @@ pub(crate) mod tests {
                 self.ended.push(m.slot);
             }
             drop(log);
+            let bad = |m: &PackMember<'_>| self.nan[m.slot] || m.rows.contains(&POISON);
+            if members.iter().any(bad) {
+                members.iter().for_each(|m| self.nan[m.slot] = true);
+            }
             self.run_blocks(members, self.block.unwrap());
             Ok(Vec::new())
         }
@@ -1486,6 +1633,11 @@ pub(crate) mod tests {
         }
         fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], ch: Chunk) -> Result<()> {
             self.log.lock().unwrap().push('p');
+            if ch.c0 == 0 {
+                self.stale[slot] |= std::mem::take(&mut self.nan[slot]);
+            }
+            let rows = &prompt[ch.c0 as usize..][..ch.clen as usize];
+            self.nan[slot] |= rows.contains(&POISON);
             if (ch.c0 + ch.clen) as usize == prompt.len() {
                 self.next[slot] = FIRST;
                 self.ended.push(slot);
@@ -1505,6 +1657,7 @@ pub(crate) mod tests {
                 firsts.push((
                     slot,
                     match blocks.is_empty() {
+                        _ if self.nan[slot] => First::NotFinite,
                         true => First::Token(FIRST),
                         false => First::Dropped(blocks),
                     },
@@ -1529,12 +1682,16 @@ pub(crate) mod tests {
             for (moved, slot) in self.moved.iter_mut().zip(slots) {
                 *moved |= matches!(slot, SlotStep::Feed { .. });
             }
-            for (next, slot) in self.next.iter_mut().zip(slots) {
+            for (at, (next, slot)) in self.next.iter_mut().zip(slots).enumerate() {
                 *next = match *slot {
                     SlotStep::Feed { pos, id, draw: d } => {
                         assert!(d == draw(pos) || d == Draw::GREEDY);
                         assert!(id.is_some() || *next != LOST);
-                        token(pos, id.unwrap_or(*next))
+                        self.nan[at] |= self.breaks.contains(&(at, pos));
+                        match self.nan[at] || self.stale[at] {
+                            true => NOT_FINITE,
+                            false => token(pos, id.unwrap_or(*next)),
+                        }
                     }
                     SlotStep::Park { .. } => LOST,
                 };
@@ -1588,7 +1745,14 @@ pub(crate) mod tests {
             assert_eq!(self.copies[place].len(), rows as usize);
             self.held[slot] = self.copies[place].clone();
             self.moved[slot] = false;
+            (self.nan[slot], self.stale[slot]) = (self.bad_copies.contains(&place), false);
             *self.log.lock().unwrap() += &format!("{slot}<{place} ");
+            Ok(())
+        }
+        fn clean(&mut self, slot: usize) -> Result<()> {
+            self.held[slot].clear();
+            (self.nan[slot], self.stale[slot]) = (false, false);
+            *self.log.lock().unwrap() += &format!("{slot}! ");
             Ok(())
         }
         fn describe(&self) -> String {
@@ -1609,6 +1773,15 @@ pub(crate) mod tests {
         let log = engine.log.clone();
         let serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
         (serve, log)
+    }
+
+    /// It packs and keeps prompts. A step of `slot` at `position` computes NaN.
+    pub(crate) fn breaking(slot: usize, position: u32) -> CpuServe {
+        let engine = Queue {
+            breaks: vec![(slot, position)],
+            ..keeping(4)
+        };
+        CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap()
     }
 
     #[test]
@@ -1810,6 +1983,186 @@ pub(crate) mod tests {
         }
         serve.release(slot);
         (std::mem::take(&mut *log.lock().unwrap()), rows)
+    }
+
+    /// Serve `prompts` until each has `n` tokens. By slot: its tokens, or `None` if it ended in NaN.
+    fn drive(
+        serve: &mut CpuServe,
+        prompts: &[(usize, Vec<u32>)],
+        n: usize,
+    ) -> Vec<(usize, Option<Vec<u32>>)> {
+        for (slot, prompt) in prompts {
+            (serve.prepare_packed_prefill_slot(*slot, prompt, 64)).unwrap();
+        }
+        let mut ids = [const { Vec::new() }; 4];
+        let mut done = Vec::new();
+        for _ in 0..99 {
+            if prompts
+                .iter()
+                .any(|p| serve.packable_prefill_span(p.0, 64).is_some())
+            {
+                run(serve, prompts);
+            }
+            let live = prompts.iter().map(|p| p.0).filter(|&s| !ids[s].is_empty());
+            let goes_on = |s: usize| ids[s].len() + 1 < n;
+            let feeds: Vec<_> = live
+                .map(|s| ahead(serve, s, *ids[s].last().unwrap(), goes_on(s)))
+                .collect();
+            if !feeds.is_empty() {
+                for (slot, id) in serve.step_batch_ahead(&feeds).unwrap() {
+                    ids[slot].push(id);
+                }
+            }
+            let mut ended: Vec<_> = serve.take_lost().into_iter().map(|s| (s, None)).collect();
+            for (slot, first) in serve.first_tokens().unwrap() {
+                match first {
+                    Ok(id) => ids[slot].push(id),
+                    Err(e) => {
+                        assert!(matches!(e, RuntimeError::NotFinite), "{e}");
+                        ended.push((slot, None));
+                    }
+                }
+            }
+            let full = (0..4).filter(|&s| ids[s].len() == n);
+            ended.extend(full.map(|s| (s, Some(ids[s].clone()))));
+            for (slot, _) in &ended {
+                ids[*slot].clear();
+                serve.release(*slot);
+            }
+            done.extend(ended);
+            if done.len() == prompts.len() {
+                done.sort_by_key(|d| d.0);
+                return done;
+            }
+        }
+        panic!("only {done:?} ended");
+    }
+
+    /// The `n` tokens of a prompt of `len` that nothing disturbs.
+    fn right(len: u32, n: usize) -> Option<Vec<u32>> {
+        Some([&[FIRST], &alone(len, n - 1)[..]].concat())
+    }
+
+    #[test]
+    fn nan_in_a_step_ends_its_own_request_only() {
+        let engine = Queue {
+            breaks: vec![(1, 22)],
+            ..keeping(4)
+        };
+        let prompts = [(0, 40), (1, 20), (3, 30)].map(|(slot, n)| (slot, vec![slot as u32; n]));
+        let (mut serve, log) = crowd(engine, &[]);
+        let want = [(0, right(40, 6)), (1, None), (3, right(30, 6))];
+        assert_eq!(drive(&mut serve, &prompts, 6), want);
+        assert!(!log.lock().unwrap().contains('!'));
+        // The next prompt there waits for nothing, and finds the slot clean.
+        log.lock().unwrap().clear();
+        let next = [(1, vec![7; 24])];
+        assert_eq!(drive(&mut serve, &next, 3), [(1, right(24, 3))]);
+        assert!(log.lock().unwrap().starts_with("1! 1:0+24. "));
+    }
+
+    #[test]
+    fn prompts_that_shared_a_run_with_nan_start_over_alone() {
+        let (mut serve, log) = crowd(keeping(8), &[]);
+        let mut bad = vec![2; 20];
+        bad[3] = POISON;
+        let prompts = [(0, vec![1; 40]), (1, bad), (2, vec![3; 16])];
+        let want = [(0, right(40, 4)), (1, None), (2, right(16, 4))];
+        assert_eq!(drive(&mut serve, &prompts, 4), want);
+        let did = log.lock().unwrap().clone();
+        // 1 has a run with 0 and one with 2, and then each of them runs without the others.
+        let shared = "0:0+40. 1:0+16 0>0 f";
+        assert!(did.starts_with(shared), "{did}");
+        for run in ["0! ", "1! ", "2! ", "0:0+40. 0>", "1:0+20. ", "2:0+16. "] {
+            assert!(did[shared.len()..].contains(run), "{run} in {did}");
+        }
+        // Only what the second tries left is kept.
+        let probe = serve.store_probe().unwrap();
+        let kept = |prompt: &[u32]| {
+            let key = crate::memory::vmm::PrefixKey::new(prompt, 16);
+            probe.try_matched_rows(&key, prompt).unwrap()
+        };
+        assert_eq!(prompts.each_ref().map(|p| kept(&p.1)), [32, 0, 0]);
+    }
+
+    #[test]
+    fn a_copy_with_nan_is_used_once() {
+        let engine = Queue {
+            bad_copies: vec![0],
+            ..keeping(4)
+        };
+        let (mut serve, log) = crowd(engine, &[]);
+        let text: Vec<u32> = (100..200).collect();
+        request(&mut serve, &log, 0, &text[..40], false);
+        let (did, rows) = request(&mut serve, &log, 1, &text[..60], false);
+        let twice = "1<0 1:32+28. 1>1 f1! 1:0+60. 1>1 f";
+        assert_eq!((&*did, rows), (twice, 0));
+        // Nor by a prompt that has no other one.
+        let (did, rows) = request(&mut serve, &log, 2, &text[..44], false);
+        assert_eq!(rows, 0);
+        assert!(did.starts_with("2:0+44. "), "{did}");
+    }
+
+    /// A request stops, and the step behind already has a row for it, which computes NaN.
+    #[test]
+    fn nan_from_the_last_request_of_a_slot_does_not_end_the_next() {
+        for beside in [true, false] {
+            let engine = Queue {
+                breaks: vec![(1, 21)],
+                ..keeping(4)
+            };
+            let first = [(0, vec![1; 8]), (1, vec![2; 20])];
+            let (mut serve, log) = crowd(engine, &first);
+            run(&mut serve, &first);
+            tokens(&mut serve);
+            let slots = if beside { 0..2 } else { 1..2 };
+            let feeds: Vec<_> = slots.map(|s| ahead(&serve, s, FIRST, true)).collect();
+            let ids = serve.step_batch_ahead(&feeds).unwrap();
+            serve.release(1);
+            log.lock().unwrap().clear();
+            let next = [(1, vec![3; 24])];
+            (serve.prepare_packed_prefill_slot(1, &next[0].1, 64)).unwrap();
+            run(&mut serve, &next);
+            if beside {
+                let feeds = [ahead(&serve, 0, ids[0].1, true)];
+                serve.step_batch_ahead(&feeds).unwrap();
+            }
+            assert_eq!(tokens(&mut serve), [], "on a slot with NaN");
+            assert!(serve.take_lost().is_empty());
+            assert_eq!(drive(&mut serve, &next, 4), [(1, right(24, 4))]);
+            assert_eq!(log.lock().unwrap().matches("1! ").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_left_before_its_first_token_leaves_a_slot_to_clean() {
+        let prompts = [(0, vec![POISON; 24])];
+        let (mut serve, log) = crowd(keeping(4), &prompts);
+        run(&mut serve, &prompts);
+        serve.release(0);
+        let next = [(0, vec![3; 24])];
+        assert_eq!(drive(&mut serve, &next, 4), [(0, right(24, 4))]);
+        assert_eq!(log.lock().unwrap().matches("0! ").count(), 1);
+    }
+
+    #[test]
+    fn nan_in_one_request_after_another_is_the_engine() {
+        let (mut serve, _) = crowd(keeping(4), &[]);
+        let bad = [(0, vec![POISON; 8])];
+        for _ in 0..2 {
+            for _ in 1..ENGINE_FAULT {
+                assert_eq!(drive(&mut serve, &bad, 2), [(0, None)]);
+            }
+            assert_eq!(drive(&mut serve, &[(1, vec![1; 8])], 2), [(1, right(8, 2))]);
+        }
+        for _ in 1..ENGINE_FAULT {
+            drive(&mut serve, &bad, 2);
+        }
+        (serve.prepare_packed_prefill_slot(0, &bad[0].1, 64)).unwrap();
+        run(&mut serve, &bad);
+        assert_eq!(tokens(&mut serve), []);
+        run(&mut serve, &bad);
+        assert!(serve.first_tokens().unwrap_err().is_fatal());
     }
 
     fn keeping(places: usize) -> Queue {

@@ -284,6 +284,11 @@ pub trait SeqEngine {
     fn first_tokens(&mut self) -> crate::Result<Vec<(usize, crate::Result<u32>)>> {
         Ok(Vec::new())
     }
+    /// The slots whose request ended since the last call because its values became NaN in a step. The step
+    /// has no token for them.
+    fn take_lost(&mut self) -> Vec<usize> {
+        Vec::new()
+    }
     /// Decode steps since the last call that ran again on a larger program.
     fn take_reruns(&mut self) -> u64 {
         0

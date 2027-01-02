@@ -1754,7 +1754,7 @@ async fn buffer_and_reply(
                 // HTTP error carrying the partial text — the client must see
                 // that the stream was cut (shed, engine fault), not a clean
                 // completion.
-                tracing::warn!(%model, error = %e, partial_chars = text.len(), "chat: stream error");
+                tracing::warn!(%model, request_id = %run.request, error = %e, partial_chars = text.len(), "chat: stream error");
                 return crate::serve::api_error_for(&e);
             }
         }
@@ -2494,11 +2494,11 @@ fn sse_response(
                         // in its own frame, and NO `[DONE]` — a client that
                         // sees the stream end without `[DONE]` knows it was
                         // cut. This is the shape vLLM uses for the same case.
-                        tracing::warn!(model = %st.model, error = %e, "chat: SSE stream error");
+                        tracing::warn!(model = %st.model, request_id = %st.run.request, error = %e, "chat: SSE stream error");
                         let body = crate::serve::openai::ApiErrorBody::new(
                             e.to_string(),
                             "server_error",
-                            None,
+                            crate::serve::stream_error_code(&e),
                             None,
                         );
                         st.done = true;

@@ -424,7 +424,12 @@ pub(super) fn seq_first_tokens(
                         let (made, stop) = (&mut *tokens_this_tick, Some(stop));
                         handle_produced_token(&mut slots[i], arena, bundle, token, 1, made, stop);
                     }
-                    Err(err) => fail_slot(&mut slots[i], arena, err),
+                    Err(err) => {
+                        if matches!(err, crate::RuntimeError::NotFinite) {
+                            crate::obs::Metrics::inc(&metrics.nan_requests);
+                        }
+                        fail_slot(&mut slots[i], arena, err);
+                    }
                 }
                 if slots[i].is_none() {
                     seq_release_slot(e, i, exports, tick_fault);
@@ -440,7 +445,7 @@ pub(super) fn seq_first_tokens(
                 tracing::warn!(
                     slot = i,
                     tokens,
-                    "a shared prefill run dropped rows: the prompt starts over"
+                    "a prefill run dropped rows or computed NaN: the prompt starts over"
                 );
             }
         }

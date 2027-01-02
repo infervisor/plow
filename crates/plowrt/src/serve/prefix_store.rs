@@ -273,13 +273,29 @@ impl PrefixStore {
             }
         }
         let from = self.users[slot].from?;
-        Some((from, entries[from].tokens.len() as u32))
+        let rows = entries[from].tokens.len() as u32;
+        // None are left if another prompt that went on from it condemned it.
+        (rows > 0).then_some((from, rows))
+    }
+
+    /// Its values became NaN: nothing it left is good, and no prompt goes on from its entry again. Its place is
+    /// free as soon as no other prompt holds it.
+    pub fn condemn(&mut self, slot: usize) {
+        self.reject(slot);
+        if let Some(from) = self.let_go(slot) {
+            self.entries.lock()[from].tokens = Box::default();
+        }
+    }
+
+    fn let_go(&mut self, slot: usize) -> Option<usize> {
+        let from = self.users[slot].from.take()?;
+        self.entries.lock()[from].held -= 1;
+        Some(from)
     }
 
     pub fn release(&mut self, slot: usize) {
-        if let Some((from, _)) = self.reject(slot) {
-            self.entries.lock()[from].held -= 1;
-        }
+        self.reject(slot);
+        self.let_go(slot);
         self.users[slot] = User::default();
     }
 
@@ -345,6 +361,23 @@ mod tests {
         };
         assert_eq!(s.take_counts(), want);
         assert_eq!(s.take_counts(), StoreCounts::default());
+    }
+
+    #[test]
+    fn nobody_goes_on_from_an_entry_that_led_to_nan() {
+        let mut s = store(2);
+        let chat = text(1, 1000);
+        serve(&mut s, &chat);
+        let longer = [&chat[..], &text(2, 300)].concat();
+        assert_eq!(run(&mut s, 0, &longer).0, 896);
+        assert_eq!(run(&mut s, 1, &longer).0, 896);
+        s.condemn(0);
+        assert_eq!(s.reject(1), None, "it starts over from nothing too");
+        s.release(0);
+        s.release(1);
+        assert!(s.entries.lock().iter().all(|e| e.held == 0));
+        assert_eq!(serve(&mut s, &longer), (0, 1));
+        assert_eq!(serve(&mut s, &longer), (1280, 0));
     }
 
     #[test]

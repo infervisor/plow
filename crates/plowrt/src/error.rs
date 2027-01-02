@@ -105,6 +105,10 @@ pub enum RuntimeError {
     #[error("distribution error: {0}")]
     Dist(String),
 
+    /// The model's values for one request became NaN. The engine goes on with the others.
+    #[error("the model computed no finite values for this request")]
+    NotFinite,
+
     #[error("{0}")]
     Msg(String),
 }

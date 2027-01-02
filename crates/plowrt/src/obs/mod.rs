@@ -69,8 +69,10 @@ pub struct Metrics {
     pub slots_active: AtomicU64,
     /// Admissions the KV budget held back (memory, not slots).
     pub kv_budget_denials: AtomicU64,
-    /// Prompts prefilled again because a shared run had no room for all their rows.
+    /// Prompts prefilled again because a shared run had no room for all their rows, or computed NaN.
     pub prefill_restarts: AtomicU64,
+    /// Requests that ended because the model's values for them became NaN.
+    pub nan_requests: AtomicU64,
     /// Decode steps that ran again because their batch needed more experts than the program has.
     pub decode_reruns: AtomicU64,
     /// Prompts that went on from a kept beginning.
@@ -157,6 +159,10 @@ impl Metrics {
         );
         self.prefill_restarts.fetch_add(
             other.prefill_restarts.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.nan_requests.fetch_add(
+            other.nan_requests.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.shed_queue
@@ -328,9 +334,12 @@ impl Metrics {
              # HELP plowrt_kv_budget_denials_total Admissions held back by the KV budget (memory, not slots).\n\
              # TYPE plowrt_kv_budget_denials_total counter\n\
              plowrt_kv_budget_denials_total {}\n\
-             # HELP plowrt_prefill_restarts_total Prompts prefilled again because a shared run had no room for all their rows.\n\
+             # HELP plowrt_prefill_restarts_total Prompts prefilled again because a shared run had no room for all their rows, or computed NaN.\n\
              # TYPE plowrt_prefill_restarts_total counter\n\
              plowrt_prefill_restarts_total {}\n\
+             # HELP plowrt_nan_requests_total Requests that ended because the model's values for them became NaN.\n\
+             # TYPE plowrt_nan_requests_total counter\n\
+             plowrt_nan_requests_total {}\n\
              # HELP plowrt_decode_reruns_total Decode steps run again because their batch needed more experts than the program has.\n\
              # TYPE plowrt_decode_reruns_total counter\n\
              plowrt_decode_reruns_total {}\n\
@@ -376,6 +385,7 @@ impl Metrics {
             g(&self.slots_capacity),
             g(&self.kv_budget_denials),
             g(&self.prefill_restarts),
+            g(&self.nan_requests),
             g(&self.decode_reruns),
             g(&self.prefix_store_hits),
             g(&self.prefix_store_tokens),

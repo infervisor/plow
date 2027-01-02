@@ -22,7 +22,7 @@ use plow_asset::tile_program::Io;
 use crate::device::neuron::{Bound, Nrt, Program, Queued, Tensor};
 use crate::exec::cpu::engine::{Chunk, PackMember};
 use crate::obs::bucket::{BucketDemand, Family};
-use crate::serve::cpu_serve::{First, SlotStep};
+use crate::serve::cpu_serve::{First, SlotStep, NOT_FINITE};
 use crate::text::sample::{Draw, SamplingLimit};
 use crate::{DeviceErrorInfo, Result, RuntimeError};
 
@@ -336,7 +336,10 @@ impl NeuronPrograms {
                 on_every_core(programs.len() as u32, execute)?;
             }
             if let Some(t) = p.sampled {
-                ids_of(&self.memory[t][0].read_queued()?.wait()?, p.limit)?;
+                let (ids, _) = ids_of(&self.memory[t][0].read_queued()?.wait()?, p.limit);
+                if ids.contains(&NOT_FINITE) {
+                    return device("a program computed NaN before there was a prompt");
+                }
             }
         }
         self.clear_state()
@@ -423,7 +426,7 @@ impl NeuronPrograms {
         let p = &self.programs[run.program];
         let t = p.sampled.expect("NeuronPacket::check found it");
         let limit = p.limit;
-        ids_of(&self.read(run, t)?, limit)
+        Ok(ids_of(&self.read(run, t)?, limit))
     }
 
     /// What a prefill sampled, if it `ends` prompts, and the rows its tiles dropped, if it counts them.
@@ -552,18 +555,18 @@ fn tile_pairs(tiles: &[Place]) -> impl Iterator<Item = bool> + '_ {
     })
 }
 
-/// The ids a run put in its `Sampled` tensor, and how many experts it needed if that is more than its
-/// program has: then it has to run again. A compiler fault can turn a whole program's values into NaN.
-fn ids_of(sampled: &[u8], limit: Option<Limit>) -> Result<(Vec<u32>, Option<u32>)> {
+/// The ids a run put in its `Sampled` tensor, [`NOT_FINITE`] for a row of NaN, and how many experts it
+/// needed if that is more than its program has: then it has to run again.
+fn ids_of(sampled: &[u8], limit: Option<Limit>) -> (Vec<u32>, Option<u32>) {
     let mut ids = words(sampled);
     let over = limit.and_then(|limit| {
         let needed = ids.pop().expect("NeuronPacket::check sized it");
         (needed > limit.most).then_some(needed)
     });
-    match ids.iter().position(|id| *id >= NAN_ID) {
-        Some(row) => device(format!("row {row} of a step computed NaN")),
-        None => Ok((ids, over)),
+    for id in ids.iter_mut().filter(|id| **id >= NAN_ID) {
+        *id = NOT_FINITE;
     }
+    (ids, over)
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -845,6 +848,8 @@ pub struct NeuronEngine {
     /// Ascending tiles, all of the same block.
     prefills: Vec<Prefill>,
     store: Option<Store>,
+    /// The place of the store that holds a slot without a prompt, to clean others with.
+    empty: Option<u32>,
     slots: Vec<Slot>,
     /// Queued since the last step.
     pending: Vec<Launch>,
@@ -944,11 +949,12 @@ impl NeuronEngine {
             }
             _ => return device("the packet's save, load and prefill do not go together"),
         };
-        let engine = NeuronEngine {
+        let mut engine = NeuronEngine {
             rungs,
             caches,
             prefills,
             store,
+            empty: None,
             slots: vec![Slot::EMPTY; slots as usize],
             pending: Vec::new(),
             prefilled: VecDeque::new(),
@@ -964,8 +970,28 @@ impl NeuronEngine {
             failed: None,
             set,
         };
+        engine.keep_empty()?;
         tracing::info!(packet = %dir.display(), core = first, context = engine.context(), slots, "trainium engine ready");
         Ok(engine)
+    }
+
+    fn keep_empty(&mut self) -> Result<()> {
+        let Some(store) = self.store.filter(|s| s.entries > 1) else {
+            return Ok(());
+        };
+        let place = store.entries - 1;
+        let run = self.set.launch_row(store.save, 0, place)?;
+        self.set.finish(run)?;
+        self.empty = Some(place);
+        Ok(())
+    }
+
+    /// A row of NaN costs its own request if its slot can be cleaned, and the engine if not.
+    fn check(&self, ids: &[u32]) -> Result<()> {
+        match ids.iter().position(|id| *id == NOT_FINITE) {
+            Some(row) if self.empty.is_none() => device(format!("row {row} of a run computed NaN")),
+            _ => Ok(()),
+        }
     }
 
     pub fn reruns(&self) -> u64 {
@@ -1082,6 +1108,7 @@ impl NeuronEngine {
             let exact = self.run_again(i, limit.exact as usize)?;
             ids = self.set.sampled(exact)?.0;
         }
+        self.check(&ids)?;
         for (row, &id) in ids.iter().enumerate() {
             let Row { slot, fed, .. } = self.steps[i].rows[row];
             if fed.is_some() {
@@ -1263,6 +1290,8 @@ impl NeuronEngine {
         self.pending.retain(|r| r.number > run.number);
         let read = self.set.prefilled(run, ends);
         let (ids, dropped) = self.latch(read)?;
+        let checked = self.check(&ids);
+        self.latch(checked)?;
         for (row, tile) in tiles {
             let slot = tile.slot as usize;
             if dropped.get(row).is_some_and(|&rows| rows > 0) {
@@ -1273,11 +1302,12 @@ impl NeuronEngine {
             }
             self.learn(slot, NextId::First(run.number), ids[row]);
             let dropped = std::mem::take(&mut self.dropped[slot]);
-            self.widest_only[slot] = !dropped.is_empty();
-            let first = match dropped.is_empty() {
-                true => First::Token(ids[row]),
-                false => First::Dropped(dropped),
+            let first = match ids[row] {
+                NOT_FINITE => First::NotFinite,
+                id if dropped.is_empty() => First::Token(id),
+                _ => First::Dropped(dropped),
             };
+            self.widest_only[slot] = !matches!(first, First::Token(_));
             self.firsts.push((slot, first));
         }
         Ok(())
@@ -1427,6 +1457,8 @@ impl NeuronEngine {
 
     /// The host knows the token `id` that `sampled` left for `slot`.
     fn learn(&mut self, slot: usize, sampled: NextId, id: u32) {
+        // A step that runs again still feeds the slot, and needs an id of the table.
+        let id = if id == NOT_FINITE { 0 } else { id };
         if self.slots[slot].next == sampled {
             self.slots[slot].next = NextId::Known(id);
         }
@@ -1461,6 +1493,7 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
         self.read_firsts()?;
         match take_first(&mut self.firsts, slot) {
             Some(First::Token(id)) => Ok(id),
+            Some(First::NotFinite) => Err(RuntimeError::NotFinite),
             _ => device("the prompt dropped rows"),
         }
     }
@@ -1471,7 +1504,16 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
         std::mem::take(&mut self.reruns)
     }
     fn places(&self) -> usize {
-        self.store.map_or(0, |s| s.entries as usize)
+        let kept = self.store.map_or(0, |s| s.entries as usize);
+        kept - usize::from(self.empty.is_some())
+    }
+    fn clean(&mut self, slot: usize) -> Result<()> {
+        let (Some(store), Some(empty)) = (self.store, self.empty) else {
+            return Ok(());
+        };
+        self.alive()?;
+        let queued = self.queue_load(store, empty as usize, slot, 0);
+        self.latch(queued)
     }
     fn save(&mut self, slot: usize, place: usize) -> Result<()> {
         self.alive()?;
@@ -1539,7 +1581,10 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
         self.submit(&slots, rung)?;
         let mut out = vec![0; self.slots.len()];
         self.complete(&mut out)?;
-        Ok(out)
+        match out.contains(&NOT_FINITE) {
+            true => Err(RuntimeError::NotFinite),
+            false => Ok(out),
+        }
     }
     fn lookahead(&self) -> usize {
         IN_FLIGHT - 1
@@ -1681,6 +1726,11 @@ mod tests {
     /// An engine of eight slots on one core with a prefill of each of `widths`. Its executables do what
     /// [`mock_run`] says.
     fn mock_engine(widths: &[u32]) -> NeuronEngine {
+        mock_store(widths, 0)
+    }
+
+    /// The same with a store, if it has `entries`.
+    fn mock_store(widths: &[u32], entries: u32) -> NeuronEngine {
         let name = format!("plowrt-neuron-{}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1734,6 +1784,13 @@ mod tests {
             let role = Role::Prefill { block: 128 };
             programs.push(program(role, tiles, vec![layers, head]));
         }
+        if entries > 0 {
+            let copies = tensor("copies".into(), entries, Kind::Copies);
+            let save = stage("save".into(), vec![copies("copies", Io::Out)]);
+            let load = stage("load".into(), vec![copies("copies", Io::In)]);
+            programs.push(program(Role::Save { entries }, 1, vec![save]));
+            programs.push(program(Role::Load { entries }, 1, vec![load]));
+        }
         let packet = NeuronPacket {
             version: plow_asset::neuron_packet::VERSION,
             target: "trn2".into(),
@@ -1753,6 +1810,9 @@ mod tests {
     /// A tile that starts with this token drops a row in the prefill of two tiles.
     const CROWDED: u32 = 77;
 
+    /// A tile that starts with this token computes NaN.
+    const BROKEN: u32 = 78;
+
     /// The token after a tile is the one it starts with plus 1,000.
     fn mock_run(neff: &str, io: &fake::Bindings) {
         let Some(tokens) = io.read("tokens") else {
@@ -1760,7 +1820,11 @@ mod tests {
         };
         let starts = tokens.chunks_exact(128).map(|tile| tile[0]);
         if neff.starts_with("head") {
-            io.write("ids", &starts.map(|s| s + 1000).collect::<Vec<_>>());
+            let id = |s| match s {
+                BROKEN => NAN_ID | 262_144,
+                s => s + 1000,
+            };
+            io.write("ids", &starts.map(id).collect::<Vec<_>>());
         } else {
             let count = |s| u32::from(s == CROWDED && neff == "layers2");
             io.write("dropped", &starts.map(count).collect::<Vec<_>>());
@@ -1837,6 +1901,36 @@ mod tests {
         queue_prompt(&mut engine, 0, 3, 10);
         queue_prompt(&mut engine, 1, 1, 11);
         assert_eq!(engine.prefilled.len(), 2);
+    }
+
+    #[test]
+    fn a_prompt_of_nan_is_fatal_if_its_slot_cannot_be_cleaned() {
+        let _alone = fake::ALONE.lock();
+        let mut engine = mock_engine(&[4]);
+        queue_prompt(&mut engine, 0, 1, BROKEN);
+        assert!(engine.first_tokens().unwrap_err().is_fatal());
+
+        let mut engine = mock_store(&[2, 4], 4);
+        assert_eq!(engine.places(), 3, "one holds the empty slot");
+        queue_prompt(&mut engine, 0, 1, BROKEN);
+        queue_prompt(&mut engine, 1, 1, 20);
+        let firsts = engine.first_tokens().unwrap();
+        assert_eq!(firsts, [(0, First::NotFinite), (1, First::Token(1020))]);
+        // A step that runs again feeds this, not an id outside the table.
+        assert_eq!(engine.slots[0].next, NextId::Known(0));
+        engine.clean(0).unwrap();
+        queue_prompt(&mut engine, 0, 1, 21);
+        assert_eq!(engine.first_tokens().unwrap(), [(0, First::Token(1021))]);
+        let ran = std::mem::take(&mut *fake::RAN.lock());
+        let narrow = ["layers2", "head2"];
+        let want = [
+            &["save"],
+            &narrow[..],
+            &narrow,
+            &["load", "layers4", "head4"],
+        ]
+        .concat();
+        assert_eq!(ran, want);
     }
 
     #[test]
@@ -2011,17 +2105,15 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_cannot_be_right_has_no_ids() {
-        let ids = |ids: [u32; 3], limit| {
-            let ids = ids_of(&ids.map(u32::to_le_bytes).concat(), limit);
-            ids.map_err(|e| e.to_string())
-        };
-        assert_eq!(ids([0, 262_143, 56], None).unwrap().0, [0, 262_143, 56]);
-        assert!(ids([7, NAN_ID, 0], None).unwrap_err().contains("row 1"));
+    fn a_row_of_nan_has_no_id_of_its_own() {
+        let ids = |ids: [u32; 3], limit| ids_of(&ids.map(u32::to_le_bytes).concat(), limit);
+        assert_eq!(ids([0, 262_143, 56], None).0, [0, 262_143, 56]);
+        // The flag comes with whatever id the head then found.
+        let nan = NAN_ID | 262_144;
+        assert_eq!(ids([7, nan, 0], None).0, [7, NOT_FINITE, 0]);
         let limit = Some(Limit { most: 92, exact: 1 });
-        let fits = (vec![0, 262_143], None);
-        assert_eq!(ids([0, 262_143, 92], limit).unwrap(), fits);
-        assert_eq!(ids([0, 5, 93], limit).unwrap().1, Some(93));
+        assert_eq!(ids([0, 262_143, 92], limit), (vec![0, 262_143], None));
+        assert_eq!(ids([NAN_ID, 5, 93], limit), (vec![NOT_FINITE, 5], Some(93)));
     }
 
     #[test]

@@ -4901,7 +4901,7 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
 #[cfg(feature = "cpu")]
 mod queued_ahead {
     use super::*;
-    use crate::serve::cpu_serve::tests::{limited, queue};
+    use crate::serve::cpu_serve::tests::{breaking, limited, queue, POISON};
 
     const SLUG: &str = "queue";
 
@@ -5017,6 +5017,42 @@ mod queued_ahead {
         assert!(state.refuse_sampling(SLUG, &warm).is_some());
         install(None);
         assert!(state.refuse_sampling(SLUG, &warm).is_none());
+    }
+
+    #[test]
+    fn nan_fails_its_own_request_with_an_error() {
+        let (state, mut slots) = (state(), empty());
+        let engine = crate::serve::engine::ServeEngine::Cpu(breaking(1, 22));
+        state.install_gpu_engine(SLUG.into(), engine);
+        let mut clients = Vec::new();
+        for (slot, rows) in [20, 20, 24].into_iter().enumerate() {
+            let (request, rx) = request(rows, 6);
+            slots[slot] = request;
+            clients.push(rx);
+        }
+        slots[2].as_mut().unwrap().prompt_ids[9] = POISON;
+        for _ in 0..30 {
+            assert!(tick(&state, &mut slots).0.is_none());
+        }
+        assert!(slots.iter().all(Option::is_none));
+        let ends = clients.iter_mut().map(|rx| {
+            let mut tokens = 0;
+            loop {
+                match rx.try_recv().unwrap() {
+                    StreamChunk::Token { .. } => tokens += 1,
+                    StreamChunk::Done { .. } => return (tokens, None),
+                    StreamChunk::Err(e) => return (tokens, Some(e.to_string())),
+                }
+            }
+        });
+        let nan = || Some(crate::RuntimeError::NotFinite.to_string());
+        assert_eq!(
+            ends.collect::<Vec<_>>(),
+            [(6, None), (3, nan()), (0, nan())]
+        );
+        let metrics = state.model_metrics(SLUG);
+        assert_eq!(metrics.nan_requests.load(Ordering::Relaxed), 2);
+        assert!(metrics.prefill_restarts.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
