@@ -159,9 +159,10 @@ run follows the one before, a few seconds in all:
 | the same with the new plan of the experts | 132.4 | **74.3** |
 | 16,384 reach, a prompt of 15,872 tokens, first version | 141.3 | 93.9 |
 | the same with the new norms and the new plan | 141.2 | 85.6 |
-| both reaches from plowc's own plan, 4,096 and 16,384 | | **73.8** and **82.1** |
+| both reaches from plowc's own plan, 4,096 and 16,384 | | 73.8 and 82.1 |
+| with two steps in the global layers and the MLP's last product beside an exchange | 132.5 and 141.4 | **72.2** and **82.6** |
 
-- The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.58 at 4,096 reach. With four runs of 512 it is 0.33.
+- The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.60 at 4,096 reach. With four runs of 512 it is 0.33.
 - Attention is exact at far positions: layers 10, 11 and 29 over all 15,872 rows of a real prompt, results and caches byte-equal to
   runs of 512 rows. A 4K build as a control differs from block 36 on. What follows attention rounds differently, by 0.6 to 0.8%.
 - That rounding can change a token. On this prompt FP32 gives one token 97%; the wide run has another first in the three orders of the
@@ -174,14 +175,16 @@ run follows the one before, a few seconds in all:
   | 512-row runs | 96.4% | 0.164 |
   | wide, first version | 96.8% | 0.192 |
   | wide, new norms | 97.1% | 0.188 |
+  | wide, state of 72.2 ms, one order | 97.3% | 0.178 |
 
 - KL by the length of the prompt, four natural texts each, three orders: 1,024 tokens 0.353 with 512-row runs and 0.467 wide, 4,096
   0.342 and 0.386, 8,192 0.295 and 0.348, 15,872 0.185 and 0.215; vLLM 0.579, 0.346, 0.284, 0.274.
 - **No loss against 512-row runs.** 63,583 rows of 70 prompts up to about 3,500 tokens, next-token distribution against FP32, paired:
   a second order of today's form differs by 0.000 (-0.013 to 0.013) in KL and 0.19 points in top-1, the wide form by -0.004 and -0.015
   in two orders, and +0.28 and +0.45 points. So the KL in the table above is the scatter of 1,175 positions.
-- **Not safe to serve yet.** The trace check finds 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
-  programs with layers. In the traced runs every pair came in the right order.
+- **Not safe to serve yet.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
+  programs with layers; in the traced runs every pair came in the right order. They came from tiles made anew in the loop over the
+  experts' outputs. With one set of tiles a sliding and a global layer have none. The whole packet is not checked yet.
 - Tensor has two speeds: 0.422 and 0.514 ns a BF16 column, 0.212 and 0.257 at the double rate. A program is fast for its first 10 to
   360 us and slow for about 91% of its product time, in traces of several layers. So a short benchmark flatters a kernel.
 - Ten minutes without a pause, real rows: the chip runs above its power limit for about four minutes and then holds it. The 512-row
