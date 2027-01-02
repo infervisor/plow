@@ -10,6 +10,14 @@ use crate::tile_program::dtype_name;
 
 pub const VERSION: u32 = 5;
 
+fn one() -> u32 {
+    1
+}
+
+fn is_one(block: &u32) -> bool {
+    *block == 1
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepPlan {
@@ -18,8 +26,11 @@ pub struct StepPlan {
     /// `IsaLevel::arch_flag()`.
     pub target: String,
     pub cores: u32,
-    /// Sequences the step runs.
+    /// Sequences the step runs. In a prefill, blocks of them.
     pub rows: u32,
+    /// Positions of each: 1 unless it says so, in a prefill 128.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub block: u32,
     /// Positions the caches hold per row.
     pub context: u32,
     /// The compiler schedules a longer program badly; `step_program.py` refuses to build one.
@@ -137,7 +148,9 @@ pub struct Span {
     pub row: u32,
 }
 
-/// An op on named SBUF values, `[128, tiles, rows]` unless said otherwise. `hidden` is the residual
+/// An op on named SBUF values, `[128, tiles, rows]` unless said otherwise. A prefill has `rows x block` rows:
+/// each core norms, routes and sums its own share of them, and multiplies all. `Gather` and `Scatter` lead from
+/// one to the other. `hidden` is the residual
 /// stream; `branches` holds the dense MLP's output, then the experts'.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -309,6 +322,87 @@ pub enum Op {
     /// `ln(value scale)` per block.
     Truncate {
         slot: u32,
+    },
+    /// Load what the host wrote for the blocks of a run, and the tables of `PlanPieces`. `tile_index` says where
+    /// each block reads and writes; writes of an unused one go past the end.
+    TileInputs {},
+    /// `Embedding` of this core's rows of `tokens`.
+    EmbedTiles {
+        scale: f32,
+    },
+    /// This core's rows of `values` become all rows of them. `parts`: in as many exchanges, by features.
+    Gather {
+        values: Vec<String>,
+        parts: u32,
+    },
+    /// Sum all rows of `x` over the cores; each keeps its own. `groups`: in as many exchanges, by rows, so
+    /// that the first leave while later ones are computed.
+    Scatter {
+        x: String,
+        out: String,
+        groups: u32,
+    },
+    /// Each block attends over its sequence's ring of sealed blocks, then over the earlier blocks of its
+    /// sequence in this run and itself.
+    AttendTilesSliding {
+        slot: u32,
+        out: String,
+    },
+    /// The same over the first `blocks` blocks that this core holds of a sequence, then sum over the half.
+    AttendTilesGlobal {
+        slot: u32,
+        blocks: u32,
+        out: String,
+    },
+    /// Quantize the blocks' keys and values and write them, open blocks unquantized too.
+    KeepTilesSliding {
+        slot: u32,
+    },
+    KeepTilesGlobal {
+        slot: u32,
+    },
+    /// A power of two per row of `x` that keeps it inside FP8, and in `out` one over it.
+    ScaleRows {
+        x: String,
+        out: String,
+    },
+    /// `Router`, but of level experts exactly as many as fit into eight, and none for a row behind the last
+    /// token of its block.
+    RouteTiles {
+        x: String,
+        expert_scale: Columns,
+        out: String,
+    },
+    /// `out = x / from * to`: another reader's norm of the same residual stream.
+    Regain {
+        x: String,
+        from: Columns,
+        to: Columns,
+        out: String,
+    },
+    /// Cut each expert's rows into pieces of 64 and deal them to `passes` passes in `lanes` lanes. The next
+    /// piece of an expert comes behind the one before in its lane and needs no load. Rows without a place are
+    /// counted in `refused`, per block.
+    PlanPieces {
+        passes: u32,
+        lanes: u32,
+    },
+    /// Those experts on those rows. `skip_empty`: a pass without rows does not run.
+    ExpertPieces {
+        x: String,
+        experts: LayerExperts,
+        passes: u32,
+        lanes: u32,
+        skip_empty: bool,
+        act: String,
+        out: String,
+    },
+    /// Give the host the rows that all layers refused, per block.
+    CountRefused {},
+    /// The last row of each block that ends a prompt, on every core.
+    LastRows {
+        x: String,
+        out: String,
     },
     /// Copy a part of a sequence between its caches and a copy beside them.
     CopySlot {

@@ -53,6 +53,7 @@ pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
         context: r.context,
         keep_hidden: r.keep_hidden,
         entries: r.entries,
+        prefill: None,
     };
     let step = lower(level, &serde_json::from_str(&text)?, &sites, &spec)?;
     for (node, n) in count_sites(&step) {

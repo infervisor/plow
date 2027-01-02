@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use hwspec::aws::isa::PARTITIONS;
-use plow_asset::step_plan::{Columns, LayerExperts, Tiles};
+use plow_asset::step_plan::{Columns, LayerExperts, ModelShape, Tiles};
 
 use super::{Chip, CHUNK};
 use crate::checkpoint::TensorReader;
@@ -437,6 +437,58 @@ impl Packer<'_> {
         Ok(())
     }
 
+    /// `expert_table [layers x experts, piece_columns]` BF16, for the prefill: the scales of gate and up, then from
+    /// the next whole tile on those of down, times what brings the expert's largest possible output to 230 in FP8,
+    /// and before them one over that. Its hidden values come as FP8 of norm 16 per root of their number, so an output
+    /// is at most that times the longest row of weights.
+    pub(super) fn expert_table(&self, stack: u32, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.chip.shape;
+        let (e, h, w) = (
+            s.experts as usize,
+            (s.hidden * PARTITIONS) as usize,
+            s.expert_hidden as usize,
+        );
+        let (inner, first) = (w * self.chip.stacks() as usize, stack as usize * w);
+        let (wide, outputs) = (piece_columns(s) as usize, down_column(s) as usize);
+        let value = self.halved.map(fp8);
+        let norm = (16.0 * (w as f64).sqrt()) as f32;
+        for l in 0..self.layers {
+            let gate_up = self.float(&self.layer(l, "experts.gate_up_proj.weight_scale"))?;
+            let scale = self.float(&self.layer(l, "experts.down_proj.weight_scale"))?;
+            if gate_up.len() != e * 2 * inner || scale.len() != e * h {
+                return Err(format!("layer {l}: expert scales of another shape"));
+            }
+            let down = self.layer(l, "experts.down_proj");
+            let down = self.bytes(&down, "F8_E4M3", &[e, h, inner])?;
+            let mut packed = vec![0f32; e * wide];
+            for (x, row) in packed.chunks_exact_mut(wide).enumerate() {
+                for (half, to) in [0, w].into_iter().enumerate() {
+                    let of = &gate_up[(x * 2 + half) * inner + first..][..w];
+                    row[to..to + w]
+                        .iter_mut()
+                        .zip(of)
+                        .for_each(|(r, v)| *r = 2.0 * v);
+                }
+                let (row, to) = row.split_at_mut(outputs);
+                let mut largest = 0f32;
+                for (i, to) in to.iter_mut().enumerate() {
+                    let codes = &down[(x * h + i) * inner + first..][..w];
+                    let square: f32 = codes.iter().map(|c| value[*c as usize].powi(2)).sum();
+                    *to = 2.0 * scale[x * h + i];
+                    largest = largest.max(square.sqrt() * *to);
+                }
+                let fit = 230.0 / (norm * largest);
+                if !fit.is_finite() {
+                    return Err(format!("layer {l}, expert {x}: no output at all"));
+                }
+                to.iter_mut().for_each(|v| *v *= fit);
+                row[2 * w] = 1.0 / fit;
+            }
+            write(out, &bf16_bytes(&packed))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn embedding(&self, out: &mut dyn Write) -> Packed<()> {
         let name = format!("{}embed_tokens.weight", self.prefix);
         write(out, &self.bytes(&name, "BF16", &self.vocabulary())?)
@@ -452,6 +504,39 @@ impl Packer<'_> {
 
 fn write(out: &mut dyn Write, bytes: &[u8]) -> Packed<()> {
     out.write_all(bytes).map_err(|e| e.to_string())
+}
+
+/// The first column of `expert_table` for outputs.
+fn down_column(s: &ModelShape) -> u32 {
+    (2 * s.expert_hidden + 1).next_multiple_of(PARTITIONS)
+}
+
+pub(super) fn piece_columns(s: &ModelShape) -> u32 {
+    down_column(s) + s.hidden * PARTITIONS
+}
+
+/// The value of a trn2 `float8_e4m3` code.
+fn fp8(code: u8) -> f32 {
+    let (exponent, mantissa) = (i32::from(code >> 3 & 15), f32::from(code & 7));
+    let size = match exponent {
+        0 => mantissa / 8.0 * 2f32.powi(-6),
+        _ => (1.0 + mantissa / 8.0) * 2f32.powi(exponent - 7),
+    };
+    if code & 0x80 == 0 {
+        size
+    } else {
+        -size
+    }
+}
+
+/// Nearest BF16, ties to even.
+pub(super) fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+    let nearest = |v: &f32| {
+        let bits = v.to_bits();
+        let up = bits & 0x8000 != 0 && bits & 0x17fff != 0;
+        ((bits >> 16) as u16 + u16::from(up)).to_le_bytes()
+    };
+    values.iter().flat_map(nearest).collect()
 }
 
 pub(super) fn le_bytes(values: &[f32]) -> Vec<u8> {

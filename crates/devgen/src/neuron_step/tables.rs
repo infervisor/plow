@@ -9,7 +9,7 @@ use crate::config::Cfg;
 
 const P: usize = BLOCK as usize;
 /// Added to a score the softmax must drop: `exp` of it is zero in FP32.
-const MASKED: f32 = -1e9;
+pub(super) const MASKED: f32 = -1e9;
 /// The same for a block of a global layer, where the score is also multiplied.
 pub(super) const MASKED_BLOCK: f32 = -200.0;
 
@@ -38,7 +38,7 @@ pub(super) fn no_position(s: &ModelShape) -> Vec<f32> {
 
 /// Angles per partition: pairs `(i, i + half)` of a head of `dim` rotate, the first `rotary / 2` of
 /// them by `position / theta^(2i / dim)`.
-fn angles(position: u32, theta: f64, dim: u32, rotary: u32) -> [f64; P] {
+pub(super) fn angles(position: u32, theta: f64, dim: u32, rotary: u32) -> [f64; P] {
     std::array::from_fn(|i| match i < (rotary / 2) as usize {
         true => f64::from(position) / theta.powf((2 * i) as f64 / f64::from(dim)),
         false => 0.0,
@@ -126,17 +126,17 @@ fn first_open_row(chip: &Chip, group_rank: u32) -> u32 {
 }
 
 /// Where sequence `slot` lies in the caches, in rows of each tensor and relative to its layer's first.
-struct Place {
-    open: u32,
-    kv: u32,
-    scale: u32,
-    global_open: u32,
-    global: u32,
+pub(super) struct Place {
+    pub(super) open: u32,
+    pub(super) kv: u32,
+    pub(super) scale: u32,
+    pub(super) global_open: u32,
+    pub(super) global: u32,
 }
 
 /// A core keeps first the open blocks it attends over when every slot is stepped. Sliding caches lie in
 /// groups of slots, which then load together.
-fn place(chip: &Chip, group_rank: u32, slot: u32) -> Place {
+pub(super) fn place(chip: &Chip, group_rank: u32, slot: u32) -> Place {
     let (s, slots) = (&chip.shape, chip.slots);
     let (group, row) = (slot / s.slot_group, slot % s.slot_group);
     let open = group * BLOCK * s.slot_group + row;

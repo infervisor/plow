@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use plow_asset::neuron_packet::{Kind, Limit, Place, PlacedTensor, Role};
+use plow_asset::neuron_packet::{Kind, Limit, Place, PlacedTensor, Role, TileState};
 use plow_asset::step_plan::Span;
 
 use super::*;
@@ -59,6 +59,7 @@ fn spec(rows: &[u32], context: u32) -> StepSpec {
         context,
         keep_hidden: false,
         entries: 0,
+        prefill: None,
     }
 }
 
@@ -845,4 +846,248 @@ fn a_cut_sequence_keeps_the_blocks_before_it() {
     let keep = tables::keep(&chip, 1, 6);
     assert_eq!(keep.len(), 128 * 8);
     assert_eq!(keep[8..16], [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, -200.0, -200.0]);
+}
+
+fn with_prefill(reach: &[u32], sites: &RewriteSites) -> Result<NeuronStep, String> {
+    let spec = StepSpec {
+        prefill: Some(PrefillSpec {
+            tiles: 4,
+            reach: reach.into(),
+        }),
+        ..spec(&[1, 32], 16384)
+    };
+    lower(IsaLevel::Trn2, &config(|_| ()), sites, &spec)
+}
+
+#[test]
+fn a_prefill_lowers_every_fusion_that_a_decode_does() {
+    let step = with_prefill(&[], sites()).unwrap();
+    let of = |role: &str| -> BTreeSet<(String, String)> {
+        let plans = step.plans.iter().filter(|p| p.name.starts_with(role));
+        let sites = plans.flat_map(|p| &p.ops).flat_map(|o| &o.fused);
+        sites.map(|s| (s.node.clone(), s.weight.clone())).collect()
+    };
+    assert_eq!(of("prefill"), of("decode_r32"));
+    assert!(!of("prefill").is_empty());
+}
+
+#[test]
+fn a_prefill_has_ten_layers_a_stage_and_its_head_alone() {
+    let step = with_prefill(&[4096, 8192], sites()).unwrap();
+    let program = step.packet.programs.last().unwrap();
+    assert_eq!(program.role, Role::Prefill { block: 128 });
+    assert_eq!((program.rows, program.slots), (4, 32));
+    let stages: Vec<_> = (0..4)
+        .map(|i| plan(&step, &format!("prefill_r4_c16384_{i}")))
+        .collect();
+    assert_eq!(program.stages.len(), stages.len());
+    for (i, p) in stages.iter().enumerate() {
+        assert_eq!((p.rows, p.block), (4, 128));
+        let attends = ["attend_tiles_sliding", "attend_tiles_global"];
+        let layers = p
+            .ops
+            .iter()
+            .filter(|o| attends.contains(&name(&o.op).as_str()));
+        let layers: Vec<u32> = layers.map(|o| o.layer.unwrap()).collect();
+        let first = 10 * i as u32;
+        let want: Vec<u32> = (first..first + 10).filter(|l| *l < 30).collect();
+        assert_eq!(layers, want, "stage {i}");
+    }
+    let head: Vec<String> = stages[3].ops.iter().map(|o| name(&o.op)).collect();
+    assert_eq!(
+        head,
+        ["head_inputs", "receive", "last_rows", "head", "next_token"]
+    );
+
+    // A form of less reach is the same program but for the global blocks it reads.
+    for (i, stage) in program.stages.iter().enumerate() {
+        let reaches: Vec<u32> = stage.short.iter().map(|s| s.reach).collect();
+        assert_eq!(reaches, if i < 3 { vec![4096, 8192] } else { vec![] });
+        for short in &stage.short {
+            let other = plan(&step, short.neff.strip_suffix(".neff").unwrap());
+            assert_eq!(other.args, stages[i].args);
+            for (a, b) in other.ops.iter().zip(&stages[i].ops) {
+                match (&a.op, &b.op) {
+                    (
+                        Op::AttendTilesGlobal { blocks, .. },
+                        Op::AttendTilesGlobal { blocks: all, .. },
+                    ) => assert_eq!((*blocks, *all), (short.reach / 512, 32)),
+                    _ => assert_eq!(a, b),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prefill_changes_nothing_in_the_decode() {
+    let with = with_prefill(&[4096], sites()).unwrap();
+    let without = lower(
+        IsaLevel::Trn2,
+        &config(|_| ()),
+        sites(),
+        &spec(&[1, 32], 16384),
+    )
+    .unwrap();
+    assert_eq!(with.plans[..without.plans.len()], without.plans);
+    let (a, b) = (&with.packet, &without.packet);
+    assert_eq!(a.programs[..b.programs.len()], b.programs);
+    assert_eq!(a.tensors[..b.tensors.len()], b.tensors);
+    // It brings its own tables, and one weight file per stack.
+    let weights = a.tensors[b.tensors.len()..]
+        .iter()
+        .filter(|t| matches!(&t.kind, Kind::Weight { file } if file.starts_with("expert_table")));
+    let bytes: Vec<_> = weights.map(|t| t.bytes().unwrap()).collect();
+    assert_eq!(bytes, [30 * 128 * 3200 * 2; 4]);
+}
+
+#[test]
+fn a_prefill_that_is_not_covered_is_refused() {
+    for (tiles, reach) in [
+        (2, vec![]),
+        (8, vec![]),
+        (4, vec![4096, 4096]),
+        (4, vec![8192, 4096]),
+        (4, vec![1000]),
+        (4, vec![0]),
+        (4, vec![16384]),
+    ] {
+        let spec = StepSpec {
+            prefill: Some(PrefillSpec {
+                tiles,
+                reach: reach.clone(),
+            }),
+            ..spec(&[32], 16384)
+        };
+        let refused = lower(IsaLevel::Trn2, &config(|_| ()), sites(), &spec);
+        assert!(refused.is_err(), "{tiles} blocks, {reach:?}");
+    }
+}
+
+/// A prefill must leave a block where the decode would have written each of its tokens.
+#[test]
+fn a_block_goes_where_the_decode_keeps_its_tokens() {
+    let (_, chip) = chip(32, 16384);
+    let run = Run::new(chip, 4).unwrap();
+    let s = &chip.shape;
+    let (columns, slots) = (tiles::INDEX_COLUMNS as usize, chip.slots);
+    for group in 0..4 {
+        for block in [0, 1, 8, 9, 31, 127] {
+            let entry = run.index_entry(group, block);
+            let at = |state: TileState, slot: u32| {
+                &entry[((state as u32 * slots + slot) as usize) * columns..][..columns]
+            };
+            for slot in [0, 5, 31] {
+                let first = tables::cache_row(&chip, group, slot, Some(block * BLOCK));
+                let [open, value, value_scale, global_open, ..] = first;
+                for state in [TileState::Full, TileState::FullEnd, TileState::Open] {
+                    let row = at(state, slot);
+                    // The ring holds keys, then values.
+                    assert_eq!(row[1] + s.ring_blocks, value);
+                    assert_eq!((row[2], row[4], row[7]), (open, value_scale, global_open));
+                    let seal = tables::seal_row(&chip, group, slot, block);
+                    let whole = state != TileState::Open;
+                    if whole {
+                        assert_eq!((row[1], row[4], row[5]), (seal[2], seal[3], seal[4]));
+                    } else {
+                        assert_eq!(row[5], row[4]);
+                    }
+                    let end = s.global_layers * BLOCK * slots * s.global_blocks;
+                    let held = whole && block % 4 == group;
+                    assert_eq!(row[8], if held { seal[5] } else { 3 * end });
+                    let ends = state != TileState::Full;
+                    assert_eq!(row[10], if ends { slot } else { slots });
+                }
+                let unused = at(TileState::Unused, slot);
+                let parked = tables::cache_row(&chip, group, slot, None);
+                assert_eq!(unused[1], parked[1]);
+                assert_eq!(
+                    (unused[2], unused[4], unused[7]),
+                    (parked[0], parked[2], parked[3])
+                );
+                assert_eq!(unused[10], slots);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_block_sees_the_eight_before_it() {
+    let (_, chip) = chip(32, 16384);
+    let run = Run::new(chip, 4).unwrap();
+    for block in [0, 3, 8, 9, 40] {
+        let row = &run.mask_entry(block)[..36];
+        for slot in 0..9u32 {
+            let seen = (block.saturating_sub(8)..block).any(|b| b % 9 == slot);
+            assert_eq!(
+                row[slot as usize] == 0.0,
+                seen,
+                "block {block}, ring {slot}"
+            );
+            for d in 1..4u32 {
+                let of = block >= d && (block - d) % 9 == slot;
+                let got = row[(d * 9 + slot) as usize];
+                assert_eq!(got, if of { -1.0 } else { 0.0 });
+            }
+        }
+    }
+}
+
+#[test]
+fn every_row_of_a_run_has_a_core_and_its_last_token_one() {
+    let (_, chip) = chip(32, 16384);
+    let run = Run::new(chip, 4).unwrap();
+    for within in [0, 63, 64, 127] {
+        let mut valid = vec![0; 4];
+        let mut last = vec![vec![]; 4];
+        for core in 0..8 {
+            let first = core * run.own_rows() % BLOCK;
+            let rows = run.valid_entry(first, within);
+            valid[run.own_tile(core) as usize] += rows.iter().sum::<f32>() as u32;
+            let (row, here) = run.last_entry(core, within);
+            for tile in 0..4 {
+                if here[tile] == 1.0 {
+                    last[tile].push(core * run.own_rows() + row[tile]);
+                }
+            }
+        }
+        assert_eq!(valid, [within + 1; 4]);
+        let want: Vec<_> = (0..4).map(|t| vec![t * BLOCK + within]).collect();
+        assert_eq!(last, want);
+    }
+}
+
+#[test]
+fn a_pass_takes_the_next_piece_of_its_lane() {
+    let (_, chip) = chip(32, 16384);
+    let run = Run::new(chip, 4).unwrap();
+    let numbers = run.piece_numbers(1);
+    let row = &numbers[3 * run.number_columns() as usize..][..run.number_columns() as usize];
+    assert_eq!(row[..5], [3.0, 4.0, 1.0, 1.0, 0.0]);
+    let pieces: Vec<u32> = row[13..13 + 84].iter().map(|v| *v as u32).collect();
+    let mut all = pieces.clone();
+    all.sort_unstable();
+    assert_eq!(all, (0..84).collect::<Vec<_>>());
+    for (pass, piece) in pieces.iter().enumerate().skip(6) {
+        assert_eq!(*piece, pieces[pass - 6] + 1, "pass {pass}");
+    }
+}
+
+#[test]
+fn bf16_is_the_nearest() {
+    let of = |v: f32| {
+        let b = weights::bf16_bytes(&[v]);
+        f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)
+    };
+    let step = 2f32.powi(-7);
+    for (v, want) in [
+        (1.0, 1.0),
+        (1.0 + 0.49 * step, 1.0),
+        (1.0 + 0.5 * step, 1.0),
+        (1.0 + 0.51 * step, 1.0 + step),
+        (1.0 + 1.5 * step, 1.0 + 2.0 * step),
+        (-(2.0 - 0.25 * step), -2.0),
+    ] {
+        assert_eq!(of(v), want, "{v}");
+    }
 }

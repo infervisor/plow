@@ -8,7 +8,9 @@
 //! chose, as far as the program has slots for them.
 
 mod packet;
+mod prefill;
 mod tables;
+mod tiles;
 mod weights;
 
 use hwspec::aws::isa::PARTITIONS;
@@ -24,6 +26,8 @@ use crate::rewrite_lower::{require_site, Lowering};
 use crate::RewriteSites;
 
 pub use packet::NeuronStep;
+use packet::Prefill;
+use tiles::Run;
 use weights::{Packing, Split};
 
 /// Four buffers of 144 tiles keep the Tensor Engine fed (docs/bringup/isa/trn2.md §4).
@@ -56,6 +60,17 @@ pub struct StepSpec {
     pub keep_hidden: bool,
     /// How many copies of a slot's whole blocks there is room for beside the caches.
     pub entries: u32,
+    pub prefill: Option<PrefillSpec>,
+}
+
+/// A program that fills the caches with blocks of prompts.
+#[derive(Clone, Debug)]
+pub struct PrefillSpec {
+    /// Blocks of 128 positions a run.
+    pub tiles: u32,
+    /// Positions that faster forms of it read, ascending, each below the context. plowrt takes the first that
+    /// covers a run.
+    pub reach: Vec<u32>,
 }
 
 /// The slots a core has for listed experts, in three groups: those a batch usually fills, then up to those
@@ -558,13 +573,10 @@ impl Plan<'_> {
 }
 
 impl Plan<'_> {
-    fn embedding(&mut self, cfg: &Cfg) -> Result<(), String> {
+    fn embedding(&mut self, cfg: &Cfg, op: impl Fn(f32) -> Op) -> Result<(), String> {
         let table = format!("{}embed_tokens.weight", cfg.prefix);
         let site = (Lowering::EmbeddingScale, table.as_str());
-        let op = Op::Embedding {
-            scale: cfg.emb_scale,
-        };
-        self.push(None, op, &[site])
+        self.push(None, op(cfg.emb_scale), &[site])
     }
 
     fn first_norm(&mut self, cfg: &Cfg, first: &Layer, start: &NextLayer) -> Result<(), String> {
@@ -694,7 +706,7 @@ fn decode(
     let first = layers.first().ok_or("no layers")?;
     let by_slot = chip.rows < chip.slots;
     plan.push(None, Op::StepInputs { by_slot }, &[])?;
-    plan.embedding(cfg)?;
+    plan.embedding(cfg, |scale| Op::Embedding { scale })?;
     plan.first_norm(cfg, first, &NextLayer::of(first, chip, experts))?;
     for (i, l) in layers.iter().enumerate() {
         let next = layers.get(i + 1);
@@ -811,7 +823,32 @@ pub fn lower(
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
-    NeuronStep::new(level, cfg, rungs, spec, steps, pack)
+    let prefill = |p: &PrefillSpec| {
+        let widest = rungs.last().ok_or("no rung")?;
+        let run = Run::new(*widest, p.tiles)?;
+        let whole = |reach: &u32| reach % (BLOCK * widest.cores_per_half) == 0;
+        let ends = p
+            .reach
+            .iter()
+            .copied()
+            .chain([spec.context])
+            .collect::<Vec<_>>();
+        if !p.reach.iter().all(whole) || ends[0] == 0 || ends.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(format!(
+                "not ascending multiples of 512 below the context: {:?}",
+                p.reach
+            ));
+        }
+        let stages = |reach| prefill::prefill(sites, &cfg, &run, reach, &layers, &head);
+        let short = p.reach.iter().map(|r| Ok((*r, stages(*r)?)));
+        Ok(Prefill {
+            run,
+            stages: stages(spec.context)?,
+            short: short.collect::<Result<_, String>>()?,
+        })
+    };
+    let prefill = spec.prefill.as_ref().map(prefill).transpose()?;
+    NeuronStep::new(level, cfg, rungs, spec, steps, prefill, pack)
 }
 
 fn step_plan(
@@ -828,6 +865,7 @@ fn step_plan(
         target: level.arch_flag().into(),
         cores: chip.cores,
         rows: chip.rows,
+        block: 1,
         context,
         max_instructions: MAX_INSTRUCTIONS,
         loads: LOADS,

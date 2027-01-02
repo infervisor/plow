@@ -7,17 +7,27 @@ use hwspec::aws::isa::Dtype::{self, Bf16, Fp32, Fp8E4m3, Int32, Uint32};
 use hwspec::aws::isa::{NeuronIsa, PARTITIONS};
 use hwspec::IsaLevel;
 use plow_asset::neuron_packet::{
-    Binding, Kind, Limit, NeuronPacket, PlacedTensor, Program, Role, Stage, Table, IN_PLACE,
-    VERSION,
+    Binding, Kind, Limit, NeuronPacket, PlacedTensor, Program, Role, Short, Stage, Table,
+    TileState, IN_PLACE, VERSION,
 };
 use plow_asset::step_plan::{Arg, Cache, Op, Span, StepOp, StepPlan, RANK_COLUMNS};
 use plow_asset::tile_program::{bytes_of, Io};
 
 use super::tables::{self, StoreColumn, CACHE_COLUMNS, SEAL_COLUMNS, SLOT_COLUMNS, STORE_COLUMNS};
-use super::weights::{halved, le_bytes, Files, Packer, Packing, EXPERT_LAYERS};
+use super::tiles::{self, Run, INDEX_COLUMNS};
+use super::weights::{
+    bf16_bytes, halved, le_bytes, piece_columns, Files, Packer, Packing, EXPERT_LAYERS,
+};
 use super::{step_plan, Chip, ExpertSlots, Experts, Step, StepSpec, BLOCK, CHUNK, TOP_K};
 use crate::checkpoint::TensorReader;
 use crate::config::Cfg;
+
+/// A prefill to add: the stages of its longest form, and of those that read fewer positions.
+pub(super) struct Prefill {
+    pub(super) run: Run,
+    pub(super) stages: Vec<Vec<StepOp>>,
+    pub(super) short: Vec<(u32, Vec<Vec<StepOp>>)>,
+}
 
 /// The name neuronx-cc gives the first tensor a program allocates and returns.
 const SAMPLED: &str = "output_0";
@@ -32,6 +42,7 @@ pub struct NeuronStep {
     rungs: Vec<Chip>,
     context: u32,
     entries: u32,
+    run: Option<Run>,
     pack: Packing,
 }
 
@@ -41,6 +52,8 @@ enum Share {
     Core,
     /// One per HBM stack: both of its cores read it at the full rate.
     Stack,
+    /// One per half of the chip, for what the host writes: fewer writes, and the far stack reads it slower.
+    Half,
 }
 
 /// What a program sees under an argument's name.
@@ -50,8 +63,16 @@ struct Use {
     dtype: Dtype,
     shape: Vec<u32>,
     share: Share,
-    /// Given the holder's number: a core or a stack.
+    /// Given the holder's number: a core, a stack or a half.
     kind: Box<dyn Fn(u32) -> Kind>,
+    slice: Option<Slice>,
+}
+
+/// The part of a tensor that a core's program takes.
+struct Slice {
+    shape: Vec<u32>,
+    /// In bytes, by core.
+    at: Box<dyn Fn(u32) -> u64>,
 }
 
 fn used(
@@ -67,6 +88,14 @@ fn used(
         shape: shape.into(),
         share,
         kind,
+        slice: None,
+    }
+}
+
+impl Use {
+    /// Its shape in the program.
+    fn taken(&self) -> &[u32] {
+        self.slice.as_ref().map_or(&self.shape, |s| &s.shape)
     }
 }
 
@@ -131,6 +160,40 @@ fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
         ),
         Op::Truncate { .. } => (vec!["keep", "slot_row"], vec!["global_scale"]),
         Op::CopySlot { from, to, .. } => (vec![&from.tensor, "store_row"], vec![&to.tensor]),
+        Op::TileInputs {} => (
+            vec![
+                "tile_index",
+                "own_index",
+                "tile_mask",
+                "tile_pairs",
+                "tile_full",
+                "tile_rope",
+                "tile_rows",
+                "triangle",
+                "piece_numbers",
+                "piece_masks",
+            ],
+            vec![],
+        ),
+        Op::EmbedTiles { .. } => (vec!["embedding", "tokens"], vec![]),
+        Op::AttendTilesSliding { .. } => (vec!["sliding_kv"], vec![]),
+        Op::AttendTilesGlobal { .. } => (vec!["global_kv"], vec![]),
+        Op::KeepTilesSliding { .. } => (
+            vec![],
+            vec![
+                "sliding_kv",
+                "sliding_open",
+                "sliding_k_scale",
+                "sliding_v_scale",
+            ],
+        ),
+        Op::KeepTilesGlobal { .. } => (vec![], vec!["global_kv", "global_open", "global_scale"]),
+        Op::ExpertPieces { experts, .. } => {
+            let weights = ["in", "out"].map(|d| format!("experts_{d}_{}", experts.tensor));
+            let reads = weights.into_iter().chain(["expert_table".into()]);
+            return (reads.collect(), vec![]);
+        }
+        Op::LastRows { .. } => (vec!["tile_index", "last_row", "last_here"], vec![]),
         Op::Norm { .. }
         | Op::NormRopeSliding { .. }
         | Op::NormRopeGlobal { .. }
@@ -141,6 +204,13 @@ fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
         | Op::ListedExperts { .. }
         | Op::NormPairAdd { .. }
         | Op::NormResidualScaleNorm { .. }
+        | Op::Gather { .. }
+        | Op::Scatter { .. }
+        | Op::ScaleRows { .. }
+        | Op::RouteTiles { .. }
+        | Op::Regain { .. }
+        | Op::PlanPieces { .. }
+        | Op::CountRefused {}
         | Op::Head { .. } => (vec![], vec![]),
     };
     let own = |names: Vec<&str>| names.into_iter().map(String::from).collect();
@@ -167,7 +237,11 @@ struct Spec<'a> {
     /// Rows of a run.
     rows: u32,
     slots: Option<ExpertSlots>,
+    /// Of a prefill.
+    run: Option<Run>,
     stages: Vec<Vec<StepOp>>,
+    /// Other code for the same tensors: the positions it reads, and its stages.
+    short: Vec<(u32, Vec<Vec<StepOp>>)>,
 }
 
 impl Spec<'_> {
@@ -372,7 +446,113 @@ impl Builder<'_> {
         Some(used(&tensor, dtype, &shape, Share::Core, holder))
     }
 
+    /// What a prefill has under `name`, if that is its own.
+    fn tiles(&self, name: &str, spec: &Spec) -> Option<Use> {
+        let run = spec.run?;
+        let (chip, tiles, rows, own) = (run.chip, run.tiles, run.rows(), run.own_rows());
+        let (s, p, context) = (chip.shape, PARTITIONS, self.context);
+        let own_name = name.to_string();
+        let by_position = |dtype, shape: &[u32], share, table: Box<dyn Fn(u32) -> Table>| {
+            let kind = Box::new(move |holder| Kind::ByPosition(table(holder)));
+            used(&format!("{name}.{}", spec.name), dtype, shape, share, kind)
+        };
+        let host = |dtype, shape: &[u32], kind: Kind| {
+            let kind = Box::new(move |_| kind.clone());
+            let tensor = format!("{name}.{}", spec.name);
+            used(&tensor, dtype, shape, Share::Half, kind)
+        };
+        let scratch = |dtype, shape: &[u32]| {
+            let kind = Box::new(|_| Kind::Scratch);
+            let tensor = format!("{name}.{}", spec.name);
+            used(&tensor, dtype, shape, Share::Core, kind)
+        };
+        let weight =
+            |tensor: &str, dtype, shape: &[u32], share, file: Box<dyn Fn(u32) -> String>| {
+                let kind = Box::new(move |holder| Kind::Weight { file: file(holder) });
+                used(tensor, dtype, shape, share, kind)
+            };
+        let same = move || -> Box<dyn Fn(u32) -> String> {
+            let file = format!("{own_name}.bin");
+            Box::new(move |_| file.clone())
+        };
+        Some(match name {
+            "tile_rope" => {
+                let table = Box::new(move |_| run.rope());
+                by_position(Fp32, &[p, 4, rows], Share::Half, table)
+            }
+            "tile_mask" => {
+                let shape = [p, tiles, tiles * s.ring_blocks];
+                let table = Box::new(move |_| run.mask());
+                by_position(Fp32, &shape, Share::Half, table)
+            }
+            "tile_full" => {
+                let table = Box::new(move |_| run.full(context));
+                by_position(Fp32, &[p, tiles], Share::Half, table)
+            }
+            "tile_pairs" => {
+                let (seen, hidden) = (0.0, tables::MASKED);
+                let pairs = Kind::TilePairs { seen, hidden };
+                host(Fp32, &[p, tiles * tiles], pairs)
+            }
+            "tile_index" | "own_index" => {
+                let table = Box::new(move |c| run.index(chip.group_rank(c)));
+                let shape = [tiles, INDEX_COLUMNS];
+                let mut u = by_position(Int32, &shape, Share::Core, table);
+                u.tensor = format!("tile_index.{}", spec.name);
+                u.slice = (name == "own_index").then(|| Slice {
+                    shape: vec![1, INDEX_COLUMNS],
+                    at: Box::new(move |c| u64::from(run.own_tile(c) * INDEX_COLUMNS * 4)),
+                });
+                u
+            }
+            "tile_rows" => {
+                let table = Box::new(move |c| run.valid(c));
+                by_position(Fp32, &[own, 1], Share::Core, table)
+            }
+            "last_row" | "last_here" => {
+                let dtype = if name == "last_row" { Int32 } else { Fp32 };
+                let file = name.to_string();
+                let table = Box::new(move |c| run.last(&file, c));
+                by_position(dtype, &[1, tiles], Share::Core, table)
+            }
+            "draw" => host(Fp32, &[tiles, 4], Kind::Draw { top_k: TOP_K }),
+            "tokens" => {
+                let mut u = host(Int32, &[rows, 1], Kind::Tokens);
+                u.slice = Some(Slice {
+                    shape: vec![own, 1],
+                    at: Box::new(move |c| u64::from(c * own * 4)),
+                });
+                u
+            }
+            "hidden" => scratch(Fp32, &[p, s.hidden, own]),
+            "normed" => scratch(Bf16, &[p, s.hidden, own]),
+            "refused" => scratch(Fp32, &[p, tiles]),
+            "triangle" => weight(name, Bf16, &[p, 2, 2 * p], Share::Stack, same()),
+            "piece_masks" => {
+                let shape = [p, tiles::MASK_TILES * p];
+                weight(name, Bf16, &shape, Share::Stack, same())
+            }
+            "piece_numbers" => {
+                let file = Box::new(move |c| {
+                    format!("piece_numbers.r{tiles}.h{}.bin", c % chip.cores_per_stack)
+                });
+                let shape = [p, run.number_columns()];
+                let tensor = format!("{name}.r{tiles}");
+                weight(&tensor, Fp32, &shape, Share::Core, file)
+            }
+            "expert_table" => {
+                let shape = [self.cfg.layers * s.experts, piece_columns(&s)];
+                let file = Box::new(|stack| format!("expert_table.s{stack}.bin"));
+                weight(name, Bf16, &shape, Share::Stack, file)
+            }
+            _ => return None,
+        })
+    }
+
     fn find(&self, name: &str, spec: &Spec) -> Result<Use, String> {
+        if let Some(own) = self.tiles(name, spec) {
+            return Ok(own);
+        }
         let (chip, n) = (spec.chip, spec.chip.rows);
         let scratch = |dtype, shape: &[u32]| {
             let kind = Box::new(|_| Kind::Scratch);
@@ -403,6 +583,10 @@ impl Builder<'_> {
             Share::Stack => (
                 format!("{}.s{holder}", u.tensor),
                 holder * chip.cores_per_stack,
+            ),
+            Share::Half => (
+                format!("{}.h{holder}", u.tensor),
+                holder * chip.cores_per_half,
             ),
         };
         let next = self.tensors.len() as u32;
@@ -453,14 +637,15 @@ impl Builder<'_> {
                     let holder = match u.share {
                         Share::Core => core,
                         Share::Stack => chip.stack(core),
+                        Share::Half => core / chip.cores_per_half,
                     };
                     let size = bytes_of(u.dtype);
                     let bind = |arg: String, io: Io, tensor: u32| Binding {
                         arg,
                         io,
                         tensor,
-                        offset: 0,
-                        bytes: elements(&u.shape) * size,
+                        offset: u.slice.as_ref().map_or(0, |s| (s.at)(core)),
+                        bytes: elements(u.taken()) * size,
                     };
                     let tensor = self.place(&u, holder, chip);
                     if in_place {
@@ -473,15 +658,21 @@ impl Builder<'_> {
                 listed.push(Arg {
                     name: arg,
                     dtype: u.dtype,
-                    shape: u.shape,
+                    shape: u.taken().into(),
                     in_place,
                 });
             }
             let samples = |o: &StepOp| matches!(o.op, Op::NextToken { .. });
-            if ops.iter().any(samples) {
-                let kind = Box::new(|_| Kind::Sampled);
-                let values = chip.rows + u32::from(limit.is_some());
-                let out = format!("sampled.{}", spec.name);
+            let counts = |o: &StepOp| matches!(o.op, Op::CountRefused {});
+            let returned = match (ops.iter().any(samples), ops.iter().any(counts)) {
+                (false, false) => None,
+                (true, _) => Some(("sampled", Kind::Sampled)),
+                (_, true) => Some(("refused_rows", Kind::Dropped)),
+            };
+            if let Some((out, kind)) = returned {
+                let values = spec.rows + u32::from(limit.is_some());
+                let out = format!("{out}.{}", spec.name);
+                let kind = Box::new(move |_| kind.clone());
                 let u = used(&out, Uint32, &[values, 1], Share::Core, kind);
                 for (core, bindings) in (0..).zip(&mut cores) {
                     bindings.push(Binding {
@@ -493,16 +684,30 @@ impl Builder<'_> {
                     });
                 }
             }
-            let exchanges = |o: &StepOp| matches!(o.op, Op::Exchange { .. }) || samples(o);
+            let exchanges = |o: &StepOp| matches!(o.op, Op::Exchange { .. } | Op::Gather { .. });
+            let mut add = |name: &str, ops: &[StepOp]| {
+                let (args, ops) = (listed.clone(), ops.to_vec());
+                let block = if spec.run.is_some() { BLOCK } else { 1 };
+                self.plans.push(StepPlan {
+                    rows: spec.run.map_or(chip.rows, |r| r.tiles),
+                    block,
+                    ..step_plan(self.level, chip, self.context, name.into(), args, ops)
+                });
+                format!("{name}.neff")
+            };
+            let whole = add(&name, ops);
+            // A stage that reads no global cache has one form.
+            let other = spec.short.iter().filter(|(_, stages)| stages[i] != *ops);
+            let short = other.map(|(reach, stages)| Short {
+                reach: *reach,
+                neff: add(&format!("{name}_reach{reach}"), &stages[i]),
+            });
             stages.push(Stage {
-                neff: format!("{name}.neff"),
-                short: Vec::new(),
-                collective: ops.iter().any(exchanges),
+                neff: whole,
+                short: short.collect(),
+                collective: ops.iter().any(|o| exchanges(o) || samples(o)),
                 cores,
             });
-            let ops = ops.clone();
-            let plan = step_plan(self.level, chip, self.context, name, listed, ops);
-            self.plans.push(plan);
         }
         self.programs.push(Program {
             role: spec.role,
@@ -588,6 +793,7 @@ impl NeuronStep {
         rungs: Vec<Chip>,
         spec: &StepSpec,
         steps: Vec<Vec<Step>>,
+        prefill: Option<Prefill>,
         pack: Packing,
     ) -> Result<NeuronStep, String> {
         let (context, entries) = (spec.context, spec.entries);
@@ -610,7 +816,9 @@ impl NeuronStep {
                 chip,
                 rows,
                 slots: None,
+                run: None,
                 stages,
+                short: vec![],
             };
             for Step { experts, stages } in steps {
                 let slots = match experts {
@@ -646,6 +854,19 @@ impl NeuronStep {
                 }
             }
         }
+        let run = prefill.as_ref().map(|p| p.run);
+        if let Some(Prefill { run, stages, short }) = prefill {
+            b.program(Spec {
+                role: Role::Prefill { block: BLOCK },
+                name: format!("prefill_r{}", run.tiles),
+                chip: &run.chip,
+                rows: run.tiles,
+                slots: None,
+                run: Some(run),
+                stages,
+                short,
+            })?;
+        }
         let Builder {
             tensors,
             plans,
@@ -667,19 +888,23 @@ impl NeuronStep {
             rungs,
             context,
             entries,
+            run,
             pack,
         };
-        step.check_placement(isa)?;
+        step.check_placement()?;
         Ok(step)
     }
 
-    /// No core reads a weight outside its own stack.
-    fn check_placement(&self, isa: &NeuronIsa) -> Result<(), String> {
+    /// No core reads outside its own stack, except what the host writes for a run.
+    fn check_placement(&self) -> Result<(), String> {
+        let chip = &self.rungs[0];
         for s in self.packet.programs.iter().flat_map(|p| &p.stages) {
-            for core in 0..self.packet.cores {
-                match self.packet.near_bytes(isa, s, core) {
-                    Some(0) => {}
-                    near => return Err(format!("{} core {core}: {near:?} near bytes", s.neff)),
+            for (core, bindings) in (0..).zip(&s.cores) {
+                let of = |b: &Binding| &self.packet.tensors[b.tensor as usize];
+                let other = |t: &PlacedTensor| chip.stack(t.home) != chip.stack(core);
+                let mut far = bindings.iter().map(of).filter(|t| other(t));
+                if let Some(t) = far.find(|t| !t.kind.is_host_written()) {
+                    return Err(format!("{} core {core}: {} is not near", s.neff, t.name));
                 }
             }
         }
@@ -784,12 +1009,11 @@ impl NeuronStep {
             let all = (0..=context / BLOCK).flat_map(keep).collect();
             out.insert(format!("keep.g{g}.bin"), all);
         }
+        if let Some(run) = &self.run {
+            self.tile_tables(run, &mut out);
+        }
         let numbers = tables::expert_numbers(chip);
-        let bf16 = |v: &f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
-        out.insert(
-            "expert_numbers.bin".into(),
-            numbers.iter().flat_map(bf16).collect(),
-        );
+        out.insert("expert_numbers.bin".into(), bf16_bytes(&numbers));
         for chip in &self.rungs {
             let n = chip.rows;
             for slots in ExpertSlots::of(chip) {
@@ -842,6 +1066,53 @@ impl NeuronStep {
         out
     }
 
+    /// The tables of a prefill. Each has one more entry, for a block that runs for no prompt.
+    fn tile_tables(&self, run: &Run, out: &mut BTreeMap<String, Vec<u8>>) {
+        let (chip, blocks) = (&run.chip, self.context / BLOCK);
+        let tiles = run.tiles;
+        let ints = |v: Vec<u32>| v.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let by_block = |entry: &dyn Fn(u32) -> Vec<u8>| {
+            (0..blocks).chain([0]).flat_map(entry).collect::<Vec<_>>()
+        };
+        let rope = |b| le_bytes(&tiles::rope_entry(&self.cfg, b * BLOCK));
+        out.insert("tile_rope.bin".into(), by_block(&rope));
+        let mask = |b| le_bytes(&run.mask_entry(b));
+        out.insert(format!("tile_mask.r{tiles}.bin"), by_block(&mask));
+        let mut full = le_bytes(&tiles::full_entry());
+        full.resize(2 * full.len(), 0);
+        out.insert("tile_full.bin".into(), full);
+        for g in 0..chip.cores_per_half {
+            let mut index: Vec<u32> = (0..blocks).flat_map(|b| run.index_entry(g, b)).collect();
+            let unused = (chip.slots * INDEX_COLUMNS) as usize;
+            index.extend(index[..unused].to_vec().repeat(TileState::COUNT as usize));
+            out.insert(format!("tile_index.r{}.g{g}.bin", chip.slots), ints(index));
+        }
+        // By a block's last position, the same in every block.
+        let by_last = |entry: Vec<u8>, one: usize| {
+            let mut all = entry.repeat(blocks as usize);
+            all.resize(all.len() + one, 0);
+            all
+        };
+        for first in run.own_firsts() {
+            let rows = (0..BLOCK).flat_map(|p| le_bytes(&run.valid_entry(first, p)));
+            let file = format!("tile_rows.r{tiles}.p{first}.bin");
+            out.insert(file, by_last(rows.collect(), 4 * run.own_rows() as usize));
+        }
+        for c in 0..chip.cores {
+            let (rows, here): (Vec<_>, Vec<_>) = (0..BLOCK).map(|p| run.last_entry(c, p)).unzip();
+            let one = 4 * tiles as usize;
+            let of = |name: &str| format!("{name}.r{tiles}.c{c}.bin");
+            out.insert(of("last_row"), by_last(ints(rows.concat()), one));
+            out.insert(of("last_here"), by_last(le_bytes(&here.concat()), one));
+        }
+        for h in 0..chip.cores_per_stack {
+            let file = format!("piece_numbers.r{tiles}.h{h}.bin");
+            out.insert(file, le_bytes(&run.piece_numbers(h)));
+        }
+        out.insert("piece_masks.bin".into(), bf16_bytes(&tiles::piece_masks()));
+        out.insert("triangle.bin".into(), bf16_bytes(&tiles::triangle()));
+    }
+
     fn write_tables(&self, files: &Files) -> Result<(), String> {
         for (name, bytes) in self.tables() {
             if files.expect.contains_key(&name) {
@@ -888,6 +1159,12 @@ impl NeuronStep {
                             files.put(&name, |out| packer.expert_scale(q, by_expert, out))
                         }));
                     }
+                }
+                if files.expect.contains_key(&format!("expert_table.s{q}.bin")) {
+                    jobs.push(s.spawn(move || {
+                        let name = format!("expert_table.s{q}.bin");
+                        files.put(&name, |out| packer.expert_table(q, out))
+                    }));
                 }
                 for g in 0..layers.div_ceil(EXPERT_LAYERS) {
                     jobs.push(s.spawn(move || {
