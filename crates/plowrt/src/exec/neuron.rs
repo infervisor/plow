@@ -952,6 +952,8 @@ struct Prefilled {
 struct UnderWay {
     run: Run,
     tiles: Vec<Place>,
+    /// Its last two parts that are.
+    parts: [Option<Launch>; 2],
 }
 
 /// The runs up to `number` that may not have been waited for: those of the steps, and those that no step has
@@ -1401,7 +1403,8 @@ impl NeuronEngine {
                 next: NextId::Unknown,
             };
         }
-        let part = UnderWay { run, tiles: rows };
+        let (tiles, parts) = (rows, [None; 2]);
+        let part = UnderWay { run, tiles, parts };
         if widest {
             self.under_way = self.queue_part(part, self.stages)?;
         } else {
@@ -1414,6 +1417,7 @@ impl NeuronEngine {
     fn queue_part(&mut self, mut part: UnderWay, stages: usize) -> Result<Option<UnderWay>> {
         let run = self.set.go_on(&mut part.run, stages)?;
         self.pending.push(run);
+        part.parts = [part.parts[1], Some(run)];
         if part.run.next < part.run.stages {
             return Ok(Some(part));
         }
@@ -1744,8 +1748,20 @@ impl SlotEngine for NeuronEngine {
         let of = |run: &UnderWay| run.tiles.iter().any(|t| t.slot as usize == slot);
         self.under_way.as_ref().is_some_and(of)
     }
+    fn passing_blocks(&self) -> u32 {
+        match &self.prefills[..] {
+            [.., next, _] if self.stages != usize::MAX => next.tiles,
+            _ => 0,
+        }
+    }
     fn go_on(&mut self) -> Result<()> {
         self.alive()?;
+        // With no step to wait for, the host would queue all parts at once, and a short prompt came too late.
+        let before = self.under_way.as_ref().and_then(|run| run.parts[0]);
+        if let Some(run) = before.filter(|_| self.steps.is_empty()) {
+            let done = self.set.finish(run);
+            self.latch(done)?;
+        }
         let queued = self.queue_stages(self.stages);
         self.latch(queued)
     }
@@ -2540,6 +2556,25 @@ mod tests {
         assert!(engine.under_way());
         let firsts = [(0, First::Token(1013)), (1, First::Token(1014))];
         assert_eq!(engine.first_tokens().unwrap(), firsts);
+    }
+
+    #[test]
+    fn without_steps_a_run_has_two_parts_on_the_device() {
+        let _alone = fake::ALONE.lock();
+        let mut engine = mock_engine(&[2, 4, WIDE]);
+        assert_eq!(engine.passing_blocks(), 0);
+        engine.split_prefill(1);
+        assert_eq!(engine.passing_blocks(), 4);
+        queue_prompt(&mut engine, 0, 9, 10);
+        let wide = engine.prefills[2].program;
+        let stages = |e: &NeuronEngine| e.set.programs[wide].running.iter().map(Vec::len).sum();
+        let mut queued: Vec<usize> = vec![stages(&engine)];
+        while engine.under_way() {
+            engine.go_on().unwrap();
+            queued.push(stages(&engine));
+        }
+        // The head came with the last one.
+        assert_eq!(queued, [1, 2, 2, 2, 3]);
     }
 
     #[test]

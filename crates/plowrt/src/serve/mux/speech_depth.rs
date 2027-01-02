@@ -395,6 +395,20 @@ pub(super) fn seq_release_slot(
     e.release(slot);
 }
 
+/// [`SeqEngine::go_on_prefill`](crate::serve::engine::SeqEngine::go_on_prefill). After a failure there is no
+/// other prefill in this tick.
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+pub(super) fn seq_go_on_prefill(
+    e: &mut dyn crate::serve::engine::SeqEngine,
+    yields: bool,
+    tick_fault: &mut Option<crate::DeviceErrorInfo>,
+) -> bool {
+    e.go_on_prefill(yields).unwrap_or_else(|err| {
+        note_fault(tick_fault, &err);
+        true
+    })
+}
+
 /// Hand out the first tokens of the prompts whose last prefill was only queued.
 #[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
 #[allow(clippy::too_many_arguments)]

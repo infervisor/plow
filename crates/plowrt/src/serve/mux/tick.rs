@@ -1532,7 +1532,8 @@ pub(super) fn run_one_tick(
                 .filter(|slot| slot.needs_prefill())
                 .take(2)
                 .count()
-                == 2
+                + usize::from(e.prefill_under_way())
+                >= 2
             {
                 for (i, slot_opt) in slots.iter_mut().enumerate().take(b) {
                     if e.resume_before_pack() {
@@ -2135,12 +2136,9 @@ pub(super) fn run_one_tick(
             let mut b2b_pass = 0u32;
             let mut b2b_failed = false;
             let mut ride_filled = false;
-            let going_on = e.go_on_prefill().unwrap_or_else(|err| {
-                note_fault(&mut tick_fault, &err);
-                true
-            });
-            did_prefill |= going_on;
-            while hold != PfHold::Held && !going_on {
+            let went_on = seq_go_on_prefill(e, true, &mut tick_fault);
+            did_prefill |= went_on;
+            while hold != PfHold::Held && !went_on {
                 let now = Instant::now();
                 let prep_rounds = usize::from(b2b_pass > 0);
                 let mut prep_failed = false;
@@ -2654,6 +2652,9 @@ pub(super) fn run_one_tick(
                 if !b2b || b2b_failed || step.launches.is_empty() || b2b_used >= full_budget {
                     break;
                 }
+            }
+            if !did_prefill {
+                did_prefill = seq_go_on_prefill(e, false, &mut tick_fault);
             }
             if decoded_in_pack {
                 // The decode rows advanced inside a packed launch this tick. Like the mixed arm,

@@ -286,9 +286,13 @@ pub trait SeqEngine {
     fn first_tokens(&mut self) -> crate::Result<Vec<(usize, crate::Result<u32>)>> {
         Ok(Vec::new())
     }
-    /// Queue the next part of a prefill that the engine splits, so that steps run in between. `true`: it has
-    /// this tick's turn, and another prefill waits.
-    fn go_on_prefill(&mut self) -> crate::Result<bool> {
+    /// A prefill is under way that the engine splits, so that steps and short prompts go in between.
+    fn prefill_under_way(&self) -> bool {
+        false
+    }
+    /// Queue its next part. `true`: that was this tick's turn for a prefill. With `yields` a short prompt that
+    /// waits has the turn, if it was not one that had it last.
+    fn go_on_prefill(&mut self, _yields: bool) -> crate::Result<bool> {
         Ok(false)
     }
     /// The last prefill of `slot`'s prompt has such parts left: no first token is due yet.

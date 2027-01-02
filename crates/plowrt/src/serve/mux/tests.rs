@@ -5044,7 +5044,10 @@ mod queued_ahead {
     #[test]
     fn a_step_runs_between_the_parts_of_a_prefill() {
         let mut answers = Vec::new();
-        for (parts, want) in [(1, "p+-p0>0 +-"), (3, "p+-~+-")] {
+        for (parts, long, short) in [
+            (1, "p+-p0>0 +-", "0:128+22. 2:0+20. +-f"),
+            (3, "p+-~+-", "p+-f~+-p0>0 +-~+-~+-p+-f"),
+        ] {
             let ((state, log), mut slots) = (splits(parts), empty());
             let mut clients = Vec::new();
             // While one decodes, a long prompt comes, and a short one while that is under way.
@@ -5059,8 +5062,11 @@ mod queued_ahead {
                         got.extend(tokens(rx));
                     }
                 }
-                if slot == 0 {
-                    assert_eq!(*log.lock().unwrap(), want);
+                let ran = log.lock().unwrap().clone();
+                match slot {
+                    0 => assert_eq!(ran, long),
+                    2 => assert!(ran.starts_with(short), "{ran}"),
+                    _ => {}
                 }
             }
             assert!(slots.iter().all(Option::is_none));

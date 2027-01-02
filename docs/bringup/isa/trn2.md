@@ -544,6 +544,9 @@ caches, so a prompt may go from one to the other.
   the block is wrong. The prompt then starts over with such a block in a run of its own, on the widest prefill: only
   there a lone block always has room. A prefill with room for any blocks says so in the packet (`never_drops`). If that is
   the widest one, a prompt that starts over shares its runs.
+- The stages of the widest prefill may have other programs between them: with `--pf-stages N` plowrt queues N at a time, a
+  decode step behind each part, and runs of a narrower prefill for short prompts. Two runs of one program may not overlap,
+  as they share its scratch tensors. `neuron_decode DIR --split N` checks on a chip that the caches and tokens stay the same.
 - **A run cannot be repeated in place.** It overwrites up to 3 blocks of the ring of 9 that its own first blocks need,
   and a repeat would read later blocks for them without any error. So the prompt starts over, from its first block or a
   copy.

@@ -822,8 +822,8 @@ pub struct RuntimeConfig {
     pub pf_back_to_back: bool,
 
     /// Expert (Trainium): at most so many stages of the packet's widest prefill between two decode
-    /// steps. The rest of the run waits behind the next steps, and other prefills wait for it.
-    /// 0 = a run is queued whole.
+    /// steps. The rest of the run waits behind the next steps, prompts that fit in a narrower run
+    /// go in between, and others wait. 0 = a run is queued whole.
     #[arg(
         long = "pf-stages",
         env = "PLOW_PF_STAGES",
