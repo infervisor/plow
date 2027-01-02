@@ -703,6 +703,55 @@ class Ops(unittest.TestCase):
         for g, w in zip(got, want, strict=True):
             np.testing.assert_allclose(g, w, rtol=1e-2)
 
+    def test_a_kept_prompt_goes_to_its_entry_and_back_into_any_slot(self):
+        slots, entries, layers, ring, key = 8, 3, 2, SHAPE["ring_blocks"], P
+        # As the caches lie: a scale's rows by position, slot and block; keys and values by groups of four slots.
+        scales, kv = random(layers, P, slots, ring), random(layers, slots // 4, P, 4, 2 * ring * key, seed=1)
+        kept = [random(entries, layers, P, ring, seed=2), random(entries, layers, P, 2 * ring * key, seed=3)]
+        now = [scales, kv, *kept]
+        place = [lambda s: s * ring, lambda s: (s // 4 * P * 4 + s % 4) * 2 * ring]
+        entry_rows = [layers * P * ring, layers * P * 2 * ring]
+
+        def copies(of, to):
+            for (name, width, step, layer) in (("scale", ring, slots * ring, P * slots * ring),
+                                               ("kv", 2 * ring * key, 4 * 2 * ring * key, slots * P * 2 * ring * key)):
+                row = ("scale", "kv").index(name)
+                spans = {name: dict(tensor=name, step=step, row=row),
+                         f"kept_{name}": dict(tensor=f"kept_{name}", step=width, row=2 + row)}
+                for n in range(layers):
+                    spans[name]["at"], spans[f"kept_{name}"]["at"] = n * layer, n * P * width
+                    yield dict(op="copy_slot", count=P, width=width, **{"from": dict(spans[of + name])},
+                               to=dict(spans[to + name]))
+
+        def run(slot, entry, of, to):
+            def kernel(store_row, *mem):
+                plan = {"rows": 1, "cores": 8, "shape": shape(1) | {"slots": slots}}
+                step = step_program.Step(plan, dict(zip(names, mem), store_row=store_row))
+                for op in copies(of, to):
+                    step.copy_slot(op)
+                return mem
+
+            names = ["scale", "kv", "kept_scale", "kept_kv"]
+            row = np.int32([[f(slot) for f in place] + [entry * n for n in entry_rows]])
+            tensors = [x.copy().reshape(-1, 1 if i % 2 == 0 else key) for i, x in enumerate(now)]
+            got = simulate_kernel(nki.jit(kernel), (row, *tensors), {})
+            return [np.array(g).reshape(x.shape) for g, x in zip(got, now, strict=True)]
+
+        def of_slot(x, s):
+            return x[:, :, s] if x.ndim == 4 else x[:, s // 4, :, s % 4]
+
+        saved = run(6, 2, "", "kept_")
+        for cache, copy, before in zip(saved[:2], saved[2:], kept):
+            np.testing.assert_array_equal(copy[2], of_slot(cache, 6))
+            np.testing.assert_array_equal(copy[:2], before[:2], "another prompt's")
+        loaded = run(3, 1, "kept_", "")
+        for cache, copy, before in zip(loaded[:2], loaded[2:], now):
+            np.testing.assert_array_equal(of_slot(cache, 3), copy[1])
+            for s in set(range(slots)) - {3}:
+                np.testing.assert_array_equal(of_slot(cache, s), of_slot(before, s), "another sequence's")
+        for g, w in zip(saved[:2] + loaded[2:], now, strict=True):
+            np.testing.assert_array_equal(g, w, "what it read")
+
 
 if __name__ == "__main__":
     unittest.main()
