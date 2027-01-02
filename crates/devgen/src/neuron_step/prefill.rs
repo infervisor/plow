@@ -31,7 +31,8 @@ pub(super) fn prefill(
     let first = layers.first().ok_or("no layers")?;
     plan.push(None, Op::TileInputs {}, &[])?;
     plan.embedding(cfg, |scale| Op::EmbedTiles { scale })?;
-    plan.first_norm(cfg, first, &NextLayer::of_tiles(first))?;
+    let hidden = chip.shape.hidden;
+    plan.first_norm(cfg, first, &NextLayer::of_tiles(first, hidden))?;
     let last = NextLayer {
         inputs: Op::NormInputs { columns: head.gain },
         ..head.clone()
@@ -41,7 +42,7 @@ pub(super) fn prefill(
         let cut = next.filter(|n| n.index % run.layers == 0);
         let feeds = match (next, cut) {
             (None, _) => None,
-            (Some(next), None) => Some(NextLayer::of_tiles(next)),
+            (Some(next), None) => Some(NextLayer::of_tiles(next, hidden)),
             (Some(next), Some(_)) => Some(NextLayer::in_next_stage(next, chip, Experts::Routed)),
         };
         plan.tiles_layer(run, reach, l, feeds.as_ref().unwrap_or(&last))?;
@@ -56,7 +57,8 @@ pub(super) fn prefill(
             )?;
             plan.stages.push(vec![]);
             plan.push(None, Op::TileInputs {}, &[])?;
-            plan.push(Some(next.index), NextLayer::of_tiles(next).inputs, &[])?;
+            let inputs = NextLayer::of_tiles(next, hidden).inputs;
+            plan.push(Some(next.index), inputs, &[])?;
             plan.push(Some(next.index), Op::Receive { values }, &[])?;
         }
     }
@@ -93,13 +95,21 @@ pub(super) fn prefill(
     Ok(plan.stages)
 }
 
+/// `Reader::split` ahead of q, k and v: their products start on a first small group while the others follow.
+fn split(hidden: u32) -> Vec<u32> {
+    let first = hidden.min(2);
+    let rest = (first..hidden).step_by(5).map(|at| (hidden - at).min(5));
+    [first].into_iter().chain(rest).collect()
+}
+
 impl NextLayer {
     /// Each block reads its own slot's caches, and none its open ones: the prefill writes whole blocks.
-    fn of_tiles(l: &Layer) -> NextLayer {
+    fn of_tiles(l: &Layer, hidden: u32) -> NextLayer {
         NextLayer {
             index: Some(l.index),
             norm: l.weight("input_layernorm"),
             gain: l.columns.input,
+            split: split(hidden),
             inputs: Op::LayerInputs {
                 columns: l.columns.all,
                 router: l.index,
@@ -130,8 +140,12 @@ impl Plan<'_> {
         let gather = |values: &[&str]| Op::Gather {
             values: values.iter().map(|v| v.to_string()).collect(),
             parts: 1,
+            split: match values {
+                [_] => split(run.chip.shape.hidden),
+                _ => vec![],
+            },
         };
-        // The sums of the MLP's and the experts' parts go separately: the first one travels while the experts run.
+        let send = |x: &str| Op::SendParts { x: x.into() };
         let scatter = |x: &str, out: &str| Op::Scatter {
             x: x.into(),
             out: out.into(),
@@ -155,6 +169,7 @@ impl Plan<'_> {
         self.push(at, attend, &[])?;
         self.push(at, linear("attended", l.o, c.o_scale, "attention"), &[])?;
         self.push(at, keep, &[])?;
+        self.push(at, send("attention"), &[])?;
         self.push(at, scatter("attention", "attention_sum"), &[])?;
 
         // The MLP's input is the experts' with another gain, so that one of them is exchanged.
@@ -203,16 +218,19 @@ impl Plan<'_> {
         self.gated_linear(l)?;
         let down = linear("mlp_hidden", l.down, c.down_scale, "branches.mlp");
         self.push(at, down, &[])?;
-        self.push(at, scatter("branches.mlp", "branch_sums.mlp"), &[])?;
+        // It leaves SBUF here, for the experts' tiles, and is exchanged behind their passes.
+        self.push(at, send("branches.mlp"), &[])?;
         let pieces = Op::ExpertPieces {
             experts: experts_of(&self.chip.shape, l.index),
             passes,
             lanes,
             skip_empty: false,
             act: ACT.into(),
-            out: "branches.experts".into(),
         };
         self.push(at, pieces, &[])?;
+        self.push(at, scatter("branches.mlp", "branch_sums.mlp"), &[])?;
+        let out = "branches.experts".into();
+        self.push(at, Op::AddPieces { out }, &[])?;
         self.push(next.index, next.inputs.clone(), &[])?;
         self.push(at, scatter("branches.experts", "branch_sums.experts"), &[])?;
         self.layer_end(l, next)

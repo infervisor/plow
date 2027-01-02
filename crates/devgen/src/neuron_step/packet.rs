@@ -209,11 +209,13 @@ fn touches(op: &Op) -> (Vec<String>, Vec<String>) {
         | Op::NormPairAdd { .. }
         | Op::NormResidualScaleNorm { .. }
         | Op::Gather { .. }
+        | Op::SendParts { .. }
         | Op::Scatter { .. }
         | Op::ScaleRows { .. }
         | Op::RouteTiles { .. }
         | Op::Regain { .. }
         | Op::PlanPieces { .. }
+        | Op::AddPieces { .. }
         | Op::CountRefused {}
         | Op::Head { .. } => (vec![], vec![]),
     };

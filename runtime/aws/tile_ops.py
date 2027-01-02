@@ -8,6 +8,7 @@ the cores a value lies core by core, `[128, cores, tiles, own rows]`, and by row
 A cache may hold anything in a block that a prompt does not see, a NaN too, which no weight of zero stops.
 Such a block's scales and codes are cleared bit by bit after they are loaded.
 """
+import itertools
 import math
 import typing
 
@@ -54,6 +55,13 @@ class Cached(typing.NamedTuple):
     over_v_scale: object
     # INT32, all ones for a block that is seen.
     seen: object
+
+
+def feature_tiles(n, split):
+    """`n` feature tiles in the groups that `split` of the plan names, or all at once."""
+    ends = list(itertools.accumulate(split or [n]))
+    assert ends[-1] == n, f"{split} are not {n} feature tiles"
+    return [slice(a, b) for a, b in zip([0] + ends, ends)]
 
 
 def banks(n):
@@ -132,17 +140,29 @@ class TileOps(ops.Ops):
             nisa.tensor_copy(dst=out[:, part], src=result)
         return out
 
-    def inverse_rms(self, x):
+    def inverse_rms(self, x, split=()):
         """`1 / sqrt(mean(x^2) + eps)` of each column of `[128, tiles, n]`: `[128, 1, n]`."""
         tiles, n = x.shape[1:]
         inverse = sbuf(1, n)
         for part in banks(n):
-            squares, total = binary(x[:, :, part], x[:, :, part]), psum(1, part.stop - part.start)
-            for t in range(tiles):
-                nisa.nc_matmul(dst=total, stationary=self.ones[:, 0:1], moving=squares[:, t], accumulate=t > 0)
+            total = psum(1, part.stop - part.start)
+            for group in feature_tiles(tiles, split):
+                squares = binary(x[:, group, part], x[:, group, part])
+                for t in range(group.start, group.stop):
+                    nisa.nc_matmul(dst=total, stationary=self.ones[:, 0:1], moving=squares[:, t - group.start],
+                                   accumulate=t > 0)
             nisa.activation(dst=inverse[:, part], op=nl.rsqrt, data=total, scale=1 / (P * tiles),
                             bias=self.shape["eps"])
         return self.on_all_partitions(inverse).reshape((P, 1, n))
+
+    def norm(self, x, gain, split=()):
+        """BF16. In groups of feature tiles what reads it starts after the first group."""
+        inverse, out = self.inverse_rms(x, split), sbuf(*x.shape, dtype=BF16)
+        for group in feature_tiles(x.shape[1], split):
+            shape = group.stop - group.start, x.shape[2]
+            over_rms = binary(x[:, group], view(inverse, (0, shape[0]), (1, shape[1])))
+            binary(over_rms, view(gain[:, group], (1, shape[0]), (0, shape[1])), dst=out[:, group])
+        return out
 
     def norm_residual_norm(self, x, residual, post_gain, readers):
         """The new residual stream and its norm for each `(gain, dtype)`."""
@@ -153,10 +173,10 @@ class TileOps(ops.Ops):
     def norm_pair_add(self, a, b, a_gain, b_gain):
         return binary(self.normed(a, self.inverse_rms(a), a_gain), self.normed(b, self.inverse_rms(b), b_gain), nl.add)
 
-    def norm_residual_scale_norm(self, x, residual, post_gain, scale, gain):
+    def norm_residual_scale_norm(self, x, residual, post_gain, scale, gain, split=()):
         hidden = binary(self.normed(x, self.inverse_rms(x), post_gain), residual, nl.add)
         hidden = scaled(hidden, nl.multiply, scale)
-        return hidden, self.norm(hidden, gain)
+        return hidden, self.norm(hidden, gain, split)
 
     # Between the cores.
 
@@ -188,28 +208,34 @@ class TileOps(ops.Ops):
         """A view of `tile [128, tiles, rows]` core by core."""
         return view(tile, (self.own, self.cores), (self.rows, tile.shape[1]), (1, self.own))
 
-    def joined(self, value):
+    def joined(self, value, split=()):
         """A gathered value by rows."""
         out = sbuf(P, value.shape[2], self.rows, dtype=BF16)
-        nisa.tensor_copy(dst=self.by_row(out), src=value)
+        for group in feature_tiles(value.shape[2], split):
+            nisa.tensor_copy(dst=self.by_row(out[:, group]), src=value[:, :, group])
         return out
 
-    def by_core(self, x):
-        """`[128, tiles, rows]` core by core, BF16."""
-        out = sbuf(P, self.cores, x.shape[1], self.own, dtype=BF16)
-        nisa.tensor_copy(dst=out, src=self.by_row(x))
-        return out
+    def parts(self, cores, wide):
+        """In HBM, for `scatter`: `[128, wide]` for each of `cores`."""
+        return nl.ndarray((cores, P, wide), dtype=BF16, buffer=nl.private_hbm)
 
-    def scatter(self, x, group=None):
-        """`x [128, cores, ...]` summed over the cores of `group`, or all: each gets its own part, `[128, n]` in
-        HBM."""
+    def send(self, parts, x, first=0, at=0):
+        """`x [128, cores, ...]` to the `parts` of the cores from `first` on, from column `at`."""
         cores, wide = x.shape[1], math.prod(x.shape[2:])
-        sent = nl.ndarray((cores, P, wide), dtype=BF16, buffer=nl.private_hbm)
-        received = nl.ndarray((1, P, wide), dtype=BF16, buffer=nl.private_hbm)
         flat = x.reshape((P, cores * wide))
         for c in range(cores):
-            nisa.dma_copy(dst=sent[c, :, :], src=flat[:, c * wide:(c + 1) * wide])
-        reduce_scatter([sent], [received], (group or self.chip)[0], 0, nl.add)
+            nisa.dma_copy(dst=parts[first + c, :, at:at + wide], src=flat[:, c * wide:(c + 1) * wide])
+
+    def sent(self, x):
+        """`x [128, cores, ...]` in HBM for `scatter`."""
+        parts = self.parts(x.shape[1], math.prod(x.shape[2:]))
+        self.send(parts, x)
+        return parts
+
+    def scatter(self, parts, group=None):
+        """`parts` summed over the cores of `group`, or all: each gets its own one, `[128, n]` in HBM."""
+        received = nl.ndarray((1, P, parts.shape[2]), dtype=BF16, buffer=nl.private_hbm)
+        reduce_scatter([parts], [received], (group or self.chip)[0], 0, nl.add)
         return received[0]
 
     def received(self, summed):
@@ -496,54 +522,65 @@ class TileOps(ops.Ops):
             nisa.tensor_copy(dst=totals[:, :, here], src=total.reshape((1, heads, P)))
         return values.reshape((P, tiles, heads * rows)), self.on_all_partitions(totals.reshape((1, heads * rows)))
 
+    def sums(self):
+        """In HBM, for `send_sums`: the sums of every block for each core of the half."""
+        return self.parts(self.half, (self.shape["global_head"] + 1) * self.shape["heads"] * self.rows)
+
     def open_sums(self):
-        """For `attention_sealed`: `[128, cores of a half, tiles + 1, heads x rows]` BF16 and the weights' sums."""
-        cores, width = self.half, self.shape["heads"] * self.rows
+        """For `attention_sealed`: `[128, cores of a half, tiles + 1, heads x 128]` BF16 and the weights' sums."""
+        cores, width = self.half, self.shape["heads"] * P
         totals = sbuf(1, cores, width)
         nisa.memset(totals, 0.0)
         return sbuf(P, cores, self.shape["global_head"] + 1, width, dtype=BF16), totals
+
+    def send_sums(self, sums, i, values, totals):
+        """Block `i`'s sums, with the weights' behind the values."""
+        cores, rows, width = values.shape[1:]
+        total = self.on_all_partitions(totals.reshape((1, cores * width)))
+        nisa.tensor_copy(dst=values[:, :, rows - 1], src=total.reshape((P, cores, width)))
+        self.send(sums, values, at=i * rows * width)
 
     def attention_sealed(self, i, first, count, cache, every, cached, values, totals):
         """Block `i` of the run, with the queries of the whole half, over the sealed blocks `first .. first + count`
         that this core holds, in `cache [128, n]`. The heads of two cores fill a product."""
         rows, tiles, heads = self.rows, self.shape["global_head"], self.shape["heads"]
-        queries, width, wide = tiles * heads, heads * rows, 2 * tiles * P
+        per_core, wide = (tiles * heads + 1) * rows, 2 * tiles * P
         clear_codes(cache, cached.seen[:, first:first + count], 1, wide)
-
-        def of_block(x, step, t, core):
-            return view(x, (step, 2), (rows, heads), (1, P), at=core * step + t * width + i * P)
-
         for core in range(0, self.half, 2):
             summed, total = psum(P, tiles, 2 * heads * P), psum(1, 2 * heads * P)
-            asked = [of_block(every, (queries + 1) * rows, t, core) for t in range(tiles)]
+            asked = [view(every, (per_core, 2), (rows, heads), (1, P), at=core * per_core + t * heads * rows + i * P)
+                     for t in range(tiles)]
             for b in range(first, first + count):
                 codes = [view(cache, (1, P), at=(b - first) * wide + t * P) for t in range(2 * tiles)]
                 weight = sbuf(P, 2 * heads * P, dtype=BF16)
                 self.weigh(codes[:tiles], asked, cached.k_scale[:, b:b + 1], cached.bias[:, b:b + 1], weight)
                 self.add_block(codes[tiles:], cached.over_v_scale[:, b:b + 1], weight, summed, total, b == first)
             for t in range(tiles):
-                part, into = summed[:, t].reshape((P, 2, heads, P)), of_block(values, (tiles + 1) * width, t, core)
+                part, into = summed[:, t].reshape((P, 2, heads * P)), values[:, core:core + 2, t]
                 if first == 0:
                     nisa.tensor_copy(dst=into, src=part)
                 else:
                     binary(part, into, nl.add, dst=into)
-            into = of_block(totals, width, 0, core)
-            binary(total.reshape((1, 2, heads, P)), into, nl.add, dst=into)
+            into = totals[:, core:core + 2]
+            binary(total.reshape((1, 2, heads * P)), into, nl.add, dst=into)
 
-    def attention_joined(self, values, totals, run_values, run_total):
+    def attention_joined(self, sums, run_values, run_total):
         """The sums over the half's cores with those over the run: this core's heads, `[128, tiles x heads, rows]`
         BF16."""
         rows, tiles, heads = self.rows, self.shape["global_head"], self.shape["heads"]
-        cores, width = self.half, heads * rows
-        total = self.on_all_partitions(totals.reshape((1, cores * width)))
-        nisa.tensor_copy(dst=view(values, ((tiles + 1) * width, cores), (1, width), at=tiles * width),
-                         src=total.reshape((P, cores, width)))
-        mine = load(self.scatter(values, self.halves)).reshape((P, tiles + 1, width))
-        total, inverse = binary(mine[:, tiles], run_total, nl.add), sbuf(P, width)
-        nisa.reciprocal(dst=inverse, data=scaled(total, nl.maximum, TINY))
-        out = sbuf(P, tiles * heads, rows, dtype=BF16)
+        width, per_block = heads * rows, (tiles + 1) * heads * P
+        mine, by_block = load(self.scatter(sums, self.halves)), (P, heads, self.tiles, P)
+
+        def joined(t, of_run):
+            total = sbuf(P, width)
+            part = view(mine, (P, heads), (per_block, self.tiles), (1, P), at=t * heads * P)
+            binary(part, of_run.reshape(by_block), nl.add, dst=total.reshape(by_block))
+            return total
+
+        inverse, out = sbuf(P, width), sbuf(P, tiles * heads, rows, dtype=BF16)
+        nisa.reciprocal(dst=inverse, data=scaled(joined(tiles, run_total), nl.maximum, TINY))
         for t in range(tiles):
-            binary(binary(mine[:, t], run_values[:, t], nl.add), inverse, dst=view(out, (1, width), at=t * width))
+            binary(joined(t, run_values[:, t]), inverse, dst=view(out, (1, width), at=t * width))
         return out
 
     # Routing and the experts' input.

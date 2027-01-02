@@ -102,7 +102,8 @@ class ExpertPieces(unittest.TestCase):
             for _ in pieces.plan(ops.load(routing), ops.load(row_scale), refused):
                 pass
             result = []
-            for tile in (pieces.run(ops.load(table), experts_in, experts_out, P), refused):
+            pieces.run(ops.load(table), experts_in, experts_out, P)
+            for tile in [*(pieces.add(t, P // 2) for t in range(tiles)), refused]:
                 result.append(nl.ndarray(tile.shape, dtype=tile.dtype, buffer=nl.shared_hbm))
                 ops.nisa.dma_copy(dst=result[-1], src=tile)
             return tuple(result)
@@ -116,10 +117,11 @@ class ExpertPieces(unittest.TestCase):
                             * self.scale[e, half * SHARE:(half + 1) * SHARE, None] for half in range(2))
                 want[:, r] += self.down[e].T @ (gelu(gate) * up) * self.scale[e, OUT:, None] * weights[e, r]
             numbers, masks = tables(tiles, passes, lanes, core)
-            got, refused = simulate_kernel(nki.jit(kernel), (
+            *got, refused = simulate_kernel(nki.jit(kernel), (
                 x, np.tile(scale, (P, 1)).astype(bf16), routing, numbers, masks.astype(bf16), self.table.astype(bf16),
                 self.experts_in, self.experts_out), {})
-            got = np.asarray(got, np.float32).transpose(1, 0, 2).reshape(NARROW, rows)
+            # Of each tile, `[128, cores, hidden, a core's rows]`.
+            got = np.concatenate([np.asarray(t, np.float32).transpose(2, 0, 1, 3).reshape(NARROW, P) for t in got], 1)
             idle = np.abs(want).max(0) == 0
             np.testing.assert_array_equal(got[:, idle], 0, "rows that the other core has")
             error = np.linalg.norm(got - want, axis=0)[~idle] / np.linalg.norm(want, axis=0)[~idle]

@@ -449,9 +449,11 @@ class ExpertPieces:
             self.fetched[k] = sbuf(P, self.stored_columns, dtype=FP8)
             nisa.dma_copy(dst=self.fetched[k], src=self.store[k * P:(k + 1) * P], dge_mode=nisa.dge_mode.none)
 
-    def _sum(self, tile, out):
-        """128 rows of `out`. A product with a diagonal, routing weight times what undoes the scales, turns a
-        choice's outputs and adds them in FP32."""
+    def add(self, tile, own):
+        """What the passes of `run` add to 128 rows, `[128, cores, hidden, own rows]` BF16: in the order in which the
+        cores that own `own` rows each take their sum. A product with a diagonal, routing weight times what undoes
+        the scales, turns a choice's outputs and adds them in FP32."""
+        cores, out = P // own, sbuf(P, P // own, self.hidden, own, dtype=BF16)
         groups = [(h, min(4, self.hidden - h)) for h in range(0, self.hidden, 4)]
         summed = [psum(P, n, P) for _, n in groups]
         for i in range(CHOICES):
@@ -465,18 +467,20 @@ class ExpertPieces:
                     nisa.nc_matmul(dst=result[:, h], stationary=outputs[:, at:at + P], moving=diagonal,
                                    accumulate=i > 0)
                 if i == CHOICES - 1:
-                    nisa.tensor_copy(dst=view(out, (self.count, n), (1, P), at=first * self.count + tile * P),
-                                     src=result, engine=SCALAR)
+                    nisa.tensor_copy(dst=view(out, (own, n), (self.hidden * own, cores), (1, own), at=first * own),
+                                     src=result.reshape((P, n, cores, own)), engine=SCALAR)
             self._fetch(k + FETCHED)
+        return out
 
     def run(self, table, experts_in, experts_out, at):
-        """What this core's passes add to each row, `[128, hidden, rows]`. `table [128 experts, n]` BF16: the
-        layer's part of `expert_table`, in SBUF. `at`: its first expert in the other two tensors."""
+        """This core's passes; `add`, tile by tile in order, then gives what they add to each row. `table [128
+        experts, n]` BF16: the layer's part of `expert_table`, in SBUF. `at`: its first expert in the other two
+        tensors."""
         self.table, self.experts_in, self.experts_out, self.at = table, experts_in, experts_out, at
         self.products, self.members, self.of_pair, self.fetched = {}, {}, {}, {}
         self._check_past(experts_in, at * P)
         self._check_past(experts_out, at * self.share)
-        out, lanes = sbuf(P, self.hidden, self.count), self.lanes
+        lanes = self.lanes
         # The compiler would put the products of down a pair later, and then no load is early enough. Tensor must
         # not stand still for 3 us: it runs at half its rate for a while after that.
         with nl.no_reorder():
@@ -504,6 +508,3 @@ class ExpertPieces:
             self._store(self.pairs - 1)
             for k in range(FETCHED):
                 self._fetch(k)
-            for tile in range(self.tiles):
-                self._sum(tile, out)
-        return out

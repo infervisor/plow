@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tile_program::dtype_name;
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 fn one() -> u32 {
     1
@@ -131,6 +131,9 @@ pub struct Tiles {
 pub struct Reader {
     pub gain: Columns,
     pub out: String,
+    /// The feature tiles in groups of so many: what reads `out` starts after the first. Empty: all at once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split: Vec<u32>,
 }
 
 /// Columns of `rank` before the places of the core's routed experts: its first column in the half's
@@ -339,6 +342,13 @@ pub enum Op {
     Gather {
         values: Vec<String>,
         parts: u32,
+        /// `Reader::split`, for the copy that puts the rows of a single value side by side.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        split: Vec<u32>,
+    },
+    /// Put every core's rows of `x` into HBM for its `Scatter`, and free it.
+    SendParts {
+        x: String,
     },
     /// Sum all rows of `x` over the cores; each keeps its own. `groups`: in as many exchanges, by rows, so
     /// that the first leave while later ones are computed.
@@ -402,6 +412,10 @@ pub enum Op {
         lanes: u32,
         skip_empty: bool,
         act: String,
+    },
+    /// Add up what those experts gave each row, and put every core's rows into HBM for the `Scatter` of `out`, a
+    /// block at a time.
+    AddPieces {
         out: String,
     },
     /// Give the host the rows that all layers refused, per block.

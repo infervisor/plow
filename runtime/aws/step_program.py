@@ -29,7 +29,7 @@ import tile_ops
 import tile_program
 from neuron_ops import BF16, FP8, P, UINT32
 
-VERSION = 5
+VERSION = 6
 # Column of `slot_row` with a sequence's row in the global caches.
 SLOT_GLOBAL = 2
 # Columns of `cache_row` with a row's place in `token`, to read and to write.
@@ -595,7 +595,7 @@ class TileStep(Step):
     kernels = tile_ops.TileOps
 
     def run(self):
-        self.scattered = {op["x"] for op in self.plan["ops"] if op["op"] == "scatter"}
+        self.sent = {op["x"] for op in self.plan["ops"] if op["op"] == "send_parts"}
         for op in self.plan["ops"]:
             getattr(self, op["op"])(op)
         in_place = [self.mem[a["name"]] for a in self.plan["args"] if a["in_place"]]
@@ -701,12 +701,14 @@ class TileStep(Step):
 
     def attend_tiles_global(self, op):
         run = self.ops.attention_run(self.query, self.blocks, self.pairs, self.causal)
-        sums = self.ops.open_sums()
+        sums = self.ops.sums()
         for i in range(self.plan["rows"]):
+            of_block = self.ops.open_sums()
             for first, n in self.sealed_parts(op):
                 self.ops.attention_sealed(i, first, n, next(self.weights), self.every_query,
-                                          self.inputs["cached"][i], *sums)
-        self.values[op["out"]] = self.ops.attention_joined(*sums, *run)
+                                          self.inputs["cached"][i], *of_block)
+            self.ops.send_sums(sums, i, *of_block)
+        self.values[op["out"]] = self.ops.attention_joined(sums, *run)
 
     def keep_tiles_global(self, op):
         self.sources = self.ops.keep_global(op["slot"], self.blocks, self.writes,
@@ -715,18 +717,21 @@ class TileStep(Step):
     def gather(self, op):
         gathered = self.ops.gather([self.value(v) for v in op["values"]])
         if len(gathered) == 1:
-            gathered = [self.ops.joined(gathered[0])]
+            gathered = [self.ops.joined(gathered[0], op.get("split", ()))]
         self.values.update(zip(op["values"], gathered))
 
-    def scatter(self, op):
-        """The sum stays in HBM until an op reads it."""
+    def send_parts(self, op):
         if op["x"] == "branches.mlp":
             # Late enough for the layer's cache writes, and the experts need the room.
             self.ops.hold(self.value(op["x"]), self.sources)
+        self.values[op["x"]] = self.ops.sent(self.value(op["x"]))
+
+    def scatter(self, op):
+        """The sum stays in HBM until an op reads it."""
         self.values[op["out"]] = self.ops.scatter(self.value(op["x"]))
 
     def linear(self, op):
-        linear = self.ops.linear_by_core if op["out"] in self.scattered else self.ops.linear
+        linear = self.ops.linear_by_core if op["out"] in self.sent else self.ops.linear
         self.values[op["out"]] = linear(self.value(op["x"]), op["weight"]["outputs"], self.dense(op["weight"]),
                                         self.column(op["scale"]))
 
@@ -781,7 +786,16 @@ class TileStep(Step):
             pass
         # As rows of one feature each.
         weights = [t.reshape((t.shape[0] * t.shape[1], t.shape[2])) for t in self.experts_of(op["experts"])]
-        self.values[op["out"]] = self.ops.by_core(self.pieces.run(self.expert_table, *weights, op["experts"]["at"]))
+        self.pieces.run(self.expert_table, *weights, op["experts"]["at"])
+
+    def add_pieces(self, op):
+        """A block's rows leave SBUF as soon as they are complete."""
+        own = self.ops.own
+        parts = self.ops.parts(self.ops.cores, self.shape["hidden"] * own)
+        with ops.nl.no_reorder():
+            for tile in range(self.plan["rows"]):
+                self.ops.send(parts, self.pieces.add(tile, own), first=tile * P // own)
+        self.values[op["out"]] = parts
 
     def norm_pair_add(self, op):
         b, a = (self.ops.received(self.value(f"{op['x']}.{half}")) for half in ("experts", "mlp"))
@@ -791,7 +805,8 @@ class TileStep(Step):
         before = [self.column(op[c]) for c in ("post_gain", "scale")]
         self.use_loaded()
         self.values["hidden"], self.values[op["reader"]["out"]] = self.ops.norm_residual_scale_norm(
-            self.value(op["x"]), self.values["hidden"], *before, self.column(op["reader"]["gain"]))
+            self.value(op["x"]), self.values["hidden"], *before, self.column(op["reader"]["gain"]),
+            op["reader"].get("split", ()))
 
     def send(self, op):
         if "refused" in op["values"]:

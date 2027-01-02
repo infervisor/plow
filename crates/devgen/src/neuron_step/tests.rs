@@ -962,6 +962,53 @@ fn two_widths_share_the_caches_and_the_tables_that_fit_both() {
 }
 
 #[test]
+fn a_prefill_frees_its_sums_before_it_exchanges_them() {
+    let step = with_prefill(&[], sites()).unwrap();
+    let ops = &plan(&step, "prefill_r4_c16384_1").ops;
+    let at = |want: Op| {
+        let found = ops.iter().position(|o| o.layer == Some(12) && o.op == want);
+        found.unwrap_or_else(|| panic!("{want:?}"))
+    };
+    let send = |x: &str| at(Op::SendParts { x: x.into() });
+    let scatter = |x: &str, out: &str| {
+        at(Op::Scatter {
+            x: x.into(),
+            out: out.into(),
+            groups: 1,
+        })
+    };
+    let out = "branches.experts".to_string();
+    let passes = ops
+        .iter()
+        .position(|o| o.layer == Some(12) && matches!(o.op, Op::ExpertPieces { .. }))
+        .unwrap();
+    let order = [
+        send("attention"),
+        scatter("attention", "attention_sum"),
+        send("branches.mlp"),
+        passes,
+        scatter("branches.mlp", "branch_sums.mlp"),
+        at(Op::AddPieces { out }),
+        scatter("branches.experts", "branch_sums.experts"),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+
+    // The norm ahead of q, k and v and the copy behind its exchange go in the same groups, all features in one.
+    let split = |o: &StepOp| match &o.op {
+        Op::NormResidualScaleNorm { reader, .. } => Some(reader.split.clone()),
+        Op::Gather { values, split, .. } if values.len() == 1 => Some(split.clone()),
+        _ => None,
+    };
+    let of = |layer| {
+        let ops = ops.iter().filter(move |o| o.layer == Some(layer));
+        ops.filter_map(split).collect::<Vec<_>>()
+    };
+    assert_eq!(of(12), vec![vec![2, 5, 5, 5, 5]; 2]);
+    // What the next stage reads is written to HBM as a whole.
+    assert_eq!(of(19)[1], Vec::<u32>::new());
+}
+
+#[test]
 fn a_prefill_changes_nothing_in_the_decode() {
     let with = with_prefill(&[4096], sites()).unwrap();
     let without = lower(

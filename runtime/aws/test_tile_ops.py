@@ -72,14 +72,16 @@ class TileOps(unittest.TestCase):
             residual, gain = ops.load(residual), ops.load(gain)
             new, (exact, rounded) = o.norm_residual_norm(
                 ops.load(x), residual, gain, [(gain, ops.FP32), (gain, ops.BF16)])
-            return new, exact, rounded, o.inverse_rms(ops.load(wide))
+            return (new, exact, rounded, o.inverse_rms(ops.load(wide)), o.norm(new, gain),
+                    o.norm(new, gain, [1] * HIDDEN))
 
         args = [(own(x, c), own(x[::-1], c).copy(), gains, wide) for c in range(CORES)]
         for c, got in enumerate(self.run_cores(body, args)):
             want = own(rms_norm(hidden, gains), c)
             self.close(got[0], own(hidden, c), 1e-5)
             self.close(got[1], want, 1e-5)
-            np.testing.assert_array_equal(got[2], bf16(got[1]))
+            for tile in (got[2], got[4], got[5]):
+                np.testing.assert_array_equal(tile, bf16(got[1]))
             self.close(got[3], np.broadcast_to(1 / np.sqrt((wide ** 2).mean((0, 1)) + EPS), (P, 1, 1024)), 1e-5)
 
     def test_values_go_to_all_cores_and_their_sums_back(self):
@@ -89,8 +91,9 @@ class TileOps(unittest.TestCase):
             x, one = ops.load(x), ops.load(one)
             alone, = o.gather([x])
             first, second = o.gather([x, one])
-            out = o.joined(alone)
-            return out, o.joined(first), o.joined(second), o.received(o.scatter(o.by_core(out)))
+            out = o.joined(alone, [1] * HIDDEN)
+            parts = o.sent(ops.copied(o.by_row(out), ops.BF16))
+            return out, o.joined(first), o.joined(second), o.received(o.scatter(parts))
 
         got = self.run_cores(body, [(own(x, c), own(one, c)) for c in range(CORES)])
         for c, (alone, first, second, summed) in enumerate(got):
@@ -303,15 +306,16 @@ class TileOps(unittest.TestCase):
             reads, writes = o.reads(ops.load(index)), o.writes(ops.load(index.ap([[0, P], [1, index.shape[1]]])))
             own, every, key, value = o.norm_rope_global(qkv, q_gain, k_gain, cos, sin)
             blocks = o.blocks(key, value)
-            run, sums = o.attention_run(own, blocks, pairs, causal), o.open_sums()
+            run, sums = o.attention_run(own, blocks, pairs, causal), o.sums()
             for i in range(TILES):
-                row = reads[i][tile_ops.READ_GLOBAL]
+                row, of_block = reads[i][tile_ops.READ_GLOBAL], o.open_sums()
                 cached = o.cached_global(*[ops.load(ops.span(scales, P, held, at=p * slots * held,
                                                              step=3 * slots * held, row=row)) for p in range(3)])
                 for b in range(held):
                     codes = ops.load(ops.span(kv, P, 1024, at=b * 1024, step=slots * held * 1024, row=row))
-                    o.attention_sealed(i, b, 1, codes, every, cached, *sums)
-            out = o.attention_joined(*sums, *run)
+                    o.attention_sealed(i, b, 1, codes, every, cached, *of_block)
+                o.send_sums(sums, i, *of_block)
+            out = o.attention_joined(sums, *run)
             o.keep_global(0, blocks, writes, kv, open_blocks, scales)
             result = nl.ndarray(out.shape, dtype=out.dtype, buffer=nl.shared_hbm)
             ops.nisa.dma_copy(dst=result, src=out)

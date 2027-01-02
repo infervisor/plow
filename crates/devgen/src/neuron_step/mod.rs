@@ -337,6 +337,7 @@ fn reader(gain: Columns, out: &str) -> Reader {
     Reader {
         gain,
         out: out.into(),
+        split: vec![],
     }
 }
 
@@ -558,7 +559,10 @@ impl Plan<'_> {
             rms_scale: c.rms_scale,
             rms_bias: c.rms_bias,
             scale: c.layer_scalar,
-            reader: reader(next.gain, "normed"),
+            reader: Reader {
+                split: next.split.clone(),
+                ..reader(next.gain, "normed")
+            },
         };
         let (post_both, scalar) = (
             w("post_feedforward_layernorm"),
@@ -602,6 +606,8 @@ struct NextLayer {
     index: Option<u32>,
     norm: String,
     gain: Columns,
+    /// `Reader::split` of its norm.
+    split: Vec<u32>,
     inputs: Op,
 }
 
@@ -611,6 +617,7 @@ impl NextLayer {
             index: Some(l.index),
             norm: l.weight("input_layernorm"),
             gain: l.columns.input,
+            split: vec![],
             inputs: Op::LayerInputs {
                 columns: l.columns.all,
                 router: l.index,
@@ -792,6 +799,7 @@ pub fn lower(
         index: None,
         norm: final_norm,
         gain: final_gain,
+        split: vec![],
         inputs: Op::HeadInputs {
             columns: Some(final_gain),
         },
