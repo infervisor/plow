@@ -44,9 +44,6 @@ pub fn run(level: IsaLevel, r: &Request) -> Result<PathBuf> {
     if !r.rewrite {
         return Err("PLOW_EMIT_REWRITE=0: the Trainium emitter has no hand fusions".into());
     }
-    if r.prefill.is_some() && r.neuron_python.is_some() {
-        return Err("the prefill's ops have no kernels yet: emit devblob without +cubin".into());
-    }
     let text = std::fs::read_to_string(r.checkpoint.join("config.json"))?;
     let sites = rewrite::fused_sites_for_config(&text)?;
     let spec = StepSpec {
