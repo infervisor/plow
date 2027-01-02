@@ -286,6 +286,15 @@ pub trait SeqEngine {
     fn first_tokens(&mut self) -> crate::Result<Vec<(usize, crate::Result<u32>)>> {
         Ok(Vec::new())
     }
+    /// Queue the next part of a prefill that the engine splits, so that steps run in between. `true`: it has
+    /// this tick's turn, and another prefill waits.
+    fn go_on_prefill(&mut self) -> crate::Result<bool> {
+        Ok(false)
+    }
+    /// The last prefill of `slot`'s prompt has such parts left: no first token is due yet.
+    fn ends_later(&self, _slot: usize) -> bool {
+        false
+    }
     /// The slots whose request ended since the last call because its values became NaN in a step. The step
     /// has no token for them.
     fn take_lost(&mut self) -> Vec<usize> {

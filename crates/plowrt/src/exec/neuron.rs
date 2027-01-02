@@ -23,7 +23,7 @@ use plow_asset::tile_program::Io;
 use crate::device::neuron::{Bound, Nrt, Program, Queued, Tensor};
 use crate::exec::cpu::engine::{Chunk, PackMember};
 use crate::obs::bucket::{BucketDemand, Family};
-use crate::serve::cpu_serve::{First, SlotStep, NOT_FINITE};
+use crate::serve::cpu_serve::{First, SlotEngine, SlotStep, NOT_FINITE};
 use crate::text::sample::{Draw, SamplingLimit};
 use crate::{DeviceErrorInfo, Result, RuntimeError};
 
@@ -97,8 +97,8 @@ struct Loaded {
     stages: Vec<Code>,
     /// By copy of the host's tensors, then stage and core.
     bound: Vec<Vec<Vec<Arc<Bound>>>>,
-    /// The launch that uses each copy, by number, until it was waited for.
-    running: Vec<(u64, Vec<Queued>)>,
+    /// By copy, what is queued and was not waited for, each with the number of its launch.
+    running: Vec<Vec<(u64, Queued)>>,
     /// The copy the next run takes.
     turn: usize,
     inputs: Vec<HostInput>,
@@ -114,7 +114,18 @@ struct Loaded {
     next_ids: Vec<usize>,
 }
 
-/// A queued run: its program and the copy of the host's tensors it uses.
+/// A run with `stages`, of which those from `next` on are not queued yet.
+#[derive(Clone, Copy)]
+struct Run {
+    program: usize,
+    copy: usize,
+    next: usize,
+    stages: usize,
+    /// What it reads of the caches ends here.
+    end: u32,
+}
+
+/// A queued run, or a part of one: its program and the copy of the host's tensors it uses.
 #[derive(Clone, Copy)]
 struct Launch {
     program: usize,
@@ -296,7 +307,7 @@ impl NeuronPrograms {
                 limit: p.limit,
                 never_drops: p.never_drops,
                 stages,
-                running: bound.iter().map(|_| (0, Vec::new())).collect(),
+                running: bound.iter().map(|_| Vec::new()).collect(),
                 bound,
                 turn: 0,
                 inputs,
@@ -363,18 +374,23 @@ impl NeuronPrograms {
 
     /// Queue `program` for one row.
     fn launch_row(&mut self, program: usize, slot: u32, position: u32) -> Result<Launch> {
-        self.launch(program, &[Place::row(slot, position)], &[], &[])
+        self.launch(program, &[Place::row(slot, position)], &[])
     }
 
-    /// Queue `program` for `rows`, which for a prefill are tiles with their `tokens`. `draws`: one per
+    fn launch(&mut self, program: usize, rows: &[Place], draws: &[Draw]) -> Result<Launch> {
+        let mut run = self.begin(program, rows, &[], draws)?;
+        self.go_on(&mut run, usize::MAX)
+    }
+
+    /// Make `program` ready for `rows`, which for a prefill are tiles with their `tokens`. `draws`: one per
     /// row, if the program samples.
-    fn launch(
+    fn begin(
         &mut self,
         program: usize,
         rows: &[Place],
         tokens: &[(usize, &[u32])],
         draws: &[Draw],
-    ) -> Result<Launch> {
+    ) -> Result<Run> {
         let p = &mut self.programs[program];
         if let Some(row) = misplaced(rows, p.slots, p.last) {
             let (role, slots, last) = (p.role, p.slots, p.last);
@@ -382,13 +398,10 @@ impl NeuronPrograms {
         }
         let copy = p.turn;
         p.turn = (copy + 1) % p.bound.len();
-        wait(&mut p.running[copy].1)?;
+        wait(&mut p.running[copy], u64::MAX)?;
         p.write_inputs(&self.memory, copy, rows)?;
         p.write_tiles(&self.tensors, &self.memory, copy, rows, tokens)?;
         p.write_draws(&self.memory, copy, draws)?;
-        self.launches += 1;
-        let number = self.launches;
-        p.running[copy].0 = number;
         let stages = match p.role {
             Role::Prefill { .. } if !rows.iter().any(ends_prompt) => p.stages.len() - 1,
             _ => p.stages.len(),
@@ -397,14 +410,35 @@ impl NeuronPrograms {
             Role::Prefill { block } => read_until(rows, block),
             _ => p.context,
         };
-        for (code, bound) in p.stages.iter().zip(&p.bound[copy]).take(stages) {
-            for (program, io) in code.until(end).iter().zip(bound) {
-                p.running[copy].1.push(program.submit(io)?);
-            }
-        }
-        Ok(Launch {
+        Ok(Run {
             program,
             copy,
+            next: 0,
+            stages,
+            end,
+        })
+    }
+
+    /// Queue the next `stages` of `run`. The last one of a program is not worth a part of its own: it goes
+    /// with the one before.
+    fn go_on(&mut self, run: &mut Run, stages: usize) -> Result<Launch> {
+        self.launches += 1;
+        let (number, p) = (self.launches, &mut self.programs[run.program]);
+        let to = run.next.saturating_add(stages);
+        let to = match to < p.stages.len() - 1 {
+            true => to,
+            false => run.stages,
+        };
+        let queued = p.stages.iter().zip(&p.bound[run.copy]);
+        for (code, bound) in queued.take(to).skip(run.next) {
+            for (program, io) in code.until(run.end).iter().zip(bound) {
+                p.running[run.copy].push((number, program.submit(io)?));
+            }
+        }
+        run.next = to;
+        Ok(Launch {
+            program: run.program,
+            copy: run.copy,
             number,
         })
     }
@@ -418,10 +452,10 @@ impl NeuronPrograms {
 
     /// Whoever took its copy since has waited for it.
     fn finish(&mut self, run: Launch) -> Result<()> {
-        match &mut self.programs[run.program].running[run.copy] {
-            (number, runs) if *number == run.number => wait(runs),
-            _ => Ok(()),
-        }
+        wait(
+            &mut self.programs[run.program].running[run.copy],
+            run.number,
+        )
     }
 
     /// What `run` sampled, once it is done: see [`ids_of`].
@@ -585,9 +619,11 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// Waits for every run, and reports the first that failed.
-fn wait(runs: &mut Vec<Queued>) -> Result<()> {
-    runs.drain(..).map(Queued::wait).fold(Ok(()), Result::and)
+/// Waits for what launch `number` and the ones before it queued, and reports the first that failed.
+fn wait(queued: &mut Vec<(u64, Queued)>, number: u64) -> Result<()> {
+    let done = queued.partition_point(|q| q.0 <= number);
+    let done = queued.drain(..done).map(|(_, run)| run.wait());
+    done.fold(Ok(()), Result::and)
 }
 
 fn bytes(t: &PlacedTensor) -> usize {
@@ -912,6 +948,12 @@ struct Prefilled {
     tiles: Vec<(usize, Place)>,
 }
 
+/// A prefill run until all its stages are queued.
+struct UnderWay {
+    run: Run,
+    tiles: Vec<Place>,
+}
+
 /// The runs up to `number` that may not have been waited for: those of the steps, and those that no step has
 /// taken over.
 fn queued_until(steps: &VecDeque<Step>, pending: &[Launch], number: u64) -> Vec<Launch> {
@@ -936,6 +978,12 @@ pub struct NeuronEngine {
     slots: Vec<Slot>,
     /// Queued since the last step.
     pending: Vec<Launch>,
+    /// How many stages of the widest prefill may come between two steps.
+    stages: usize,
+    under_way: Option<UnderWay>,
+    /// Copies of slots that are in it, each with its place. They come behind it.
+    saves: Vec<(u32, u32)>,
+    /// In the order in which they end.
     prefilled: VecDeque<Prefilled>,
     /// What was read of them early, as a later prefill took the place of their result.
     firsts: Vec<(usize, First)>,
@@ -1048,6 +1096,9 @@ impl NeuronEngine {
             empty: None,
             slots: vec![Slot::EMPTY; slots as usize],
             pending: Vec::new(),
+            stages: usize::MAX,
+            under_way: None,
+            saves: Vec::with_capacity(slots as usize),
             prefilled: VecDeque::new(),
             firsts: Vec::new(),
             dropped: vec![Vec::new(); slots as usize],
@@ -1064,6 +1115,14 @@ impl NeuronEngine {
         engine.keep_empty()?;
         tracing::info!(packet = %dir.display(), core = first, context = engine.context(), slots, "trainium engine ready");
         Ok(engine)
+    }
+
+    /// From now on so many stages of the widest prefill may come between two steps, 0: all.
+    pub fn split_prefill(&mut self, stages: u32) {
+        self.stages = match stages {
+            0 => usize::MAX,
+            n => n as usize,
+        };
     }
 
     fn keep_empty(&mut self) -> Result<()> {
@@ -1161,8 +1220,12 @@ impl NeuronEngine {
     }
 
     /// Before a run, other than a step, that touches `slot`. The steps in flight may have to run again, and
-    /// must find what they read and wrote there untouched, so wait for them and see.
+    /// must find what they read and wrote there untouched, so wait for them and see. And a prefill that is
+    /// under way there has to end before.
     fn verify(&mut self, slot: usize) -> Result<()> {
+        if self.holds(slot) {
+            self.queue_stages(usize::MAX)?;
+        }
         let limited = |s: &Step| self.set.programs[s.decode.program].limit.is_some();
         let mut unsure = (self.steps.iter()).skip_while(|s| s.ids.is_some() || !limited(s));
         if unsure.any(|s| s.feeds(slot)) {
@@ -1240,7 +1303,7 @@ impl NeuronEngine {
         let draw = |r: &Row| r.fed.map_or(Draw::GREEDY, |f| f.draw);
         let draws: Vec<_> = rows.iter().map(draw).collect();
         let rows: Vec<_> = rows.iter().map(row).collect();
-        self.set.launch(program, &rows, &[], &draws)
+        self.set.launch(program, &rows, &draws)
     }
 
     fn alive(&self) -> Result<()> {
@@ -1300,6 +1363,11 @@ impl NeuronEngine {
         p: Prefill,
         tiles: &[(Place, &[u32])],
     ) -> Result<()> {
+        // A run's stages hand each other what every run of the program writes to the same place.
+        let widest = self.prefills.last().map(|w| w.program) == Some(p.program);
+        if widest {
+            self.queue_stages(usize::MAX)?;
+        }
         let next = self.set.programs[p.program].turn;
         for _ in 0..read_first(&self.prefilled, p.program, next) {
             self.read_prefilled()?;
@@ -1321,9 +1389,8 @@ impl NeuronEngine {
             false => Draw::GREEDY,
         };
         let draws: Vec<_> = rows.iter().map(draw).collect();
-        let run = self.set.launch(p.program, &rows, &tokens, &draws)?;
+        let run = self.set.begin(p.program, &rows, &tokens, &draws)?;
         self.pending.append(&mut before);
-        self.pending.push(run);
         let rows_of = |tiles: usize| tiles * p.block as usize;
         let (live, all) = (rows_of(tiles.len()), rows_of(p.tiles as usize));
         self.buckets.record(Family::Prefill, live, all, None);
@@ -1331,18 +1398,56 @@ impl NeuronEngine {
             let end = m.c0 + m.rows.len() as u32;
             self.slots[m.slot] = Slot {
                 sealed: end / p.block,
-                next: match m.sample {
-                    true => NextId::First(run.number),
-                    false => NextId::Unknown,
-                },
+                next: NextId::Unknown,
             };
         }
-        let counts = self.set.programs[p.program].dropped.is_some();
-        if counts || rows.iter().any(ends_prompt) {
+        let part = UnderWay { run, tiles: rows };
+        if widest {
+            self.under_way = self.queue_part(part, self.stages)?;
+        } else {
+            self.queue_part(part, usize::MAX)?;
+        }
+        Ok(())
+    }
+
+    /// Queue the next `stages` of a run, which is given back if it has more.
+    fn queue_part(&mut self, mut part: UnderWay, stages: usize) -> Result<Option<UnderWay>> {
+        let run = self.set.go_on(&mut part.run, stages)?;
+        self.pending.push(run);
+        if part.run.next < part.run.stages {
+            return Ok(Some(part));
+        }
+        let ends = part.tiles.iter().filter(|t| ends_prompt(t));
+        for slot in ends.map(|t| t.slot as usize) {
+            self.slots[slot].next = NextId::First(run.number);
+        }
+        let counts = self.set.programs[run.program].dropped.is_some();
+        if counts || part.tiles.iter().any(ends_prompt) {
             let used = |(_, t): &(usize, Place)| t.state != TileState::Unused;
-            let tiles = rows.into_iter().enumerate().filter(used).collect();
+            let tiles = part.tiles.into_iter().enumerate().filter(used).collect();
             self.prefilled.push_back(Prefilled { run, tiles });
         }
+        Ok(None)
+    }
+
+    /// Queue the next `stages` of the prefill that is under way, and behind the last of them the copies.
+    fn queue_stages(&mut self, stages: usize) -> Result<()> {
+        let Some(part) = self.under_way.take() else {
+            return Ok(());
+        };
+        self.under_way = self.queue_part(part, stages)?;
+        if self.under_way.is_none() {
+            while let Some((slot, place)) = self.saves.pop() {
+                self.queue_save(slot, place)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_save(&mut self, slot: u32, place: u32) -> Result<()> {
+        let store = self.store.expect("a place to copy to");
+        let run = self.set.launch_row(store.save, slot, place)?;
+        self.pending.push(run);
         Ok(())
     }
 
@@ -1439,7 +1544,7 @@ impl NeuronEngine {
                     "slot {i} at position {pos} of {context}"
                 )));
             }
-            if id.is_none() && self.slots[i].next == NextId::Unknown {
+            if self.holds(i) || id.is_none() && self.slots[i].next == NextId::Unknown {
                 return rejected(format!("slot {i} has no token on the device"));
             }
         }
@@ -1559,7 +1664,7 @@ impl NeuronEngine {
     }
 }
 
-impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
+impl SlotEngine for NeuronEngine {
     fn prefill_buckets(&self) -> Vec<(usize, u32)> {
         // A run takes a narrower one by itself.
         let bucket = |p: &Prefill| (p.program, p.tiles * p.block);
@@ -1581,6 +1686,8 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             let clen = rows.min(prompt.len() as u32 - c0);
             self.prefill_slot_chunk(slot, prompt, Chunk { prog, c0, clen })?;
         }
+        let queued = self.queue_stages(usize::MAX);
+        self.latch(queued)?;
         self.read_firsts()?;
         match take_first(&mut self.firsts, slot) {
             Some(First::Token(id)) => Ok(id),
@@ -1608,14 +1715,19 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
     }
     fn save(&mut self, slot: usize, place: usize) -> Result<()> {
         self.alive()?;
-        let Some(store) = self.store else {
+        if self.store.is_none() {
             return rejected("the packet keeps no copies");
-        };
+        }
+        // If a copy to this place still waits, its slot was given away and nobody will ask for it.
+        self.saves.retain(|s| s.1 != place as u32);
+        let (held, slot, place) = (self.holds(slot), slot as u32, place as u32);
+        if held {
+            self.saves.push((slot, place));
+            return Ok(());
+        }
         // Behind the prefill whose rows it copies: a core runs what is queued in order.
-        let run = (self.set).launch_row(store.save, slot as u32, place as u32);
-        let run = self.latch(run)?;
-        self.pending.push(run);
-        Ok(())
+        let queued = self.queue_save(slot, place);
+        self.latch(queued)
     }
     fn restore(&mut self, place: usize, slot: usize, rows: u32) -> Result<()> {
         self.alive()?;
@@ -1623,6 +1735,18 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
             return rejected("the packet keeps no copies");
         };
         let queued = self.queue_load(store, place, slot, rows);
+        self.latch(queued)
+    }
+    fn under_way(&self) -> bool {
+        self.under_way.is_some()
+    }
+    fn holds(&self, slot: usize) -> bool {
+        let of = |run: &UnderWay| run.tiles.iter().any(|t| t.slot as usize == slot);
+        self.under_way.as_ref().is_some_and(of)
+    }
+    fn go_on(&mut self) -> Result<()> {
+        self.alive()?;
+        let queued = self.queue_stages(self.stages);
         self.latch(queued)
     }
     fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
@@ -1732,7 +1856,7 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
 mod tests {
     use super::*;
     use crate::device::neuron::fake;
-    use crate::serve::cpu_serve::{CpuServe, SlotEngine};
+    use crate::serve::cpu_serve::CpuServe;
     use crate::serve::engine::SeqEngine;
     use plow_asset::neuron_packet::{Binding, NeuronPacket};
 
@@ -1965,8 +2089,11 @@ mod tests {
             let layers = stage(format!("layers{tiles}"), io);
             let io = vec![tokens("tokens", Io::In), sampled("ids", Io::Out)];
             let head = stage(format!("head{tiles}"), io);
+            let more = (1..LAYER_STAGES).filter(|_| tiles == WIDE);
+            let more = more.map(|_| stage("more".into(), vec![tokens("tokens", Io::In)]));
+            let stages = [layers].into_iter().chain(more).chain([head]).collect();
             let role = Role::Prefill { block: 128 };
-            let mut prefill = program(role, tiles, vec![layers, head]);
+            let mut prefill = program(role, tiles, stages);
             prefill.never_drops = tiles == WIDE;
             programs.push(prefill);
         }
@@ -1993,8 +2120,10 @@ mod tests {
 
     const SLOTS: u32 = 8;
 
-    /// A prefill of so many tiles takes them in groups of four, and says that it never drops rows.
+    /// A prefill of so many tiles takes them in groups of four, and says that it never drops rows. Its layers
+    /// are in so many stages, the others' in one.
     const WIDE: u32 = 16;
+    const LAYER_STAGES: usize = 5;
 
     /// A tile that starts with this token drops a row in the prefill of two tiles.
     const CROWDED: u32 = 77;
@@ -2017,7 +2146,7 @@ mod tests {
                 s => s + 1000,
             };
             io.write("ids", &starts.map(id).collect::<Vec<_>>());
-        } else {
+        } else if neff.starts_with("layers") {
             let count = |s| match s {
                 CROWDED => u32::from(neff == "layers2"),
                 ALWAYS_CROWDED => 1,
@@ -2312,6 +2441,135 @@ mod tests {
         assert_eq!(tokens(&mut serve), others);
         assert_eq!(next_run(&mut serve, &prompts[1..2]), (vec![1], vec![WIDE]));
         assert_eq!(tokens(&mut serve), [(1, None)]);
+    }
+
+    /// What ran since the last call.
+    fn ran() -> String {
+        std::mem::take(&mut *fake::RAN.lock()).join(" ")
+    }
+
+    fn feed(slot: usize, id: Option<u32>) -> Vec<SlotStep> {
+        let (pos, draw) = (200, Draw::GREEDY);
+        let of = |s| match s == slot {
+            true => SlotStep::Feed { pos, id, draw },
+            false => SlotStep::Park { pos: 0 },
+        };
+        (0..SLOTS as usize).map(of).collect()
+    }
+
+    #[test]
+    fn steps_run_between_the_parts_of_a_wide_run() {
+        let _alone = fake::ALONE.lock();
+        let mut engine = mock_engine(&[4, WIDE]);
+        queue_prompt(&mut engine, 7, 1, 30);
+        assert_eq!(engine.first_tokens().unwrap(), [(7, First::Token(1030))]);
+        ran();
+        for (stages, want) in [
+            (
+                1,
+                "layers16 decode more decode more decode more decode more head16 decode",
+            ),
+            (
+                2,
+                "layers16 more decode more more decode more head16 decode",
+            ),
+            (4, "layers16 more more more decode more head16 decode"),
+            (5, "layers16 more more more more head16 decode"),
+            (0, "layers16 more more more more head16 decode"),
+        ] {
+            engine.split_prefill(stages);
+            queue_prompt(&mut engine, 0, 9, 10);
+            loop {
+                let under_way = engine.under_way();
+                for id in [None, Some(5)].into_iter().filter(|_| under_way) {
+                    let early = engine.submit_step(&feed(0, id)).unwrap_err();
+                    assert!(!early.is_fatal(), "{early}");
+                    assert_eq!(engine.first_tokens().unwrap(), []);
+                }
+                engine.submit_step(&feed(7, None)).unwrap();
+                engine.complete_step(&mut [0; SLOTS as usize]).unwrap();
+                if !under_way {
+                    break;
+                }
+                engine.go_on().unwrap();
+            }
+            assert_eq!(engine.first_tokens().unwrap(), [(0, First::Token(1010))]);
+            assert_eq!(ran(), want);
+        }
+        // A run that ends no prompt has no head.
+        engine.split_prefill(3);
+        let rows = vec![1; 16 * 128];
+        let member = PackMember {
+            slot: 0,
+            c0: 0,
+            rows: &rows,
+            sample: false,
+        };
+        engine.prefill_packed(&[member]).unwrap();
+        engine.go_on().unwrap();
+        assert!(!engine.under_way());
+        assert_eq!(ran(), "layers16 more more more more");
+    }
+
+    #[test]
+    fn a_narrow_run_passes_a_wide_one_of_other_prompts() {
+        let _alone = fake::ALONE.lock();
+        let mut engine = mock_engine(&[4, WIDE]);
+        engine.split_prefill(2);
+        queue_prompt(&mut engine, 0, 9, 10);
+        queue_prompt(&mut engine, 1, 2, 11);
+        assert_eq!(engine.first_tokens().unwrap(), [(1, First::Token(1011))]);
+        queue_prompt(&mut engine, 2, 1, 12);
+        engine.go_on().unwrap();
+        engine.go_on().unwrap();
+        let narrow = "layers4 head4";
+        let want = format!("layers16 more {narrow} {narrow} more more more head16");
+        assert_eq!(ran(), want);
+        // First tokens come in the order in which the runs end.
+        let firsts = [(2, First::Token(1012)), (0, First::Token(1010))];
+        assert_eq!(engine.first_tokens().unwrap(), firsts);
+
+        // Not one with a prompt in the same slot, nor a second wide one.
+        queue_prompt(&mut engine, 0, 9, 10);
+        queue_prompt(&mut engine, 0, 1, 13);
+        let whole = "layers16 more more more more head16";
+        assert_eq!(ran(), format!("{whole} {narrow}"));
+        queue_prompt(&mut engine, 1, 9, 14);
+        queue_prompt(&mut engine, 2, 9, 15);
+        assert_eq!(ran(), format!("{whole} layers16 more"));
+        assert!(engine.under_way());
+        let firsts = [(0, First::Token(1013)), (1, First::Token(1014))];
+        assert_eq!(engine.first_tokens().unwrap(), firsts);
+    }
+
+    #[test]
+    fn a_copy_of_a_slot_waits_for_its_run() {
+        let _alone = fake::ALONE.lock();
+        let mut engine = mock_store(&[4, WIDE], 5);
+        engine.split_prefill(3);
+        ran();
+        queue_prompt(&mut engine, 0, 9, 10);
+        engine.save(0, 1).unwrap();
+        engine.save(0, 2).unwrap();
+        assert_eq!(ran(), "layers16 more more");
+        // Slot 0 was given up and one of its places given to slot 3. Its own copy would come behind that.
+        engine.save(3, 2).unwrap();
+        engine.restore(0, 4, 128).unwrap();
+        assert_eq!(ran(), "save load");
+        engine.go_on().unwrap();
+        assert_eq!(ran(), "more more head16 save");
+        // What replaces the slot's contents comes behind the run and the copy.
+        for clean in [true, false] {
+            queue_prompt(&mut engine, 0, 9, 10);
+            engine.save(0, 1).unwrap();
+            ran();
+            let replaced = match clean {
+                true => engine.clean(0),
+                false => engine.restore(1, 0, 128),
+            };
+            replaced.unwrap();
+            assert_eq!(ran(), "more more head16 save load");
+        }
     }
 
     #[test]

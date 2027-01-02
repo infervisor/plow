@@ -22,6 +22,10 @@
 //! caches: a prompt that goes on from a copy in another slot must leave the same bytes in the caches as one
 //! that was never copied.
 //!
+//! `neuron_decode PACKET_DIR --split N` checks that the stages of the widest prefill may have other runs between
+//! them: in parts of N stages, with a step after each and a short prompt in between, a long prompt must leave
+//! the same bytes and tokens as in whole runs, and so must the others. Prints how long the steps wait.
+//!
 //! `--save` writes the tokens of every run. Two packets that differ only in their limited programs must
 //! give the same file.
 
@@ -402,16 +406,104 @@ fn finish(engine: &mut NeuronEngine, slot: usize, prompt: &[u32], edge: usize) -
     Ok(tokens)
 }
 
+fn text(seed: usize, n: usize) -> Vec<u32> {
+    let id = |i: usize| (1000 + (i * seed) % 50_000) as u32;
+    (0..n).map(id).collect()
+}
+
+fn check_split(engine: &mut NeuronEngine, stages: u32) -> Result<()> {
+    let run = engine.pack_rows().unwrap_or(0) as usize;
+    let (long, short, decoding) = (9, 10, 8);
+    if run == 0 || engine.places() < 3 || engine.batch() <= short {
+        return Err("no prefill, or too few copies or slots".into());
+    }
+    let prompt = text(7919, 4 * run + 52);
+    let (steps, start) = (100, 200);
+    let mut passes = Vec::new();
+    for stages in [0, stages] {
+        engine.split_prefill(stages);
+        for slot in 0..decoding {
+            prefill(engine, slot, &text(slot + 1, start), (0, start))?;
+        }
+        engine.first_tokens()?;
+        let mut tokens = Vec::new();
+        let (mut done, mut parts, mut waits) = (0, 0, Vec::new());
+        let mut last = Instant::now();
+        for step in 0..steps {
+            if engine.under_way() {
+                engine.go_on()?;
+                parts += 1;
+            } else if done < prompt.len() {
+                let end = (done + run).min(prompt.len());
+                prefill(engine, long, &prompt, (done, end))?;
+                done = end;
+            }
+            if step == 1 {
+                prefill(engine, short, &text(31, 100), (0, 100))?;
+            }
+            let feed = |slot| match slot < decoding {
+                true => SlotStep::Feed {
+                    pos: (start + step) as u32,
+                    id: None,
+                    draw: Draw::GREEDY,
+                },
+                false => SlotStep::Park { pos: 0 },
+            };
+            engine.submit_step(&(0..engine.batch()).map(feed).collect::<Vec<_>>())?;
+            for _ in 0..usize::from(step > 0) + usize::from(step + 1 == steps) {
+                let mut out = vec![0; engine.batch()];
+                engine.complete_step(&mut out)?;
+                tokens.extend_from_slice(&out[..decoding]);
+                waits.push(last.elapsed().as_secs_f64() * 1e3);
+                last = Instant::now();
+            }
+        }
+        if engine.under_way() || done < prompt.len() || (parts == 0) != (stages == 0) {
+            return Err(
+                format!("{parts} parts behind the first of a run, {done} tokens in").into(),
+            );
+        }
+        let mut firsts = engine.first_tokens()?;
+        firsts.sort_by_key(|f| f.0);
+        let slots = [long, short, 0];
+        for (place, slot) in slots.into_iter().enumerate() {
+            engine.save(slot, place)?;
+        }
+        let copies = (0..slots.len()).map(|place| engine.copy_for_test(place));
+        let copies = copies.collect::<plowrt::Result<Vec<_>>>()?;
+        waits.sort_by(f64::total_cmp);
+        let longest = waits[waits.len() - 1];
+        println!(
+            "{}",
+            serde_json::json!({ "stages": stages, "parts": parts, "longest_wait_ms": longest })
+        );
+        passes.push((copies, firsts, tokens));
+    }
+    let [(a, firsts, tokens), (b, others, more)] = &passes[..] else {
+        unreachable!("two passes");
+    };
+    let mut ok = firsts == others && firsts.len() == 2 && tokens == more;
+    println!(
+        "{}",
+        serde_json::json!({ "check": "the tokens", "steps": steps, "same": ok })
+    );
+    for (what, (a, b)) in ["the long prompt", "the short one", "one that decoded"]
+        .into_iter()
+        .zip(a.iter().zip(b))
+    {
+        ok &= same(what, a, b);
+    }
+    match ok {
+        true => Ok(()),
+        false => Err("a run in parts gives something else than a whole one".into()),
+    }
+}
+
 fn check_store(engine: &mut NeuronEngine) -> Result<()> {
     let (places, run) = (engine.places(), engine.pack_rows().unwrap_or(0) as usize);
     if run == 0 || places < 4 {
         return Err(format!("{places} copies and prefills of {run} rows: nothing to check").into());
     }
-    let text = |seed: usize, n: usize| -> Vec<u32> {
-        (0..n)
-            .map(|i| (1000 + (i * seed) % 50_000) as u32)
-            .collect()
-    };
     let edge = (engine.context() as usize / 2).min(4 * run);
     let prompt = text(7919, edge + run + run / 2 + 52);
     let (last, spare) = (places - 1, places - 2);
@@ -495,7 +587,7 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 
 fn main() -> Result<()> {
     let (mut dirs, mut steps, mut save) = (Vec::<PathBuf>::new(), 96, None);
-    let mut store = false;
+    let (mut store, mut split) = (false, None);
     let mut params = SamplingParams {
         temperature: 0.0,
         ..Default::default()
@@ -507,18 +599,26 @@ fn main() -> Result<()> {
             "--steps" => steps = value()?.parse()?,
             "--save" => save = Some(value()?),
             "--store" => store = true,
+            "--split" => split = Some(value()?.parse()?),
             "--temperature" => params.temperature = value()?.parse()?,
             "--top-k" => params.top_k = value()?.parse()?,
             "--top-p" => params.top_p = value()?.parse()?,
             _ => dirs.push(arg.into()),
         }
     }
-    if let ([packet], true) = (&dirs[..], store) {
-        return check_store(&mut NeuronEngine::load(&Nrt::open()?, 0, packet)?);
+    if let ([packet], true) = (&dirs[..], store || split.is_some()) {
+        let mut engine = NeuronEngine::load(&Nrt::open()?, 0, packet)?;
+        if let Some(stages) = split {
+            check_split(&mut engine, stages)?;
+        }
+        return match store {
+            true => check_store(&mut engine),
+            false => Ok(()),
+        };
     }
     let [packet, caches, mirrored] = &dirs[..] else {
         let usage =
-            "neuron_decode PACKET_DIR (--store | CACHES MIRRORED [--steps N] [--save FILE])";
+            "neuron_decode PACKET_DIR (--store | --split N | CACHES MIRRORED [--steps N] [--save FILE])";
         return Err(format!("usage: {usage}").into());
     };
     let caches = Arc::new(Image::read(caches.clone())?);

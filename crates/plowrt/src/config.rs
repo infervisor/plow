@@ -821,6 +821,18 @@ pub struct RuntimeConfig {
     #[arg(long = "pf-back-to-back", env = "PLOW_PF_BACK_TO_BACK", hide = true, default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
     pub pf_back_to_back: bool,
 
+    /// Expert (Trainium): at most so many stages of the packet's widest prefill between two decode
+    /// steps. The rest of the run waits behind the next steps, and other prefills wait for it.
+    /// 0 = a run is queued whole.
+    #[arg(
+        long = "pf-stages",
+        env = "PLOW_PF_STAGES",
+        default_value_t = 0,
+        hide = true,
+        global = true
+    )]
+    pub pf_stages: u32,
+
     /// AMD span-sampling packed prefill: the live decode rows ride the tick's packed prefill
     /// launches as one-row spans (the H100 unified token batch's lowering), and the separate
     /// decode step is skipped for that tick. `=0` rollback: prefill launches, then a decode step.

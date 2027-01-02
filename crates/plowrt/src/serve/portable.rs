@@ -284,8 +284,9 @@ impl SlotDevice {
         #[cfg(feature = "neuron")]
         if let Some((nrt, cores)) = &self.chips {
             let dir = packet_dir(&self.blob);
-            let engine =
+            let mut engine =
                 crate::exec::neuron::NeuronEngine::load(nrt, first_core(rank, *cores), dir)?;
+            engine.split_prefill(crate::config::RuntimeConfig::get().pf_stages);
             return CpuServe::from_engine(Box::new(engine), checkpoint);
         }
         debug_assert_eq!(rank, 0);

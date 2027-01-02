@@ -2135,7 +2135,12 @@ pub(super) fn run_one_tick(
             let mut b2b_pass = 0u32;
             let mut b2b_failed = false;
             let mut ride_filled = false;
-            while hold != PfHold::Held {
+            let going_on = e.go_on_prefill().unwrap_or_else(|err| {
+                note_fault(&mut tick_fault, &err);
+                true
+            });
+            did_prefill |= going_on;
+            while hold != PfHold::Held && !going_on {
                 let now = Instant::now();
                 let prep_rounds = usize::from(b2b_pass > 0);
                 let mut prep_failed = false;

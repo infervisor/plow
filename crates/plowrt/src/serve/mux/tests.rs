@@ -4902,7 +4902,7 @@ fn codel_capacity_boundary_hysteresis_prevents_one_request_flap() {
 mod queued_ahead {
     use super::*;
     use crate::serve::cpu_serve::tests::{
-        breaking, limited, queue, sampling_and_keeping, stepping, POISON,
+        breaking, limited, queue, sampling_and_keeping, splitting, stepping, POISON,
     };
 
     const SLUG: &str = "queue";
@@ -5020,6 +5020,75 @@ mod queued_ahead {
             tick(&state, &mut slots);
             assert!(slots[0].is_none());
             assert_eq!(answer(&state, &mut slots, rows), alone, "{rows} rows");
+        }
+    }
+
+    fn splits(parts: usize) -> (AppState, Arc<std::sync::Mutex<String>>) {
+        let (state, (serve, log)) = (state(), splitting(parts));
+        let engine = crate::serve::engine::ServeEngine::Cpu(serve);
+        state.install_gpu_engine(SLUG.into(), engine);
+        (state, log)
+    }
+
+    /// What a client got so far.
+    fn tokens(rx: &mut crate::serve::stream::ChunkReceiver) -> Vec<u32> {
+        let chunks = std::iter::from_fn(|| rx.try_recv().ok());
+        let id = |chunk| match chunk {
+            StreamChunk::Token { id, .. } => Some(id),
+            StreamChunk::Done { .. } => None,
+            StreamChunk::Err(e) => panic!("{e}"),
+        };
+        chunks.filter_map(id).collect()
+    }
+
+    #[test]
+    fn a_step_runs_between_the_parts_of_a_prefill() {
+        let mut answers = Vec::new();
+        for (parts, want) in [(1, "p+-p0>0 +-"), (3, "p+-~+-")] {
+            let ((state, log), mut slots) = (splits(parts), empty());
+            let mut clients = Vec::new();
+            // While one decodes, a long prompt comes, and a short one while that is under way.
+            for (slot, rows, most, ticks) in [(1, 16, 50, 4), (0, 150, 4, 2), (2, 20, 4, 60)] {
+                let (request, rx) = request(rows, most);
+                slots[slot] = request;
+                clients.push((rx, Vec::new()));
+                log.lock().unwrap().clear();
+                for _ in 0..ticks {
+                    assert!(tick(&state, &mut slots).0.is_none());
+                    for (rx, got) in &mut clients {
+                        got.extend(tokens(rx));
+                    }
+                }
+                if slot == 0 {
+                    assert_eq!(*log.lock().unwrap(), want);
+                }
+            }
+            assert!(slots.iter().all(Option::is_none));
+            let metrics = state.model_metrics(SLUG);
+            assert_eq!(metrics.prefill_restarts.load(Ordering::Relaxed), 0);
+            answers.push(clients.into_iter().map(|c| c.1).collect::<Vec<_>>());
+        }
+        let lengths: Vec<_> = answers[0].iter().map(Vec::len).collect();
+        assert_eq!(lengths, [50, 4, 4]);
+        assert_eq!(answers[0], answers[1]);
+    }
+
+    #[test]
+    fn a_client_can_leave_while_its_prefill_is_under_way() {
+        for rows in [1, 20, 100] {
+            let alone = answer(&splits(1).0, &mut empty(), rows);
+            for ticks in 1..5 {
+                let ((state, _), mut slots) = (splits(3), empty());
+                let (slot, rx) = request(40, 30);
+                slots[0] = slot;
+                (0..ticks).for_each(|_| assert!(tick(&state, &mut slots).0.is_none()));
+                slots[0].as_mut().unwrap().parked_at = Some(Instant::now());
+                drop(rx);
+                tick(&state, &mut slots);
+                assert!(slots[0].is_none());
+                let next = answer(&state, &mut slots, rows);
+                assert_eq!(next, alone, "{rows} rows after {ticks} ticks");
+            }
         }
     }
 

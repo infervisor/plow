@@ -119,6 +119,18 @@ pub trait SlotEngine: Send {
     fn first_tokens(&mut self) -> Result<Vec<(usize, First)>> {
         Ok(Vec::new())
     }
+    /// A prefill has stages that are not queued yet. They go between the steps, one part with each
+    /// [`Self::go_on`].
+    fn under_way(&self) -> bool {
+        false
+    }
+    /// It works on `slot`, which may not be stepped before its end, and has no first token until then.
+    fn holds(&self, _slot: usize) -> bool {
+        false
+    }
+    fn go_on(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// See [`SeqEngine::stepped_rows`].
     fn stepped_rows(&self) -> Option<usize> {
         None
@@ -287,6 +299,8 @@ pub struct CpuServe {
     queued: VecDeque<Box<[Option<Fed>]>>,
     /// The slots whose prompts are in, but not yet read: [`SlotEngine::first_tokens`].
     unread: Vec<usize>,
+    /// Prompts, with their tokens, whose last run is under way.
+    ending: Vec<(usize, u32)>,
     /// For the token after a prompt's first, by slot.
     second_draw: Vec<Draw>,
     /// By slot, the blocks of its prompt that were [`First::Dropped`]. They may not share a run, unless the
@@ -413,6 +427,7 @@ impl CpuServe {
             prefill_turn: 0,
             queued: VecDeque::new(),
             unread: Vec::new(),
+            ending: Vec::with_capacity(batch),
             second_draw: vec![Draw::GREEDY; batch],
             lone: vec![Vec::new(); batch],
             has_room,
@@ -477,12 +492,12 @@ impl CpuServe {
         Ok(())
     }
 
-    fn admit_prefilled(&mut self, slot: usize, prompt: &[u32], tok: u32) {
-        self.pfilled[slot] = prompt.len() as u32;
+    fn admit_prefilled(&mut self, slot: usize, rows: u32, tok: u32) {
+        self.pfilled[slot] = rows;
         self.lp_row[slot] = 0;
         self.pf_pos[slot] = 0;
         self.pend[slot] = 0;
-        self.pos[slot] = prompt.len() as u32;
+        self.pos[slot] = rows;
         self.live[slot] = true;
         self.next_id[slot] = tok;
     }
@@ -491,7 +506,7 @@ impl CpuServe {
     pub fn prefill(&mut self, slot: usize, prompt: &[u32]) -> Result<u32> {
         self.check_prompt(slot, prompt)?;
         let tok = self.eng.prefill_slot(slot, prompt)?;
-        self.admit_prefilled(slot, prompt, tok);
+        self.admit_prefilled(slot, prompt.len() as u32, tok);
         Ok(tok)
     }
 
@@ -537,17 +552,25 @@ impl CpuServe {
             return Ok(None);
         }
         if self.eng.lookahead() > 0 {
-            self.admit_unread(slot, prompt);
+            self.end_prompt(slot, n);
             return Ok(None);
         }
         let tok = self.eng.last_token()?;
-        self.admit_prefilled(slot, prompt, tok);
+        self.admit_prefilled(slot, n, tok);
         Ok(Some(tok))
     }
 
+    /// The prompt's last run has begun.
+    fn end_prompt(&mut self, slot: usize, rows: u32) {
+        match self.eng.holds(slot) {
+            true => self.ending.push((slot, rows)),
+            false => self.admit_unread(slot, rows),
+        }
+    }
+
     /// The prompt's last run is queued; [`SeqEngine::first_tokens`] gives its token.
-    fn admit_unread(&mut self, slot: usize, prompt: &[u32]) {
-        self.admit_prefilled(slot, prompt, 0);
+    fn admit_unread(&mut self, slot: usize, rows: u32) {
+        self.admit_prefilled(slot, rows, 0);
         self.unread.push(slot);
     }
 
@@ -900,6 +923,7 @@ impl CpuServe {
             };
             self.live[slot] = false;
             self.unread.retain(|&s| s != slot);
+            self.ending.retain(|e| e.0 != slot);
             self.lone[slot].clear();
             if let Some(store) = &mut self.store {
                 store.release(slot);
@@ -917,7 +941,8 @@ impl CpuServe {
     /// passes it, but leaves it a block: first in line, `n` blocks are in after at most `n` launches.
     /// `None`: no room, or nothing to take.
     fn block_share(&self, slot: usize, block: u32, widest: u32) -> Option<u32> {
-        let left = |s: usize| match self.live[s] {
+        // One that is not prepared runs alone.
+        let left = |s: usize| match self.live[s] || self.pend[s] == 0 {
             true => 0,
             false => self.stop(s, self.pend[s]).saturating_sub(self.pf_pos[s]),
         };
@@ -1134,6 +1159,23 @@ impl SeqEngine for CpuServe {
         (self.store.as_mut()).map_or_else(StoreCounts::default, PrefixStore::take_counts)
     }
 
+    fn go_on_prefill(&mut self) -> Result<bool> {
+        let begun = self.eng.under_way() || !self.ending.is_empty();
+        if self.eng.under_way() {
+            self.eng.go_on()?;
+        }
+        if !self.eng.under_way() {
+            while let Some((slot, rows)) = self.ending.pop() {
+                self.admit_unread(slot, rows);
+            }
+        }
+        Ok(begun)
+    }
+
+    fn ends_later(&self, slot: usize) -> bool {
+        self.ending.iter().any(|e| e.0 == slot)
+    }
+
     fn first_tokens(&mut self) -> Result<Vec<(usize, Result<u32>)>> {
         if self.unread.is_empty() {
             return Ok(Vec::new());
@@ -1300,10 +1342,10 @@ impl SeqEngine for CpuServe {
             self.pf_pos[mb.slot] += mb.rows.len() as u32;
             self.keep(mb.slot, prompt)?;
             if mb.sample && later {
-                self.admit_unread(mb.slot, prompt);
+                self.end_prompt(mb.slot, prompt.len() as u32);
             } else if mb.sample {
                 let (row, tok) = toks.next().expect("one token per sampled member");
-                self.admit_prefilled(mb.slot, prompt, tok);
+                self.admit_prefilled(mb.slot, prompt.len() as u32, tok);
                 self.lp_row[mb.slot] = row;
                 self.packed_tokens.push((mb.slot, tok));
             }
@@ -1422,7 +1464,7 @@ impl SeqEngine for CpuServe {
             self.pf_pos[s] += take;
             if self.pf_pos[s] as usize == prompt.len() {
                 let (row, tok) = toks.next().expect("one token per completed prompt");
-                self.admit_prefilled(s, prompt, tok);
+                self.admit_prefilled(s, prompt.len() as u32, tok);
                 self.lp_row[s] = row;
                 output.push((s as u32, tok));
             }
@@ -1578,8 +1620,8 @@ pub(crate) mod tests {
     struct Queue {
         next: [u32; 4],
         steps: VecDeque<[u32; 4]>,
-        /// `+` per submitted step, `-` per completed one, `p` per prefill and `f` per wait for first
-        /// tokens.
+        /// `+` per submitted step, `-` per completed one, `p` per prefill, `~` per later part of one and `f`
+        /// per wait for first tokens.
         log: Arc<std::sync::Mutex<String>>,
         /// Prefills take whole blocks of this many rows.
         block: Option<u32>,
@@ -1605,12 +1647,39 @@ pub(crate) mod tests {
         bad_copies: Vec<usize>,
         /// It has a rung for one row too, and these are the milliseconds of a step there and on the wide one.
         rung_ms: Option<[u64; 2]>,
+        /// The parts of a run if it is split, how many the last one has left, and until then its slots, each
+        /// with whether its prompt ends there.
+        parts: usize,
+        left: usize,
+        running: Vec<(usize, bool)>,
     }
 
     /// A prompt with this token computes NaN, and so does every other one in its runs.
     pub(crate) const POISON: u32 = 66_666;
 
     impl Queue {
+        fn begin(&mut self, slots: impl Iterator<Item = (usize, bool)>) {
+            assert_eq!(self.left, 0, "the last run is under way");
+            self.running.extend(slots);
+            self.left = self.parts.max(1);
+            self.part();
+        }
+        fn part(&mut self) {
+            self.left -= 1;
+            if self.left > 0 {
+                return;
+            }
+            for (slot, _) in self.running.drain(..).filter(|r| r.1) {
+                self.next[slot] = FIRST;
+                self.ended.push(slot);
+            }
+        }
+        fn end_run_of(&mut self, slot: usize) {
+            while self.holds(slot) {
+                self.part();
+            }
+            self.ended.retain(|s| *s != slot);
+        }
         fn run_blocks(&mut self, members: &[PackMember<'_>], block: u32) {
             let tiles = members.iter().flat_map(|m| {
                 let first = m.c0 / block;
@@ -1678,12 +1747,8 @@ pub(crate) mod tests {
                 self.held[m.slot].extend(m.rows);
                 self.moved[m.slot] = false;
             }
-            let ends = members.iter().filter(|m| m.sample);
-            for m in ends {
-                self.next[m.slot] = FIRST;
-                self.ended.push(m.slot);
-            }
             drop(log);
+            self.begin(members.iter().map(|m| (m.slot, m.sample)));
             let bad = |m: &PackMember<'_>| self.nan[m.slot] || m.rows.contains(&POISON);
             if members.iter().any(bad) {
                 members.iter().for_each(|m| self.nan[m.slot] = true);
@@ -1704,10 +1769,19 @@ pub(crate) mod tests {
             self.held[slot].extend(rows);
             self.moved[slot] = false;
             self.nan[slot] |= rows.contains(&POISON);
-            if (ch.c0 + ch.clen) as usize == prompt.len() {
-                self.next[slot] = FIRST;
-                self.ended.push(slot);
-            }
+            let ends = (ch.c0 + ch.clen) as usize == prompt.len();
+            self.begin(std::iter::once((slot, ends)));
+            Ok(())
+        }
+        fn under_way(&self) -> bool {
+            self.left > 0
+        }
+        fn holds(&self, slot: usize) -> bool {
+            self.running.iter().any(|r| r.0 == slot)
+        }
+        fn go_on(&mut self) -> Result<()> {
+            self.log.lock().unwrap().push('~');
+            self.part();
             Ok(())
         }
         fn last_token(&self) -> Result<u32> {
@@ -1753,6 +1827,7 @@ pub(crate) mod tests {
                     SlotStep::Feed { pos, id, draw: d } => {
                         assert!(d == draw(pos) || d == Draw::GREEDY);
                         assert!(id.is_some() || *next != LOST);
+                        assert!(!self.running.iter().any(|r| r.0 == at), "it is under way");
                         self.nan[at] |= self.breaks.contains(&(at, pos));
                         match self.nan[at] || self.stale[at] {
                             true => NOT_FINITE,
@@ -1818,6 +1893,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn restore(&mut self, place: usize, slot: usize, rows: u32) -> Result<()> {
+            self.end_run_of(slot);
             assert_eq!(self.copies[place].len(), rows as usize);
             self.held[slot] = self.copies[place].clone();
             self.moved[slot] = false;
@@ -1826,6 +1902,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn clean(&mut self, slot: usize) -> Result<()> {
+            self.end_run_of(slot);
             self.held[slot].clear();
             (self.nan[slot], self.stale[slot]) = (false, false);
             *self.log.lock().unwrap() += &format!("{slot}! ");
@@ -1858,6 +1935,17 @@ pub(crate) mod tests {
             ..keeping(4)
         };
         CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap()
+    }
+
+    /// It packs and keeps prompts, and queues a run in so many parts.
+    pub(crate) fn splitting(parts: usize) -> (CpuServe, Arc<std::sync::Mutex<String>>) {
+        let engine = Queue {
+            parts,
+            ..keeping(4)
+        };
+        let log = engine.log.clone();
+        let serve = CpuServe::from_engine(Box::new(engine), Path::new("none")).unwrap();
+        (serve, log)
     }
 
     /// It packs and keeps prompts. A step of `slot` at `position` computes NaN.

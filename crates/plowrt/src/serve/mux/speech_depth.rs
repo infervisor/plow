@@ -436,7 +436,8 @@ pub(super) fn seq_first_tokens(
                 }
             }
             for (i, slot) in slots.iter_mut().enumerate() {
-                let Some(s) = slot.as_mut().filter(|s| s.first_due) else {
+                let missing = |s: &&mut Slot| s.first_due && !e.ends_later(i);
+                let Some(s) = slot.as_mut().filter(missing) else {
                     continue;
                 };
                 s.prefilled_to(e.prefill_frontier(i).unwrap_or(0), true);
