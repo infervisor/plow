@@ -70,9 +70,8 @@ curl -H "Authorization: Bearer $KEY" -d '{"model":"gemma-4-31b","device":3}' htt
 
 ## 5. Trainium
 
-One rank per chip, one process, one address: `NEURON_LOGICAL_NC_CONFIG=1
-NEURON_RT_VISIBLE_CORES=0-31 plowrt serve --dp 4 --assets <bundle>` (1: eight cores per chip, as the
-programs are built; a lease sets both). Rank `r` runs on the `r`-th visible chip; `--dp all` takes
+One rank per chip, one process, one address: `NEURON_RT_VISIBLE_CORES=0-31 plowrt serve --dp 4 --assets
+<bundle>` (eight cores per chip; a lease sets them). Rank `r` runs on the `r`-th visible chip; `--dp all` takes
 every visible one. More ranks than visible chips are refused. Sessions, routing, metrics and status
 are those of the GPU ranks.
 
@@ -80,6 +79,9 @@ are those of the GPU ranks.
   broken chip need two processes.
 * **Engine threads** run on the CPU socket of their chip (`PLOW_DP_NUMA_PIN`). Not with
   `NEURON_RT_NUM_CORES`, where libnrt picks the chips.
+* **Settings of libnrt** that plowrt makes unless the environment has them: `NEURON_LOGICAL_NC_CONFIG=1`, as
+  the programs are compiled, `NEURON_RT_DISABLE_EXECUTION_BARRIER=1` and `NEURON_RT_EXEC_TIMEOUT=2`, seconds
+  until a run counts as hung (no run of a packet so far takes 50 ms).
 * **A fault on one chip** (out of bounds, a hang past `NEURON_RT_EXEC_TIMEOUT`) ends the requests on
   that rank with an error and marks it dead. The other ranks do not notice, and the router and the
   rank's sessions go to them. `/health` stays 200 and says `degraded: DP ranks dead: <model>#<rank>`,

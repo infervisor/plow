@@ -1149,18 +1149,18 @@ fn rank_worker_config(cmd: &Cmd) -> Option<RuntimeConfig> {
 /// How long an exit path waits for queued log lines to reach stdout.
 const LOG_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// `serve --assets`: export each bundle's packet-carried serve-knob defaults (and its
-/// self-contained cuBLASLt table) unless the environment already sets them, so
+/// `serve --assets`, and `--model` of a Trainium bundle: export each bundle's own serve-knob
+/// defaults (and its self-contained cuBLASLt table) unless the environment already sets them, so
 /// `plowrt serve --assets <dir>` alone serves the qualified configuration. A bundle's
 /// `objects/` is resolved per bundle at load (`asset::serve::objects_dir`), not exported.
 fn apply_asset_env_defaults() -> Vec<(String, String, String)> {
     let Ok(cli) = Cli::try_parse() else {
         return Vec::new();
     };
-    let Cmd::Serve { assets, .. } = &cli.cmd else {
+    let Cmd::Serve { assets, model, .. } = &cli.cmd else {
         return Vec::new();
     };
-    let assets = match assets
+    let mut assets = match assets
         .iter()
         .map(|a| plowrt::asset::serve::take_asset_arg(a))
         .collect::<Result<Vec<_>, _>>()
@@ -1171,6 +1171,7 @@ fn apply_asset_env_defaults() -> Vec<(String, String, String)> {
             std::process::exit(2);
         }
     };
+    assets.extend(dist_cmd::trainium_dirs(model, &cli.rt_cfg));
     match plowrt::asset::serve::asset_env_defaults(&assets, |k| {
         std::env::var(k).ok().filter(|v| !v.is_empty())
     }) {
@@ -1243,7 +1244,16 @@ async fn async_main(
     );
 
     for (key, value, source) in &asset_defaults {
-        tracing::info!(%key, %value, %source, "serve default from the assets");
+        if !source.ends_with(plow_asset::dist::BUNDLE_MANIFEST) {
+            tracing::info!(%key, %value, %source, "serve default from the assets");
+        }
+    }
+    let of_bundles = asset_defaults
+        .iter()
+        .filter(|(_, _, source)| source.ends_with(plow_asset::dist::BUNDLE_MANIFEST));
+    let of_bundles: Vec<_> = of_bundles.map(|(k, v, _)| format!("{k}={v}")).collect();
+    if !of_bundles.is_empty() {
+        tracing::info!(settings = %of_bundles.join(" "), "from bundle.json, where the environment had none");
     }
     let mut cli = cli;
     if let Cmd::Serve { model, .. } = &mut cli.cmd {

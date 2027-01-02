@@ -188,17 +188,33 @@ pub fn set_runtime_env() -> Result<()> {
 
 fn missing_env(has: impl Fn(&str) -> bool) -> Result<Vec<(&'static str, String)>> {
     const BARRIER: &str = "NEURON_RT_DISABLE_EXECUTION_BARRIER";
+    /// Seconds until a run counts as hung. The longest run of any packet so far takes less than 50 ms; a
+    /// program of seconds would need more.
+    const TIMEOUT: &str = "NEURON_RT_EXEC_TIMEOUT";
     const MEETING: &str = "NEURON_RT_ROOT_COMM_ID";
-    let mut missing = Vec::new();
-    if !has(BARRIER) {
-        missing.push((BARRIER, "1".into()));
-    }
+    let fixed = [(BARRIER, "1"), (LOGICAL, "1"), (TIMEOUT, "2")];
+    let fixed = fixed.into_iter().filter(|(key, _)| !has(key));
+    let mut missing: Vec<_> = fixed.map(|(key, value)| (key, value.into())).collect();
     if !has(MEETING) {
         let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
         let port = port.map_err(|e| RuntimeError::Device(format!("no local port: {e}")))?;
         missing.push((MEETING, port.to_string()));
     }
     Ok(missing)
+}
+
+/// Physical cores of a logical one.
+const LOGICAL: &str = "NEURON_LOGICAL_NC_CONFIG";
+
+/// libnrt runs a program only with the logical cores that it was compiled for, and plow compiles for single ones.
+fn check_logical(cores: Option<&std::ffi::OsStr>) -> Result<()> {
+    match cores {
+        Some(n) if n != "1" => Err(RuntimeError::Device(format!(
+            "{LOGICAL}={}: plow's programs are compiled for 1. Unset it",
+            n.to_string_lossy()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The first core of a `NEURON_RT_VISIBLE_CORES`, which libnrt only takes as one run of cores.
@@ -318,6 +334,7 @@ impl Nrt {
     /// The connection that the process has, or a new one.
     pub fn open() -> Result<Arc<Self>> {
         Self::shared(|| {
+            check_logical(std::env::var_os(LOGICAL).as_deref())?;
             set_runtime_env()?;
             Api::load()
         })
@@ -1079,9 +1096,21 @@ mod tests {
             missing.iter().map(|m| m.0).collect::<Vec<_>>()
         };
         let all = keys(&[]);
-        assert_eq!(all.len(), 2);
-        assert_eq!(keys(&all[..1]), all[1..]);
-        assert_eq!(keys(&all[1..]), all[..1]);
+        assert_eq!(all.len(), 4);
+        for (i, has) in all.iter().enumerate() {
+            let mut rest = all.clone();
+            rest.remove(i);
+            assert_eq!(keys(&[has]), rest);
+            assert_eq!(keys(&rest), [*has]);
+        }
+    }
+
+    #[test]
+    fn logical_cores_of_two_are_refused() {
+        check_logical(None).unwrap();
+        check_logical(Some("1".as_ref())).unwrap();
+        let e = check_logical(Some("2".as_ref())).unwrap_err().to_string();
+        assert!(e.contains("NEURON_LOGICAL_NC_CONFIG=2"), "{e}");
     }
 
     #[test]

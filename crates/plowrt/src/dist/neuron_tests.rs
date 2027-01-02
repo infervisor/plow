@@ -231,6 +231,22 @@ fn a_packed_weight_that_changed_is_not_served_and_load_packs_it_again() {
 }
 
 #[test]
+fn serve_takes_the_settings_of_the_bundle_unless_the_host_has_its_own() {
+    use crate::asset::serve::asset_env_defaults;
+    let f = Fixture::new("settings");
+    f.push();
+    let (dir, _) = f.load("store").unwrap();
+    let found = asset_env_defaults(&[dir.clone()], |_| None).unwrap();
+    let manifest = dir.join("bundle.json").display().to_string();
+    assert_eq!(found, [("PLOW_DP".into(), "16".into(), manifest)]);
+    let own = |k: &str| (k == "PLOW_DP").then(|| "2".to_string());
+    assert!(asset_env_defaults(&[dir], own).unwrap().is_empty());
+    // An asset directory that was never packed has none.
+    let built = f.root.join("assets");
+    assert!(asset_env_defaults(&[built], |_| None).unwrap().is_empty());
+}
+
+#[test]
 fn another_checkpoint_is_refused_and_leaves_nothing() {
     let f = Fixture::new("shard");
     f.push();

@@ -1141,6 +1141,22 @@ pub fn route_packet_models(
     Ok(())
 }
 
+/// The Trainium bundles among the pulled `models`: their serve settings are in the manifest and have to reach the
+/// environment before the configuration is read from it. A model that cannot be resolved is left to `serve`.
+pub fn trainium_dirs(models: &[String], cfg: &plowrt::config::RuntimeConfig) -> Vec<PathBuf> {
+    let dir = |model: &String| -> Option<PathBuf> {
+        let mut r = reference::parse(model).ok()?;
+        if r.registry == reference::DEFAULT_REGISTRY {
+            r.registry = cfg.registry.clone();
+        }
+        let st = Store::open_home(cfg.plow_home.as_deref()).ok()?;
+        let dir = resolve_local_in(&st, &r, model).ok()?;
+        let packet = dir.join(plow_asset::neuron_packet::BUNDLE_PATH);
+        packet.is_file().then_some(dir)
+    };
+    models.iter().filter_map(dir).collect()
+}
+
 fn resolve_local_in(st: &Store, r: &Reference, model: &str) -> Result<PathBuf, Err> {
     let variant_id = st.pinned(&r.pin_key()).ok_or_else(|| {
         format!("{r} has not been pulled on this machine — run `plowrt load {model}` first")

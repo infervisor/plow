@@ -209,6 +209,10 @@ libnrt without the calls that plowrt queues runs with (`NRT_3.0.0`). The chips a
 `/sys/class/neuron_device`, so neither `load` nor `plowrt target` takes one. Another libnrt than the one that the
 NEFFs were checked on gives a warning.
 
+`[serve.env]` of the recipe is in `bundle.json` as `runtime_env`. `serve` reads it from there for a Trainium
+bundle, logs each setting, and an environment variable or a flag wins over it. One variant serves any number of
+chips: the number is a setting (`PLOW_DP`), and `num_gpus` is 1.
+
 ## Serving is offline
 
 `serve` performs **no network I/O**. `--model` resolves from the local store
