@@ -103,17 +103,22 @@ impl ServeEngine {
             #[cfg(feature = "hsa")]
             ServeEngine::Amd(e) => SeqEngine::host_sampling(e),
             #[cfg(feature = "cpu")]
-            ServeEngine::Cpu(_) => false,
+            ServeEngine::Cpu(e) => {
+                matches!(
+                    e.engine().sampling_limit(),
+                    Some(crate::text::sample::SamplingLimit::TopK(_))
+                )
+            }
         }
     }
 
-    /// Whether requests that [`Self::honours_sampling`] would not honour are refused.
-    pub fn refuses_sampling(&self) -> bool {
+    /// What the sampler cannot do, for a backend whose requests are refused beyond that.
+    pub fn sampling_limit(&self) -> Option<crate::text::sample::SamplingLimit> {
         match self {
             #[cfg(feature = "cpu")]
-            ServeEngine::Cpu(e) => e.engine().refuses_sampling(),
+            ServeEngine::Cpu(e) => e.engine().sampling_limit(),
             #[allow(unreachable_patterns)]
-            _ => false,
+            _ => None,
         }
     }
 
@@ -135,6 +140,17 @@ impl ServeEngine {
 
 #[cfg(feature = "cpu")]
 pub use super::cpu_serve::CpuServe;
+
+/// A slot of [`SeqEngine::step_batch_ahead`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ahead {
+    pub slot: usize,
+    pub token: u32,
+    /// It may feed itself the token it gets now, in the step after this one.
+    pub goes_on: bool,
+    /// For this step and for the one after it.
+    pub draws: [crate::text::sample::Draw; 2],
+}
 
 /// What the mux's single-sequence tick needs from an engine: slot bookkeeping,
 /// whole-or-chunked prefill, one decode step per live slot, plus the AMD-only
@@ -255,6 +271,12 @@ pub trait SeqEngine {
     fn host_sampling(&self) -> bool {
         false
     }
+    /// It samples on the device, each row with the draw it is given.
+    fn samples(&self) -> bool {
+        false
+    }
+    /// The draw for the first token of the prompt that `slot` prefills next.
+    fn first_draw(&mut self, _slot: usize, _draw: crate::text::sample::Draw) {}
     /// The softcapped logits behind `slot`'s most recent token (host logprobs); `false` = the
     /// engine keeps them on device.
     fn logits_row(&self, _slot: usize, _out: &mut Vec<f32>) -> bool {
@@ -398,15 +420,11 @@ pub trait SeqEngine {
     fn lookahead(&self) -> usize {
         0
     }
-    /// [`Self::step_batch`] that may leave the step after it running, in which the slots in `more`
-    /// feed themselves the token they get now. Answers at least one of `feeds`; the rest stay
-    /// pending.
-    fn step_batch_ahead(
-        &mut self,
-        feeds: &[(usize, u32)],
-        _more: &[usize],
-    ) -> crate::Result<Vec<(usize, u32)>> {
-        self.step_batch(feeds)
+    /// [`Self::step_batch`] that may leave the step after it running. Answers at least one of
+    /// `feeds`; the rest stay pending.
+    fn step_batch_ahead(&mut self, feeds: &[Ahead]) -> crate::Result<Vec<(usize, u32)>> {
+        let feeds: Vec<_> = feeds.iter().map(|f| (f.slot, f.token)).collect();
+        self.step_batch(&feeds)
     }
 }
 

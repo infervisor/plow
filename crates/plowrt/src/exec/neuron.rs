@@ -19,6 +19,7 @@ use plow_asset::tile_program::Io;
 use crate::device::neuron::{Bound, Nrt, Program, Queued, Tensor};
 use crate::exec::cpu::engine::{Chunk, PackMember};
 use crate::serve::cpu_serve::SlotStep;
+use crate::text::sample::{Draw, SamplingLimit};
 use crate::{Result, RuntimeError};
 
 /// Decode steps the device may hold at once. Host reads and writes are not ordered with queued runs,
@@ -71,6 +72,8 @@ struct Loaded {
     /// The tensors that take a prefill's tokens, and which of its tiles see each other.
     tokens: Vec<usize>,
     pairs: Vec<usize>,
+    /// The tensors that take a run's draws.
+    draws: Vec<usize>,
     /// The tensor the host reads after a run.
     sampled: Option<usize>,
     /// The next-token tensors it updates.
@@ -88,6 +91,8 @@ struct Launch {
 /// A packet's tensors and programs on the device.
 struct NeuronPrograms {
     tensors: Vec<PlacedTensor>,
+    /// The most ids a row's draw may keep, if the decode programs sample.
+    top_k: Option<u32>,
     /// Per packet tensor, one copy, or one per copy of its program's bindings.
     memory: Vec<Vec<Arc<Tensor>>>,
     initial: HashMap<usize, Mmap>,
@@ -227,12 +232,14 @@ impl NeuronPrograms {
                 inputs,
                 tokens: uses(|k| matches!(k, Kind::Tokens)),
                 pairs: uses(|k| matches!(k, Kind::TilePairs { .. })),
+                draws: uses(|k| matches!(k, Kind::Draw { .. })),
                 // Every core samples the same ids.
                 sampled: uses(|k| matches!(k, Kind::Sampled)).first().copied(),
                 next_ids: uses(|k| matches!(k, Kind::NextToken)),
             });
         }
         let mut set = NeuronPrograms {
+            top_k: packet.draws(),
             tensors: packet.tensors,
             memory,
             initial,
@@ -251,6 +258,7 @@ impl NeuronPrograms {
             let rows: Vec<_> = (0..p.rows).map(|slot| Place::row(slot, 0)).collect();
             p.write_inputs(&self.memory, 0, &rows)?;
             p.write_tiles(&self.tensors, &self.memory, 0, &rows, &[])?;
+            p.write_draws(&self.memory, 0, &vec![Draw::GREEDY; rows.len()])?;
             for (cores, bound) in p.stages.iter().zip(&p.bound[0]) {
                 std::thread::scope(|s| {
                     let cores = cores.iter().zip(bound);
@@ -270,7 +278,8 @@ impl NeuronPrograms {
                 Kind::State | Kind::Scratch | Kind::NextToken => self.memory[i][0].zero()?,
                 Kind::StateFrom { .. } => self.memory[i][0].write(0, &self.initial[&i])?,
                 Kind::Weight { .. } | Kind::Sampled => {}
-                Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. } => {}
+                Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. } | Kind::Draw { .. } => {
+                }
             }
         }
         Ok(())
@@ -278,15 +287,17 @@ impl NeuronPrograms {
 
     /// Queue `program` for one row.
     fn launch_row(&mut self, program: usize, slot: u32, position: u32) -> Result<Launch> {
-        self.launch(program, &[Place::row(slot, position)], &[])
+        self.launch(program, &[Place::row(slot, position)], &[], &[])
     }
 
-    /// Queue `program` for `rows`, which for a prefill are tiles with their `tokens`.
+    /// Queue `program` for `rows`, which for a prefill are tiles with their `tokens`. `draws`: one per
+    /// row, if the program samples.
     fn launch(
         &mut self,
         program: usize,
         rows: &[Place],
         tokens: &[(usize, &[u32])],
+        draws: &[Draw],
     ) -> Result<Launch> {
         let p = &mut self.programs[program];
         let copy = p.turn;
@@ -294,6 +305,7 @@ impl NeuronPrograms {
         wait(&mut p.running[copy].1)?;
         p.write_inputs(&self.memory, copy, rows)?;
         p.write_tiles(&self.tensors, &self.memory, copy, rows, tokens)?;
+        p.write_draws(&self.memory, copy, draws)?;
         self.launches += 1;
         let number = self.launches;
         p.running[copy].0 = number;
@@ -392,6 +404,15 @@ impl Loaded {
             memory[t][copy].write(0, &row.repeat(PARTITIONS as usize))?;
         }
         Ok(())
+    }
+
+    fn write_draws(&self, memory: &[Vec<Arc<Tensor>>], copy: usize, draws: &[Draw]) -> Result<()> {
+        if self.draws.is_empty() {
+            return Ok(());
+        }
+        let bytes: Vec<u8> = draws.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let mut tensors = self.draws.iter();
+        tensors.try_for_each(|&t| memory[t][copy].write(0, &bytes))
     }
 }
 
@@ -572,13 +593,28 @@ struct Slot {
     next: NextId,
 }
 
+/// What a row of a step does.
+#[derive(Clone, Copy)]
+struct Row {
+    slot: usize,
+    position: u32,
+    /// `None`: parked.
+    fed: Option<Fed>,
+}
+
+#[derive(Clone, Copy)]
+struct Fed {
+    /// `None` until the step that samples it is complete.
+    id: Option<u32>,
+    draw: Draw,
+}
+
 struct Step {
     number: u64,
     decode: Launch,
     /// What had to run before the decode.
     before: Vec<Launch>,
-    /// The slot in row 0 of a one-row run. Otherwise row `i` is slot `i`.
-    only: Option<usize>,
+    rows: Vec<Row>,
 }
 
 /// The position to seal at before a run at `position`, for a slot with `sealed` leading blocks in their
@@ -613,6 +649,8 @@ pub struct NeuronEngine {
     pending: Vec<Launch>,
     /// What the last prefill of a whole chunk sampled.
     first: Option<u32>,
+    /// By slot, for the first token of its prompt.
+    first_draws: Vec<Draw>,
     steps: VecDeque<Step>,
     submitted: u64,
     /// A failed run leaves the caches and the other cores in an unknown state.
@@ -692,6 +730,7 @@ impl NeuronEngine {
             slots: vec![Slot::EMPTY; slots as usize],
             pending: Vec::new(),
             first: None,
+            first_draws: vec![Draw::GREEDY; slots as usize],
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
             failed: false,
@@ -827,7 +866,13 @@ impl NeuronEngine {
         let mut rows: Vec<_> = tiles.iter().map(|t| t.0).collect();
         fill_up(&mut rows, p.tiles);
         let tokens: Vec<_> = tiles.iter().map(|t| t.1).enumerate().collect();
-        let run = self.set.launch(p.program, &rows, &tokens)?;
+        let ends = |t: &Place| matches!(t.state, TileState::FullEnd | TileState::Open);
+        let draw = |t: &Place| match ends(t) {
+            true => self.first_draws[t.slot as usize],
+            false => Draw::GREEDY,
+        };
+        let draws: Vec<_> = rows.iter().map(draw).collect();
+        let run = self.set.launch(p.program, &rows, &tokens, &draws)?;
         self.pending.append(&mut plan.before);
         self.pending.push(run);
         for m in members {
@@ -844,9 +889,8 @@ impl NeuronEngine {
         for before in std::mem::take(&mut self.pending) {
             self.set.finish(before)?;
         }
-        let ends = (rows.iter().zip(&ids))
-            .filter(|(t, _)| matches!(t.state, TileState::FullEnd | TileState::Open));
-        let ends: Vec<_> = ends.map(|(t, id)| (t.slot as usize, *id)).collect();
+        let ended = rows.iter().zip(&ids).filter(|(t, _)| ends(t));
+        let ends: Vec<_> = ended.map(|(t, id)| (t.slot as usize, *id)).collect();
         for &(slot, id) in &ends {
             self.slots[slot].next = NextId::Known(id);
         }
@@ -872,7 +916,7 @@ impl NeuronEngine {
         let context = self.context();
         let (mut live, mut first) = (0, 0);
         for (i, s) in slots.iter().enumerate().rev() {
-            let SlotStep::Feed { pos, id } = *s else {
+            let SlotStep::Feed { pos, id, .. } = *s else {
                 continue;
             };
             (live, first) = (live + 1, i);
@@ -927,14 +971,18 @@ impl NeuronEngine {
         let stepped = only.map_or(0..slots.len(), |slot| slot..slot + 1);
         let mut run = Vec::with_capacity(rows as usize);
         for slot in stepped {
-            let row = if solo { 0 } else { slot as u32 };
-            let position = match slots[slot] {
-                SlotStep::Feed { pos, id } => {
+            let (position, fed) = match slots[slot] {
+                SlotStep::Feed { pos, id, draw } => {
                     self.seal_before(slot, pos, solo, &mut plan)?;
-                    let known = id.filter(|id| self.slots[slot].next != NextId::Known(*id));
-                    plan.ids.extend(known.map(|id| (slot, id)));
+                    let held = match self.slots[slot].next {
+                        NextId::Known(held) => Some(held),
+                        _ => None,
+                    };
+                    let stale = id.filter(|id| held != Some(*id));
+                    plan.ids.extend(stale.map(|id| (slot, id)));
                     self.slots[slot].next = NextId::Of(self.submitted);
-                    pos
+                    let id = id.or(held);
+                    (pos, Some(Fed { id, draw }))
                 }
                 SlotStep::Park { pos } => {
                     let pos = pos.min(self.context() - 1);
@@ -943,10 +991,14 @@ impl NeuronEngine {
                         self.seal_before(slot, pos, solo, &mut plan)?;
                         self.slots[slot].next = NextId::Unknown;
                     }
-                    pos
+                    (pos, None)
                 }
             };
-            run.push(Place::row(row, position));
+            run.push(Row {
+                slot,
+                position,
+                fed,
+            });
         }
         if !plan.ids.is_empty() {
             // Not ordered with queued runs, which update the same tensor.
@@ -962,12 +1014,15 @@ impl NeuronEngine {
                 }
             }
         }
-        let decode = self.set.launch(program, &run, &[])?;
+        let at = |r: &Row| Place::row(if solo { 0 } else { r.slot as u32 }, r.position);
+        let places: Vec<_> = run.iter().map(at).collect();
+        let draws: Vec<_> = (run.iter().map(|r| r.fed.map_or(Draw::GREEDY, |f| f.draw))).collect();
+        let decode = self.set.launch(program, &places, &[], &draws)?;
         self.steps.push_back(Step {
             number: self.submitted,
             decode,
             before: plan.before,
-            only,
+            rows: run,
         });
         self.submitted += 1;
         Ok(())
@@ -1003,11 +1058,15 @@ impl NeuronEngine {
         };
         let ids = self.tokens(&step);
         self.failed |= ids.is_err();
-        for (row, id) in ids?.into_iter().enumerate() {
-            let slot = step.only.unwrap_or(row);
-            out[slot] = id;
-            if self.slots[slot].next == NextId::Of(step.number) {
-                self.slots[slot].next = NextId::Known(id);
+        for (row, id) in step.rows.iter().zip(ids?) {
+            out[row.slot] = id;
+            if self.slots[row.slot].next == NextId::Of(step.number) {
+                self.slots[row.slot].next = NextId::Known(id);
+            }
+            let after = self.steps.iter_mut().flat_map(|s| &mut s.rows);
+            let mut fed = after.filter_map(|r| r.fed.as_mut().filter(|_| r.slot == row.slot));
+            if let Some(Fed { id: to @ None, .. }) = fed.next() {
+                *to = Some(id);
             }
         }
         Ok(())
@@ -1074,7 +1133,11 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
         let rung = self.rungs.iter().position(|r| r.program == dp);
         let slots: Vec<_> = (pos.iter().zip(kvlen).zip(ids))
             .map(|((&pos, &kvlen), &id)| match pos > 0 && kvlen > pos {
-                true => SlotStep::Feed { pos, id: Some(id) },
+                true => SlotStep::Feed {
+                    pos,
+                    id: Some(id),
+                    draw: Draw::GREEDY,
+                },
                 false => SlotStep::Park { pos },
             })
             .collect();
@@ -1110,8 +1173,14 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
     fn max_ctx(&self) -> usize {
         self.context() as usize
     }
-    fn refuses_sampling(&self) -> bool {
-        true
+    fn first_draw(&mut self, slot: usize, draw: Draw) {
+        self.first_draws[slot] = draw;
+    }
+    fn sampling_limit(&self) -> Option<SamplingLimit> {
+        Some(match self.set.top_k {
+            Some(k) => SamplingLimit::TopK(k),
+            None => SamplingLimit::Argmax,
+        })
     }
     fn describe(&self) -> String {
         let cores = self.set.programs[0].stages[0].len();

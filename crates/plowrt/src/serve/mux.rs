@@ -1192,6 +1192,11 @@ struct Slot {
     read_offset: usize,
     executed: usize,
     step: usize,
+    #[cfg_attr(
+        not(any(feature = "hsa", feature = "cpu", feature = "cuda")),
+        allow(dead_code)
+    )]
+    draw_history: crate::serve::SeededHistory,
     /// GPU-path prefill frontier: prompt tokens consumed so far by
     /// `prefill_chunk`. `step == 0 && pf_pos < prompt_ids.len()` = mid-prefill.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]

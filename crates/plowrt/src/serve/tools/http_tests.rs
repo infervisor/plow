@@ -483,7 +483,12 @@ async fn a_backend_that_refuses_sampling_answers_400_and_serves_greedy() {
     let (code, _) = h.json(ask(json!({"temperature": 0.7}))).await;
     assert_eq!(code, StatusCode::OK, "a backend that only ignores it");
 
-    h.state.sampling_refused.write().insert("toolm".into());
+    use crate::text::sample::SamplingLimit;
+    let limit = |limit| {
+        let mut map = h.state.sampling_limits.write();
+        map.insert("toolm".into(), limit);
+    };
+    limit(SamplingLimit::Argmax);
     for (body, param) in [
         (json!({"temperature": 0.7}), json!("temperature")),
         (
@@ -503,9 +508,26 @@ async fn a_backend_that_refuses_sampling_answers_400_and_serves_greedy() {
     }
     let (code, _) = h.json(ask(json!({"temperature": 0}))).await;
     assert_eq!(code, StatusCode::OK);
+
     honoured(true);
-    let (code, _) = h.json(ask(json!({"temperature": 0.7}))).await;
-    assert_eq!(code, StatusCode::OK);
+    limit(SamplingLimit::TopK(64));
+    for body in [
+        json!({"temperature": 0.7, "top_k": 64, "top_p": 0.95}),
+        json!({"temperature": 1.5, "top_k": 0}),
+        json!({"temperature": 0, "top_k": 100}),
+    ] {
+        let (code, v) = h.json(ask(body)).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+    }
+    for (body, param) in [
+        (json!({"temperature": 0.7, "top_k": 65}), json!("top_k")),
+        (json!({"temperature": 0.7, "min_p": 0.1}), json!("min_p")),
+        (json!({"temperature": 0, "logprobs": true}), json!(null)),
+    ] {
+        let (code, v) = h.json(ask(body)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["param"], param, "{v}");
+    }
 }
 
 #[tokio::test]

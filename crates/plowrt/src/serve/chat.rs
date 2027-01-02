@@ -630,7 +630,7 @@ async fn chat_completions_with(
     #[cfg_attr(not(feature = "hf-tokenizer"), allow(unused_variables))]
     let ends_free = req.ignore_eos != Some(true) && !req.sampling.min_tokens.is_some_and(|m| m > 0);
     #[cfg(feature = "hf-tokenizer")]
-    if state.sampling_honoured(&req.model)
+    if state.masks_logits(&req.model)
         && ends_free
         && (json_format.is_some() || tool_plan.parse.is_some())
     {

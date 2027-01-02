@@ -1,5 +1,6 @@
-//! Greedy decode of a Trainium packet on one chip through the serving wrapper, from caches saved for
-//! already prefilled prompts: `neuron_decode PACKET_DIR START_DIR.. [--steps N]`. A start directory
+//! Decode of a Trainium packet on one chip through the serving wrapper, from caches saved for already
+//! prefilled prompts: `neuron_decode PACKET_DIR START_DIR.. [--steps N] [--temperature T] [--top-k K]
+//! [--top-p P]`, greedy by default. A start directory
 //! holds the one-slot cache tensors and `start.json`: `{"position": P, "token": T, "expect": {"<rows>":
 //! [..]}}`, with the tokens a reference gave for it in a run of that many rows.
 //!
@@ -20,7 +21,8 @@ use plowrt::device::neuron::Nrt;
 use plowrt::exec::cpu::engine::Chunk;
 use plowrt::exec::neuron::NeuronEngine;
 use plowrt::serve::cpu_serve::{CpuServe, SlotEngine, SlotStep};
-use plowrt::serve::engine::SeqEngine;
+use plowrt::serve::engine::{Ahead, SeqEngine};
+use plowrt::text::sample::{Draw, SamplingParams};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -69,9 +71,10 @@ impl Recorder {
                 Event::Step(step) => step,
             };
             let known = step.iter().zip(&last).map(|(s, &last)| match *s {
-                SlotStep::Feed { pos, id } => SlotStep::Feed {
+                SlotStep::Feed { pos, id, draw } => SlotStep::Feed {
                     pos,
                     id: id.or(Some(last)),
+                    draw,
                 },
                 park => park,
             });
@@ -183,8 +186,24 @@ struct Run {
     ms_per_step: f64,
 }
 
+/// The draw for token `n` of a prompt: the same wherever and whenever it runs.
+fn draw(params: &SamplingParams, start: usize, n: usize) -> Draw {
+    let mut h = (start as u64) << 32 | n as u64;
+    h = (h ^ h >> 29)
+        .wrapping_add(1)
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ h >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    Draw::new(params, (h >> 40) as f32 / (1 << 24) as f32)
+}
+
 /// The mux's decode loop without the mux.
-fn run(serve: &mut CpuServe, starts: &[Start], turns: &[Turn], ahead: bool) -> Result<Run> {
+fn run(
+    serve: &mut CpuServe,
+    starts: &[Start],
+    turns: &[Turn],
+    params: &SamplingParams,
+    ahead: bool,
+) -> Result<Run> {
     let mut ids = vec![Vec::new(); turns.len()];
     let mut feed = vec![None; turns.len()];
     let (mut step, mut seconds, mut joined) = (0, 0.0, 0);
@@ -201,12 +220,14 @@ fn run(serve: &mut CpuServe, starts: &[Start], turns: &[Turn], ahead: bool) -> R
             break;
         }
         let clock = Instant::now();
-        let feeds: Vec<_> = (live.iter())
-            .map(|&i| (turns[i].slot, feed[i].expect("live")))
-            .collect();
-        let more = live.iter().filter(|&&i| turns[i].tokens - ids[i].len() > 1);
-        let more: Vec<_> = more.filter(|_| ahead).map(|&i| turns[i].slot).collect();
-        for (slot, id) in serve.step_batch_ahead(&feeds, &more)? {
+        let feeds = live.iter().map(|&i| Ahead {
+            slot: turns[i].slot,
+            token: feed[i].expect("live"),
+            goes_on: ahead && turns[i].tokens - ids[i].len() > 1,
+            draws: [0, 1].map(|k| draw(params, turns[i].start, ids[i].len() + k)),
+        });
+        let feeds: Vec<_> = feeds.collect();
+        for (slot, id) in serve.step_batch_ahead(&feeds)? {
             let at = live.iter().copied().find(|&i| turns[i].slot == slot);
             let i = at.ok_or("a token for a slot that is not live")?;
             ids[i].push(id);
@@ -232,10 +253,18 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 
 fn main() -> Result<()> {
     let (mut dirs, mut steps) = (Vec::<PathBuf>::new(), 96);
+    let mut params = SamplingParams {
+        temperature: 0.0,
+        ..Default::default()
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
-            "--steps" => steps = args.next().ok_or("--steps needs a value")?.parse()?,
+            "--steps" => steps = value()?.parse()?,
+            "--temperature" => params.temperature = value()?.parse()?,
+            "--top-k" => params.top_k = value()?.parse()?,
+            "--top-p" => params.top_p = value()?.parse()?,
             _ => dirs.push(arg.into()),
         }
     }
@@ -314,11 +343,11 @@ fn main() -> Result<()> {
     let mut failed = Vec::new();
     for (name, turns) in runs {
         let before = together.clone();
-        let waiting = run(&mut serve, &starts, &turns, false)?;
+        let waiting = run(&mut serve, &starts, &turns, &params, false)?;
         if !agrees_one_at_a_time()? {
             failed.push(format!("{name}: a step is not repeatable"));
         }
-        let ahead = run(&mut serve, &starts, &turns, true)?;
+        let ahead = run(&mut serve, &starts, &turns, &params, true)?;
         let same_steps = agrees_one_at_a_time()?;
         if !same_steps || (name != "switching" && waiting.ids != ahead.ids) {
             failed.push(format!("{name}: queueing ahead changed the tokens"));

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+use crate::text::sample::Draw;
 
 /// Run one decode step for every live slot; fire and free finished slots.
 ///
@@ -1436,7 +1438,14 @@ pub(super) fn run_one_tick(
             // the device argmax. Say so ONCE rather than let a `temperature`
             // the caller set be silently discarded: greedy output that claims to
             // be sampled is the failure mode worth being loud about.
-            if !e.host_sampling()
+            if e.samples() {
+                let waiting = slots.iter_mut().enumerate().take(b);
+                for (i, slot) in waiting.filter_map(|(i, s)| Some((i, s.as_mut()?))) {
+                    if slot.needs_prefill() && slot.pf_pos == 0 {
+                        e.first_draw(i, slot_draws_ahead(slot)[0]);
+                    }
+                }
+            } else if !e.host_sampling()
                 && slots
                     .iter()
                     .flatten()
@@ -2709,11 +2718,22 @@ pub(super) fn run_one_tick(
                 multi_step && !host_rows,
                 policy.decode_k(true, 1) as usize,
             );
-            // Slots whose next step can be queued before this one's token is known: one that stops
+            // A slot's next step can be queued before this one's token is known: one that stops
             // without notice costs its row of one step.
-            let more: Option<Vec<usize>> = (e.lookahead() > 0).then(|| {
-                let fed = feeds.iter().map(|&(i, _)| i);
-                fed.filter(|&i| !host_rows && owed(i) > Some(1)).collect()
+            let goes_on: Vec<bool> = (feeds.iter())
+                .map(|&(i, _)| !host_rows && owed(i) > Some(1))
+                .collect();
+            let ahead: Option<Vec<_>> = (e.lookahead() > 0).then(|| {
+                let fed = feeds.iter().zip(goes_on);
+                fed.map(|(&(slot, token), goes_on)| crate::serve::engine::Ahead {
+                    slot,
+                    token,
+                    goes_on,
+                    draws: slots[slot]
+                        .as_mut()
+                        .map_or([Draw::GREEDY; 2], slot_draws_ahead),
+                })
+                .collect()
             });
             let multi = e.multistep_quantum(&feeds, requested);
             let mut deferred = std::mem::take(&mut obs.host.slot_tokens);
@@ -2751,8 +2771,8 @@ pub(super) fn run_one_tick(
                 host_emit_done(t_emit, tokens_this_tick);
                 res
             } else {
-                let call_res = match &more {
-                    Some(more) => e.step_batch_ahead(&feeds, more),
+                let call_res = match &ahead {
+                    Some(ahead) => e.step_batch_ahead(ahead),
                     None => e.step_batch(&feeds),
                 };
                 crate::obs::tick::trace_launch_done(None, 0, 0, feeds.len() as u32);

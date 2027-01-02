@@ -9,15 +9,21 @@ use std::sync::Arc;
 
 use packet::dev::PrefillSpan;
 
-use super::engine::SeqEngine;
+use super::engine::{Ahead, SeqEngine};
 use crate::exec::cpu::engine::{next_chunk, Chunk, CpuEngine, CpuEngineOpts, CpuModel, PackMember};
+use crate::text::sample::{Draw, SamplingLimit};
 use crate::{Result, RuntimeError};
 
 /// What a slot does in a queued decode step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SlotStep {
-    /// Feed `id` at `pos`. `None`: the token of the slot's step before, which may still be running.
-    Feed { pos: u32, id: Option<u32> },
+    /// Feed `id` at `pos` and sample with `draw`. No `id`: the token of the slot's step before, which
+    /// may still be running.
+    Feed {
+        pos: u32,
+        id: Option<u32>,
+        draw: Draw,
+    },
     /// Not stepped. The run may still write row `pos` of the slot's KV, the next one a sequence
     /// that continues there rewrites.
     Park { pos: u32 },
@@ -76,10 +82,12 @@ pub trait SlotEngine: Send {
     fn max_ctx(&self) -> usize;
     /// One line for the ready log (unit, threads, tier).
     fn describe(&self) -> String;
-    /// Whether a request that needs more than the argmax is refused. Otherwise it gets the argmax.
-    fn refuses_sampling(&self) -> bool {
-        false
+    /// What its sampler cannot do, if requests beyond that are refused. Otherwise they get the argmax.
+    fn sampling_limit(&self) -> Option<SamplingLimit> {
+        None
     }
+    /// The draw for the first token of the prompt that `slot` prefills next.
+    fn first_draw(&mut self, _slot: usize, _draw: Draw) {}
     /// Row `row` of the last program's softcapped logits as f32; `false` = not available.
     fn logits_row(&self, _row: usize, _out: &mut Vec<f32>) -> bool {
         false
@@ -428,7 +436,7 @@ impl CpuServe {
     /// slots carry `(pos 0, kvlen 1)`, and the rung is the narrowest covering
     /// the highest live slot — exactly the AMD `dispatch_all` protocol.
     fn dispatch(&mut self, feeds: &[(usize, u32)]) -> Result<Vec<(usize, u32)>> {
-        self.take_feeds(feeds)?;
+        self.take_feeds(feeds.iter().copied())?;
         for s in 0..self.batch {
             // A parked slot's output is discarded, so it attends over one row: a retained 16K
             // session below the live extent would otherwise stream its whole KV every step.
@@ -460,8 +468,8 @@ impl CpuServe {
         Ok(feeds.iter().map(|&(s, _)| (s, out[s])).collect())
     }
 
-    fn take_feeds(&mut self, feeds: &[(usize, u32)]) -> Result<()> {
-        for &(s, id) in feeds {
+    fn take_feeds(&mut self, feeds: impl Iterator<Item = (usize, u32)>) -> Result<()> {
+        for (s, id) in feeds {
             self.check_slot(s)?;
             if !self.live[s] {
                 return Err(RuntimeError::Rejected(format!(
@@ -495,49 +503,46 @@ impl CpuServe {
 
     /// [`Self::dispatch`] on an engine that queues steps. The oldest queued step answers the feeds it
     /// was submitted with; a slot that came later gets its token from the next call. Before waiting,
-    /// queue the step after it: `more`'s slots feed themselves their own token. What a step samples
-    /// for a slot that stopped meanwhile is dropped.
-    fn dispatch_ahead(
-        &mut self,
-        feeds: &[(usize, u32)],
-        more: &[usize],
-    ) -> Result<Vec<(usize, u32)>> {
-        self.take_feeds(feeds)?;
+    /// queue the step after it: the slots that go on feed themselves their own token. What a step
+    /// samples for a slot that stopped meanwhile is dropped.
+    fn dispatch_ahead(&mut self, feeds: &[Ahead]) -> Result<Vec<(usize, u32)>> {
+        self.take_feeds(feeds.iter().map(|f| (f.slot, f.token)))?;
         let mut out = vec![0; self.batch];
         let fed = |e: &Self, step: &[Option<Fed>], s: usize| {
             let (sequence, pos) = (e.sequence[s], e.pos[s]);
             step[s] == Some(Fed { sequence, pos })
         };
         while let Some(step) = self.queued.front() {
-            if feeds.iter().any(|&(s, _)| fed(self, step, s)) {
+            if feeds.iter().any(|f| fed(self, step, f.slot)) {
                 break;
             }
             self.queued.pop_front();
             self.eng.complete_step(&mut out)?;
         }
         if self.queued.is_empty() {
-            let first = |s: usize, id| SlotStep::Feed {
-                pos: self.pos[s],
-                id: Some(id),
+            let first = |f: &Ahead| SlotStep::Feed {
+                pos: self.pos[f.slot],
+                id: Some(f.token),
+                draw: f.draws[0],
             };
-            self.submit(feeds.iter().map(|&(s, id)| (s, first(s, id))).collect())?;
+            self.submit(feeds.iter().map(|f| (f.slot, first(f))).collect())?;
         }
         let answers: Vec<bool> = {
             let step = self.queued.front().expect("just filled");
-            feeds.iter().map(|&(s, _)| fed(self, step, s)).collect()
+            feeds.iter().map(|f| fed(self, step, f.slot)).collect()
         };
         if self.queued.len() <= self.eng.lookahead() {
             let mut next = Vec::with_capacity(feeds.len());
-            for (&(s, id), &answered) in feeds.iter().zip(&answers) {
-                let pos = self.pos[s] + u32::from(answered);
-                let step = match (answered, more.contains(&s)) {
-                    (false, _) => SlotStep::Feed { pos, id: Some(id) },
-                    (true, true) if (pos as usize) < self.max_ctx => {
-                        SlotStep::Feed { pos, id: None }
-                    }
-                    (true, _) => SlotStep::Park { pos },
+            for (f, &answered) in feeds.iter().zip(&answers) {
+                let pos = self.pos[f.slot] + u32::from(answered);
+                let draw = f.draws[usize::from(answered)];
+                let id = (!answered).then_some(f.token);
+                let goes_on = !answered || (f.goes_on && (pos as usize) < self.max_ctx);
+                let step = match goes_on {
+                    true => SlotStep::Feed { pos, id, draw },
+                    false => SlotStep::Park { pos },
                 };
-                next.push((s, step));
+                next.push((f.slot, step));
             }
             if next.iter().any(|(_, n)| matches!(n, SlotStep::Feed { .. })) {
                 self.submit(next)?;
@@ -546,7 +551,7 @@ impl CpuServe {
         self.queued.pop_front();
         self.eng.complete_step(&mut out)?;
         let answered = feeds.iter().zip(&answers).filter(|(_, a)| **a);
-        let answered: Vec<_> = answered.map(|(&(s, _), _)| (s, out[s])).collect();
+        let answered: Vec<_> = answered.map(|(f, _)| (f.slot, out[f.slot])).collect();
         for &(s, token) in &answered {
             self.pos[s] += 1;
             self.next_id[s] = token;
@@ -751,6 +756,14 @@ fn token_batch_share(waiting: &mut [(usize, u32, u64)], slot: usize, cap: u32) -
 impl SeqEngine for CpuServe {
     fn stop_ids(&self) -> &Arc<Vec<u32>> {
         &self.stop_ids
+    }
+
+    fn samples(&self) -> bool {
+        matches!(self.eng.sampling_limit(), Some(SamplingLimit::TopK(_)))
+    }
+
+    fn first_draw(&mut self, slot: usize, draw: Draw) {
+        self.eng.first_draw(slot, draw)
     }
 
     fn batch(&self) -> usize {
@@ -1068,7 +1081,13 @@ impl SeqEngine for CpuServe {
             return Ok(Vec::new());
         }
         if self.eng.lookahead() > 0 {
-            return self.dispatch_ahead(feeds, &[]);
+            let alone = |&(slot, token): &(usize, u32)| Ahead {
+                slot,
+                token,
+                goes_on: false,
+                draws: [Draw::GREEDY; 2],
+            };
+            return self.dispatch_ahead(&feeds.iter().map(alone).collect::<Vec<_>>());
         }
         self.dispatch(feeds)
     }
@@ -1077,12 +1096,8 @@ impl SeqEngine for CpuServe {
         self.eng.lookahead()
     }
 
-    fn step_batch_ahead(
-        &mut self,
-        feeds: &[(usize, u32)],
-        more: &[usize],
-    ) -> Result<Vec<(usize, u32)>> {
-        self.dispatch_ahead(feeds, more)
+    fn step_batch_ahead(&mut self, feeds: &[Ahead]) -> Result<Vec<(usize, u32)>> {
+        self.dispatch_ahead(feeds)
     }
 }
 
@@ -1138,8 +1153,8 @@ mod tests {
         assert_eq!(shares(&[(3, 50, 7)], 1000), vec![50]);
     }
 
-    /// Queues one step ahead. A slot's token is its position and the token it was fed, so a wrong
-    /// feed, a lost step or another sequence's token shows.
+    /// Queues one step ahead. A slot's token is its position, the token it was fed and its draw, so a
+    /// wrong feed or draw, a lost step or another sequence's token shows.
     #[derive(Default)]
     struct Queue {
         next: [u32; 4],
@@ -1152,6 +1167,26 @@ mod tests {
 
     fn token(pos: u32, id: u32) -> u32 {
         (pos * 31 + id * 7) % 1009
+    }
+
+    /// The draw for the step at `pos`.
+    fn draw(pos: u32) -> Draw {
+        let uniform = pos as f32;
+        Draw {
+            uniform,
+            ..Draw::GREEDY
+        }
+    }
+
+    fn ahead(serve: &CpuServe, slot: usize, token: u32, goes_on: bool) -> Ahead {
+        let pos = serve.pos[slot];
+        let draws = [draw(pos), draw(pos + 1)];
+        Ahead {
+            slot,
+            token,
+            goes_on,
+            draws,
+        }
     }
 
     impl SlotEngine for Queue {
@@ -1198,7 +1233,10 @@ mod tests {
             assert!(self.steps.len() < 2);
             for (next, slot) in self.next.iter_mut().zip(slots) {
                 *next = match *slot {
-                    SlotStep::Feed { pos, id } => token(pos, id.unwrap_or(*next)),
+                    SlotStep::Feed { pos, id, draw: d } => {
+                        assert!(d == draw(pos) || d == Draw::GREEDY);
+                        token(pos, id.unwrap_or(*next))
+                    }
                     SlotStep::Park { .. } => 9999,
                 };
             }
@@ -1300,18 +1338,14 @@ mod tests {
                     }
                 }
                 let live: Vec<_> = (0..turns.len()).filter(|&i| feed[i].is_some()).collect();
-                let feeds: Vec<_> = live
-                    .iter()
-                    .map(|&i| (turns[i].0, feed[i].unwrap()))
+                let owes = |i: usize| !stop_is_known || turns[i].3 - ids[i].len() > 1;
+                let feeds: Vec<_> = (live.iter())
+                    .map(|&i| ahead(&serve, turns[i].0, feed[i].unwrap(), owes(i)))
                     .collect();
                 if feeds.is_empty() {
                     continue;
                 }
-                let owes = |i: &usize| !stop_is_known || turns[*i].3 - ids[*i].len() > 1;
-                let more: Vec<_> = (live.iter().copied().filter(owes))
-                    .map(|i| turns[i].0)
-                    .collect();
-                let got = serve.step_batch_ahead(&feeds, &more).unwrap();
+                let got = serve.step_batch_ahead(&feeds).unwrap();
                 assert!(!got.is_empty());
                 for (slot, id) in got {
                     let i = live.iter().copied().find(|&i| turns[i].0 == slot).unwrap();
@@ -1334,8 +1368,8 @@ mod tests {
         let (mut serve, log) = queue();
         let mut id = serve.prefill_chunk(0, &[1; 8], 64).unwrap().unwrap();
         for left in (0..4).rev() {
-            let more = if left > 0 { &[0][..] } else { &[] };
-            id = serve.step_batch_ahead(&[(0, id)], more).unwrap()[0].1;
+            let feed = ahead(&serve, 0, id, left > 0);
+            id = serve.step_batch_ahead(&[feed]).unwrap()[0].1;
         }
         assert_eq!(*log.lock().unwrap(), "++-+-+--");
         // Without leave to look ahead, each step is waited for.
@@ -1348,9 +1382,11 @@ mod tests {
         let (mut serve, log) = queue();
         let mut id = serve.prefill_chunk(0, &[1; 62], 64).unwrap().unwrap();
         for _ in 62..64 {
-            id = serve.step_batch_ahead(&[(0, id)], &[0]).unwrap()[0].1;
+            let feed = ahead(&serve, 0, id, true);
+            id = serve.step_batch_ahead(&[feed]).unwrap()[0].1;
         }
         assert_eq!(*log.lock().unwrap(), "++--");
-        assert!(serve.step_batch_ahead(&[(0, id)], &[0]).is_err());
+        let feed = ahead(&serve, 0, id, true);
+        assert!(serve.step_batch_ahead(&[feed]).is_err());
     }
 }

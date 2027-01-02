@@ -898,6 +898,7 @@ pub(super) fn admit_session(
         telemetry,
         prompt_ids: job.prompt_ids,
         out_ids: Vec::new(),
+        draw_history: Default::default(),
         dev_pen_counted: usize::MAX,
         gen: job.gen,
         arrived: job.arrived,

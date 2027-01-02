@@ -63,6 +63,10 @@ pub enum Kind {
     /// FP32 `[partitions, rows, rows]` of a prefill run, written by the host: `seen` at `[_, i, j]` if tile
     /// `j` holds an earlier block of tile `i`'s prompt, else `hidden`.
     TilePairs { seen: f32, hidden: f32 },
+    /// FP32 `[rows, 4]` of a decode or a prefill run, written by the host: 1 / temperature (0: the most likely
+    /// token), a uniform draw in [0, 1), top_p, and top_k. The program keeps at most `top_k` ids of a
+    /// row, or all it holds when the row asks for more than that and for no top_p.
+    Draw { top_k: u32 },
 }
 
 /// A row at `position` takes entry `position / every` of `file`, cut into `parts`.
@@ -170,6 +174,7 @@ impl Kind {
             | Kind::NextToken
             | Kind::Sampled
             | Kind::Tokens
+            | Kind::Draw { .. }
             | Kind::TilePairs { .. } => None,
         }
     }
@@ -187,7 +192,7 @@ impl Kind {
     pub fn is_host_written(&self) -> bool {
         matches!(
             self,
-            Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. }
+            Kind::ByPosition(_) | Kind::Tokens | Kind::TilePairs { .. } | Kind::Draw { .. }
         )
     }
 }
@@ -278,7 +283,22 @@ impl PlacedTensor {
     }
 }
 
+impl Role {
+    /// Its runs return a token per row.
+    pub fn samples(self) -> bool {
+        matches!(self, Role::Decode | Role::Prefill { .. })
+    }
+}
+
 impl NeuronPacket {
+    /// The `top_k` of [`Kind::Draw`], if the packet can do more than pick the most likely token.
+    pub fn draws(&self) -> Option<u32> {
+        self.tensors.iter().find_map(|t| match t.kind {
+            Kind::Draw { top_k } => Some(top_k),
+            _ => None,
+        })
+    }
+
     /// Everything the runtime relies on: placement fits and is addressable, every binding is inside its
     /// tensor, and an in-place tensor is bound to the same bytes on both sides (libnrt does not check).
     pub fn check(&self, isa: &NeuronIsa) -> Result<(), String> {
@@ -325,7 +345,12 @@ impl NeuronPacket {
             {
                 return Err(format!("{}: shares a host tensor", name()));
             }
-            if matches!(p.role, Role::Decode | Role::Prefill { .. }) {
+            if p.role.samples() {
+                let top_k = self.draws();
+                let same = |k: &Kind| matches!(k, Kind::Draw { top_k: k } if Some(*k) == top_k);
+                if top_k.is_some() && p.uses(&self.tensors, same).is_empty() {
+                    return Err(format!("{}: does not sample like the others", name()));
+                }
                 let held = (p.context, p.uses(&self.tensors, Kind::is_state));
                 if caches.entry(p.slots).or_insert_with(|| held.clone()) != &held {
                     return Err(format!("{}: caches differ from another rung's", name()));
@@ -427,6 +452,8 @@ impl NeuronPacket {
                 (Kind::Tokens | Kind::TilePairs { .. }, role) => {
                     return Err(format!("{}: {role:?} has no tiles", t.name));
                 }
+                (Kind::Draw { .. }, role) if role.samples() => p.rows * 4,
+                (Kind::Draw { .. }, role) => return Err(format!("{role:?} takes draws")),
                 (Kind::Sampled, _) => {
                     sampled += u32::from(b.io == Io::Out);
                     p.rows
@@ -442,7 +469,7 @@ impl NeuronPacket {
                 return Err(format!("{} does not hold {values} values", t.name));
             }
         }
-        let expect = u32::from(matches!(p.role, Role::Decode | Role::Prefill { .. }));
+        let expect = u32::from(p.role.samples());
         if sampled != expect {
             return Err(format!("returns tokens in {sampled} tensors, not {expect}"));
         }
@@ -935,6 +962,22 @@ mod tests {
             p.check(&NEURONCORE_V3).unwrap_err()
         };
         assert!(refused(|p| p.programs[1].rows = 1).contains("does not hold 1 values"));
+        // Its first token would be the most likely one while the others are sampled.
+        let only_decode = |p: &mut NeuronPacket| {
+            p.programs[0].stages[0].cores[0].push(bind(
+                "draw",
+                Io::In,
+                p.tensors.len() as u32,
+                0,
+                16,
+            ));
+            p.tensors.push(PlacedTensor {
+                dtype: Dtype::Fp32,
+                shape: vec![1, 4],
+                ..tensor("draw", 0, Kind::Draw { top_k: 64 })
+            });
+        };
+        assert!(refused(only_decode).contains("does not sample like the others"));
         assert!(refused(|p| p.programs[1].role = Role::Decode).contains("does not fit"));
         assert!(refused(|p| p.programs[1].stages[0].cores[2][2].io = Io::In).contains("in place"));
     }
@@ -948,6 +991,25 @@ mod tests {
         assert!(
             refused(|p| (p.programs[0].rows, p.programs[0].slots) = (2, 2)).contains("2 values")
         );
+        let draws = |p: &mut NeuronPacket, rows: u64| {
+            p.tensors.push(PlacedTensor {
+                dtype: Dtype::Fp32,
+                shape: vec![rows, 4],
+                ..tensor("draw", 0, Kind::Draw { top_k: 64 })
+            });
+            let draw = p.tensors.len() as u32 - 1;
+            p.programs[0].stages[0].cores[0].push(bind("draw", Io::In, draw, 0, rows * 16));
+        };
+        assert!(refused(|p| draws(p, 2)).contains("4 values"));
+        let mut p = packet();
+        draws(&mut p, 1);
+        p.check(&NEURONCORE_V3).unwrap();
+        assert_eq!(p.draws(), Some(64));
+        let mut other = packet().programs.remove(0);
+        (other.slots, other.context) = (1, 4096);
+        other.rows = 1;
+        p.programs.push(other);
+        assert!(p.check(&NEURONCORE_V3).is_err());
         assert!(refused(|p| p.programs[0].role = Role::Seal { block: 128 }).contains("not 0"));
         assert!(refused(|p| p.programs[0].role = Role::Seal { block: 100 }).contains("4096"));
         assert!(refused(|p| p.programs[0].rows = 2).contains("does not fit"));

@@ -1,4 +1,5 @@
 use super::*;
+use crate::text::sample::Draw;
 
 /// The per-step stochastic draw for one slot, with the request's OpenAI `seed`
 /// mixed in.
@@ -8,6 +9,26 @@ use super::*;
 /// no-bucket reference path — i.e. only where there is no model to sample from.
 pub(super) fn slot_rng01(slot: &Slot) -> f32 {
     crate::serve::seeded_unit_with(&slot.prompt_ids, &slot.out_ids, slot.step, slot.gen.seed)
+}
+
+/// The draws for a slot's next token and the one after it, on an engine that queues steps. The second
+/// is drawn before the first token is known, so each keys on the history without the token it is fed:
+/// a seeded request repeats whether or not its steps were queued ahead.
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+pub(super) fn slot_draws_ahead(slot: &mut Slot) -> [Draw; 2] {
+    let params = &slot.gen.params;
+    if params.is_greedy() {
+        return [Draw::GREEDY; 2];
+    }
+    [0, 1].map(|k| {
+        let known = (slot.out_ids.len() + k).saturating_sub(1);
+        let (out, step) = (&slot.out_ids[..known], slot.step + k);
+        let history = &mut slot.draw_history;
+        Draw::new(
+            params,
+            history.unit(&slot.prompt_ids, out, step, slot.gen.seed),
+        )
+    })
 }
 
 /// The draw for the `k`-th token of a device multi-step quantum. Tokens produced inside the

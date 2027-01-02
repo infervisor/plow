@@ -205,6 +205,20 @@ mod tests {
     }
 
     #[test]
+    fn a_history_hashed_as_it_grows_draws_the_same() {
+        use super::{seeded_unit_with, SeededHistory};
+        let (prompt, out) = ([3u32, 9, 27], [1u32, 4, 7, 7, 2]);
+        for seed in [None, Some(42)] {
+            let mut history = SeededHistory::default();
+            // The last two: nothing new, and back to an earlier step.
+            for n in [0, 0, 1, 2, 5, 5, 3] {
+                let draw = history.unit(&prompt, &out[..n], n + 1, seed);
+                assert_eq!(draw, seeded_unit_with(&prompt, &out[..n], n + 1, seed));
+            }
+        }
+    }
+
+    #[test]
     fn generation_default_allows_long_responses() {
         assert_eq!(GenParams::default().max_tokens, 4096);
     }
@@ -444,6 +458,31 @@ pub(crate) fn seeded_unit_with(prompt: &[u32], out: &[u32], step: usize, seed: O
     (fnv_seed(prompt, out, step, seed) % 10_000) as f32 / 10_000.0
 }
 
+/// [`seeded_unit_with`] for a history that only grows: what was hashed is not hashed again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SeededHistory {
+    hash: u64,
+    tokens: usize,
+}
+
+impl SeededHistory {
+    pub(crate) fn unit(
+        &mut self,
+        prompt: &[u32],
+        out: &[u32],
+        step: usize,
+        seed: Option<u64>,
+    ) -> f32 {
+        let tokens = prompt.len() + out.len();
+        if self.tokens == 0 || self.tokens > tokens {
+            (self.hash, self.tokens) = (fnv_init(seed), 0);
+        }
+        let new = prompt.iter().chain(out).skip(self.tokens);
+        (self.hash, self.tokens) = (fnv_history(self.hash, new), tokens);
+        (fnv_step(self.hash, step) % 10_000) as f32 / 10_000.0
+    }
+}
+
 /// [`seeded_unit_with`] for each speculative verify row: `draws[j]` is the draw plain decode
 /// uses at `step + j` once `ext[..j]` have been emitted after `out`.
 pub(crate) fn seeded_units_ext(
@@ -604,8 +643,8 @@ pub struct AppState {
     /// slug -> whether its backend applies the request's sampling parameters.
     /// Captured at install for the same reason as `max_ctx`.
     sampling_honoured: RwLock<FxHashMap<String, bool>>,
-    /// Slugs whose backend refuses what it cannot sample.
-    sampling_refused: RwLock<rustc_hash::FxHashSet<String>>,
+    /// Slugs whose backend refuses what its sampler cannot do.
+    sampling_limits: RwLock<FxHashMap<String, crate::text::sample::SamplingLimit>>,
     /// When set, each run records a timeline dumpable at `GET /trace`.
     record_trace: bool,
     trace: Mutex<Timeline>,
@@ -712,7 +751,7 @@ impl AppState {
             started: openai::now_secs(),
             max_ctx: RwLock::new(FxHashMap::default()),
             sampling_honoured: RwLock::new(FxHashMap::default()),
-            sampling_refused: RwLock::new(Default::default()),
+            sampling_limits: RwLock::new(FxHashMap::default()),
             record_trace,
             trace: Mutex::new(Timeline::new()),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -902,16 +941,17 @@ impl AppState {
         self.sampling_honoured
             .write()
             .insert(slug.clone(), engine.honours_sampling());
-        if engine.refuses_sampling() {
-            self.sampling_refused
+        let limit = engine.sampling_limit();
+        if let Some(limit) = limit {
+            self.sampling_limits
                 .write()
-                .insert(self.model_of(&slug).to_string());
+                .insert(self.model_of(&slug).to_string(), limit);
         }
         // Constrained decoding and thinking markers each scan the vocabulary once; warm both off
         // the first request's latency path.
         #[cfg(feature = "hf-tokenizer")]
         if let Ok(b) = self.registry.get(&slug) {
-            let warm_grammar = engine.honours_sampling();
+            let warm_grammar = engine.honours_sampling() && limit.is_none();
             let warm_think = b.reasoning().markers().is_some();
             if warm_grammar || warm_think {
                 let _ = std::thread::Builder::new()
@@ -1009,41 +1049,26 @@ impl AppState {
             .unwrap_or(true)
     }
 
-    /// The 400 for a request whose sampling no rank of `slug` would apply, if its backend refuses
-    /// those instead of serving the argmax.
+    /// Whether constrained decoding can mask `slug`'s logits: its backend samples on the host.
+    pub(crate) fn masks_logits(&self, slug: &str) -> bool {
+        self.sampling_honoured(slug) && !self.sampling_limits.read().contains_key(slug)
+    }
+
+    /// The 400 for a request that asks `slug`'s sampler for more than it can do, if its backend
+    /// refuses those instead of serving the argmax.
     pub(crate) fn refuse_sampling(
         &self,
         slug: &str,
         params: &crate::text::sample::SamplingParams,
     ) -> Option<axum::response::Response> {
-        if !params.samples()
-            || self.sampling_honoured(slug)
-            || !self.sampling_refused.read().contains(slug)
-        {
-            return None;
-        }
-        let (message, param) = match params.is_greedy() {
-            false => (
-                format!(
-                    "this model returns only the most likely token and cannot apply `temperature` \
-                     {}; send `temperature` 0",
-                    params.temperature
-                ),
-                Some("temperature".into()),
-            ),
-            true => (
-                "this model returns only the most likely token and cannot apply penalties, \
-                 `logit_bias` or `logprobs`"
-                    .into(),
-                None,
-            ),
-        };
+        let limit = *self.sampling_limits.read().get(slug)?;
+        let (message, param) = limit.refuses(params)?;
         Some(api_error(
             axum::http::StatusCode::BAD_REQUEST,
             message,
             "invalid_request_error",
             Some("unsupported_parameter"),
-            param,
+            param.map(String::from),
         ))
     }
 
