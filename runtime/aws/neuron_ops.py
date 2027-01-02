@@ -47,6 +47,15 @@ def load(src, dtype=None):
     return tile
 
 
+def turned(tile):
+    """`tile [128, n, 128]` of two bytes a value with the partitions as its last axis. It has to be a tile of its own:
+    within SBUF a transpose goes through the compiler's own queues, and what writes to a tile next then waits for the
+    last copy out of it only."""
+    out = sbuf(*tile.shape, dtype=tile.dtype)
+    nisa.dma_transpose(dst=out, src=tile, axes=(2, 1, 0))
+    return out
+
+
 def copied(src, dtype=FP32):
     tile = sbuf(*src.shape, dtype=dtype)
     nisa.tensor_copy(dst=tile, src=src)

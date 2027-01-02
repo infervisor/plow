@@ -20,8 +20,8 @@ import nki.language as nl
 from nki.collectives import ReplicaGroup, all_gather
 
 from expert_pieces import (CHOICES, DOUBLE_RATE, INPUTS, FETCHED, INT16, SCALAR, SPAN, ExpertPieces, chained,
-                           through)
-from neuron_ops import (ACTIVATIONS, BANK, BF16, FP8, P, binary, copied, psum, reduced, sbuf, scaled, view)
+                           paired_features, through)
+from neuron_ops import (ACTIVATIONS, BANK, BF16, FP8, P, binary, copied, psum, reduced, sbuf, scaled, turned, view)
 
 # Rows of a half.
 HALF = 64
@@ -105,25 +105,6 @@ class WidePieces(ExpertPieces):
         half = 2 * (turn - self.singles)
         return self.singles + dealt(self.halves, self.lanes)[0](half % self.lanes) // 2 + half // self.lanes
 
-    def _paired(self, x):
-        """Two features of a row side by side, as `[128, 2 x input pairs x rows]` FP8."""
-        rows, whole = x.shape[2], self.hidden - 2
-        paired = sbuf(P, 2 * self.input_pairs * rows, dtype=FP8)
-        nisa.memset(paired[:, whole * rows:], 0.0)
-        for byte in range(2):
-            nisa.tensor_copy(dst=view(paired, (2 * rows, whole // 2), (2, rows), at=byte),
-                             src=view(x, (2 * rows, whole // 2), (1, rows), at=byte * rows))
-        nisa.tensor_copy(dst=view(paired, (2 * rows, 2), (2, rows), at=whole * rows),
-                         src=view(x, (rows, 2), (1, rows), at=whole * rows))
-        return paired
-
-    def _turned_block(self, paired, rows, block):
-        turned = sbuf(P, self.input_pairs, P, dtype=INT16)
-        nisa.dma_transpose(dst=turned, axes=(2, 1, 0),
-                           src=paired.ap([[self.input_pairs * rows, P], [rows, self.input_pairs], [1, P]],
-                                         offset=block * P, dtype=INT16))
-        return turned.reshape((P, self.input_pairs * P))
-
     def rows(self, x):
         """`x [128, hidden, rows of a group]` FP8: the groups in order, one call each."""
         blocks = x.shape[2] // P
@@ -132,11 +113,11 @@ class WidePieces(ExpertPieces):
             self.written = 0
             self.by_row = nl.ndarray((self.count, self.input_pairs * P), dtype=INT16, buffer=nl.private_hbm)
         first, self.written = self.written, self.written + blocks
-        paired = self._paired(x)
+        paired = [paired_features(x, t) for t in range(blocks)]
         yield
-        for t in range(blocks):
+        for t, tile in enumerate(paired):
             nisa.dma_copy(dst=self.by_row[(first + t) * P:(first + t + 1) * P],
-                          src=self._turned_block(paired, x.shape[2], t))
+                          src=turned(tile).reshape((P, self.input_pairs * P)))
             yield
 
     def own_rows(self, x, cores):
@@ -146,9 +127,8 @@ class WidePieces(ExpertPieces):
         self.layer += 1
         self.by_row = nl.ndarray((self.count, columns), dtype=INT16, buffer=nl.private_hbm)
         mine = [nl.ndarray((1, P, columns), dtype=INT16, buffer=nl.private_hbm) for _ in range(blocks)]
-        paired = self._paired(x)
-        for t in range(blocks):
-            nisa.dma_copy(dst=mine[t][0], src=self._turned_block(paired, x.shape[2], t))
+        for t, tile in enumerate([paired_features(x, t) for t in range(blocks)]):
+            nisa.dma_copy(dst=mine[t][0], src=turned(tile).reshape((P, self.input_pairs * P)))
         yield
         for t in range(blocks):
             every = self.by_row[cores * t * P:cores * (t + 1) * P].reshape((cores, P, columns))

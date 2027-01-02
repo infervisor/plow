@@ -113,7 +113,7 @@ def layer_tables(home, second, stack):
 class WholeExperts(ExpertPieces):
     """One for a program. A layer calls `own_rows`, `plan`, `run` and `written`, in this order."""
 
-    own_rows, _paired, _turned_block = WidePieces.own_rows, WidePieces._paired, WidePieces._turned_block
+    own_rows = WidePieces.own_rows
 
     def __init__(self, hidden, tiles, numbers, masks, passes, act="gelu_tanh", address=0):
         self.hidden, self.share, self.act, self.tiles, self.passes = hidden, SHARE, ACTIVATIONS[act], tiles, passes

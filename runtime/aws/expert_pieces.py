@@ -25,7 +25,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from neuron_ops import (ACTIVATIONS, BANK, BF16, FP32, FP8, INT32, P, PAST, UINT32, binary, copied, psum, reduced,
-                        register, sbuf, scaled, view)
+                        register, sbuf, scaled, turned, view)
 
 INT16 = nl.int16
 DOUBLE_RATE = nisa.matmul_perf_mode.double_row
@@ -52,6 +52,20 @@ DIAGONALS = 4
 HIDDEN_RMS = 16
 # The bits of `1 / sqrt(x)` are about this minus half the bits of `x`. It is up to 3.4% off.
 INVERSE_ROOT = 1597463007.0
+
+
+def paired_features(x, block):
+    """Two features side by side of one block of `x [128, hidden, rows]` FP8, as `[128, input pairs, 128 rows]`."""
+    _, hidden, rows = x.shape
+    first, whole, pairs = block * P, hidden - 2, (hidden + 2) // 2
+    paired = sbuf(P, 2 * pairs * P, dtype=FP8)
+    nisa.memset(paired[:, whole * P:], 0.0)
+    for byte in range(2):
+        nisa.tensor_copy(dst=view(paired, (2 * P, whole // 2), (2, P), at=byte),
+                         src=view(x, (2 * rows, whole // 2), (1, P), at=byte * rows + first))
+    nisa.tensor_copy(dst=view(paired, (2 * P, 2), (2, P), at=whole * P),
+                     src=view(x, (rows, 2), (1, P), at=whole * rows + first))
+    return paired.ap([[pairs * P, P], [P, pairs], [1, P]], dtype=INT16)
 
 
 def chained(x, op, operand, then, other, dtype=FP32, dst=None, **kwargs):
@@ -151,21 +165,11 @@ class ExpertPieces:
         """`x [128, hidden, rows]` FP8 to HBM as `[row, input pairs, 128 features, 2 bytes]`, for loads that gather
         rows and turn them. `tiles + 1` steps; `x` is free after the first."""
         self.layer += 1
-        n, whole, pairs = self.count, self.hidden - 2, self.input_pairs
-        paired = sbuf(P, 2 * pairs * n, dtype=FP8)
-        nisa.memset(paired[:, whole * n:], 0.0)
-        for byte in range(2):
-            nisa.tensor_copy(dst=view(paired, (2 * n, whole // 2), (2, n), at=byte),
-                             src=view(x, (2 * n, whole // 2), (1, n), at=byte * n))
-        nisa.tensor_copy(dst=view(paired, (2 * n, 2), (2, n), at=whole * n),
-                         src=view(x, (n, 2), (1, n), at=whole * n))
+        paired = [paired_features(x, t) for t in range(self.tiles)]
         yield
-        self.by_row = nl.ndarray((n, pairs * P), dtype=INT16, buffer=nl.private_hbm)
-        for t in range(self.tiles):
-            turned = sbuf(P, pairs, P, dtype=INT16)
-            nisa.dma_transpose(dst=turned, axes=(2, 1, 0),
-                               src=paired.ap([[pairs * n, P], [n, pairs], [1, P]], offset=t * P, dtype=INT16))
-            nisa.dma_copy(dst=self.by_row[t * P:(t + 1) * P], src=turned.reshape((P, pairs * P)))
+        self.by_row = nl.ndarray((self.count, self.input_pairs * P), dtype=INT16, buffer=nl.private_hbm)
+        for t, tile in enumerate(paired):
+            nisa.dma_copy(dst=self.by_row[t * P:(t + 1) * P], src=turned(tile).reshape((P, self.input_pairs * P)))
             yield
 
     def _open_plan(self):

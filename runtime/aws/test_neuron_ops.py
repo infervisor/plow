@@ -2,6 +2,7 @@
 
 Each fused op against its formula in NumPy, on NKI's CPU simulator with a small model's shapes.
 """
+import ast
 import importlib.util
 import os
 import sys
@@ -80,6 +81,21 @@ def sampled(logits, per_degree, u, top_p, top_k):
         up_to = up_to[:kept]
     at = np.searchsorted(up_to, u * up_to[-1])
     return ids[at], at >= 64
+
+
+class Queues(unittest.TestCase):
+    """Of copies out of one tile on the compiler's own queues, what writes there next waits for the last one only."""
+
+    def test_only_what_reads_hbm_or_a_whole_tile_goes_through_the_compilers_queues(self):
+        found = set()
+        for path in Path(__file__).parent.glob("*.py"):
+            for function in ast.walk(ast.parse(path.read_text())):
+                if isinstance(function, ast.FunctionDef) and not path.name.startswith("test_"):
+                    found |= {(path.stem, function.name) for call in ast.walk(function) if isinstance(call, ast.Call)
+                              and ("dma_transpose" in ast.unparse(call.func) or any(
+                                  ast.unparse(k.value).endswith("dge_mode.none") for k in call.keywords))}
+        loads = {("expert_pieces", "_fetch"), ("expert_pieces", "_gather"), ("whole_experts", "_gather")}
+        self.assertEqual(found - loads, {("neuron_ops", "turned")})
 
 
 @unittest.skipUnless(HAS_NKI, "needs the Neuron SDK")

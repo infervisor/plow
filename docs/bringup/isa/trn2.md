@@ -680,6 +680,12 @@ Write these down before code. They are what reviewers and the next agent check.
   - Cure: make one set before the loop and take its tiles in turns. 0 pairs, the same bytes; four tiles cost no time, two
     about 1%.
   - No cure: `address_rotation`, `non_ssa_legalization` and `Allocation.LINEAR`. Without `nl.no_reorder` 32 pairs stay.
+* **Several copies out of one tile on the compiler's own queues: what writes there next waits for the last one only**
+  [plow measured]. neuronx-cc 2.29 uses those queues for `dge_mode.none` and for a transpose within SBUF. The same holds
+  for what writes next to the HBM that several such copies fill. In the traces the copies ended in order, at times less
+  than 1 us before that write.
+  - Cure: no `dge_mode.none` for a copy out of SBUF, as what follows one on the listed queue waits for each. A transpose
+    within SBUF has no other queue: give each a tile of its own (`neuron_ops.turned`).
 
 **Runtime addressing**
 * Treat a runtime offset as **not bounds-checked**. The scalar page says `scalar_offset` reads other
