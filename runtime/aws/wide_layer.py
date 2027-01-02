@@ -18,8 +18,9 @@ product over the cores and gathers all rows on all of them after it. Here:
     before its own blocks are written. Keys, values, queries and results change hands in `all_to_all`.
   - Experts: one pass over them for all rows (`wide_pieces.py`).
 
-Keys, values, caches and the results of attention have the bytes of as many 512-row runs. What follows has not: o and
-down are one sum instead of eight rounded ones, and another core adds up what the experts give a row.
+For a check against as many 512-row runs there are `exact_norms`: with them keys, values, caches and the results of
+attention have their bytes. Without them the norms round their squares (`row_norms.py`). What follows attention never has
+those bytes: o and down are one sum instead of eight rounded ones, and another core adds up what the experts give a row.
 """
 import argparse
 import inspect
@@ -74,13 +75,13 @@ def arguments(plan, groups, layers):
     return args
 
 
-def trace(plan, groups, layers):
-    """The kernel, and its arguments."""
+def trace(plan, groups, layers, exact_norms=False):
+    """The kernel, and its arguments. `exact_norms`: only to check it against runs of 512 rows."""
     assert set(layers) <= sliding_layers(plan), "only layers with sliding attention that are in the plan"
     args = arguments(plan, groups, layers)
 
     def kernel(**mem):
-        layer_kernel(mem, plan, groups).run(layers)
+        layer_kernel(mem, plan, groups, exact_norms).run(layers)
         return tuple(mem[a["name"]] for a in args if a["in_place"])
     kernel.__name__ = kernel.__qualname__ = f"wide{groups}_{'_'.join(map(str, layers))}"
     kernel.__signature__ = inspect.Signature(
@@ -88,13 +89,14 @@ def trace(plan, groups, layers):
     return kernel, args
 
 
-def layer_kernel(mem, plan, groups):
+def layer_kernel(mem, plan, groups, exact_norms=False):
     """A `WideLayers`. Its module needs `nki`, which the arguments do not."""
     import neuron_ops as ops
     import nki.language as nl
+    import row_norms
     import tile_ops
     import wide_pieces
-    from neuron_ops import (ACTIVATIONS, BF16, FP32, FP8, binary, copied, load, nisa, psum, sbuf, scaled, span, view)
+    from neuron_ops import (ACTIVATIONS, BF16, FP32, FP8, binary, copied, load, nisa, psum, sbuf, span, view)
     from nki.collectives import ReplicaGroup, all_gather, all_to_all, reduce_scatter
 
     all_cores = ReplicaGroup([list(range(CORES))])
@@ -128,6 +130,8 @@ def layer_kernel(mem, plan, groups):
             self.dense = tile_ops.TileOps(shape, 1, blocks)
             self.attention = tile_ops.TileOps(shape, CORES, GROUP_BLOCKS)
             self.block = tile_ops.TileOps(shape, 1, 1)
+            self.norms = (row_norms.ExactNorms(shape["eps"], self.dense) if exact_norms else
+                          row_norms.RowNorms(shape["eps"]))
             self.hidden_tiles = shape["hidden"]
             rope = load(mem["tile_rope"])
             self.cos, self.sin = rope[:, 0], rope[:, 1]
@@ -178,39 +182,51 @@ def layer_kernel(mem, plan, groups):
             tile = load(mem["constants"][:, columns["at"]:columns["at"] + columns["n"]])
             return lambda field: tile[:, field["at"] - columns["at"]:field["at"] - columns["at"] + field["n"]]
 
-        def norm(self, x):
-            """`x [128, 2, own rows]` over its rms, in place."""
-            inverse = self.dense.inverse_rms(x).reshape((P, own))
-            for t in range(2):
-                binary(x[:, t], inverse, dst=x[:, t])
-            return x
+        def under_norm(self, x, outputs, at, gain):
+            """Products of output tiles `at ..` with a norm behind them: the value BF16 with its gain, and its sums."""
+            value, sums = sbuf(P, outputs, own, dtype=BF16), row_norms.Sums(own)
+            scale = self.scale[:, at:at + outputs]
+            gained = binary(scale, gain)
+            self.dense.products(x, outputs, self.weights, lambda m, result: self.norms.take(
+                sums, result, value[:, m], gained[:, m:m + 1], scale[:, m:m + 1]))
+            return value, sums
 
-        def norm_rope(self, x, gain):
-            self.norm(x)
-            a, b = (scaled(x[:, t], nl.multiply, gain) for t in range(2))
-            out = sbuf(P, 2, own)
-            a_cos, b_sin = binary(a, self.cos), binary(b, self.sin)
-            b_cos, a_sin = binary(b, self.cos), binary(a, self.sin)
-            binary(a_cos, b_sin, nl.subtract, dst=out[:, 0])
-            binary(b_cos, a_sin, nl.add, dst=out[:, 1])
-            return out
+        def heads(self, at, gains, finish):
+            """Products of two output tiles a head, and `finish(i, value, sums)`. It comes when the next head's first
+            product is through, as the sums are ready then. `gains`: one a head, or None."""
+            waiting = []
+
+            def take(m, result):
+                i, t = divmod(m, 2)
+                if t == 0:
+                    if waiting:
+                        finish(*waiting.pop())
+                    waiting.append((i, sbuf(P, 2, own), row_norms.Sums(own)))
+                _, value, sums = waiting[0]
+                self.norms.take_head(sums, result, value[:, t], gains[i], self.scale[:, at + m:at + m + 1])
+            self.dense.products(self.normed, 2 * len(gains), self.weights, take)
+            finish(*waiting.pop())
 
         def keys_values(self, gain):
             """Own rows of every head, as blocks, to the core that has the head."""
             send = in_hbm(CORES, P, BLOCK_WORDS * blocks)
             received = in_hbm(CORES, P, BLOCK_WORDS * blocks)
-            for head in range(CORES):
-                raw = self.dense.linear(self.normed, 4, self.weights, self.scale[:, 4 * head:4 * head + 4])
-                keys = self.norm_rope(raw[:, :2], gain)
-                values = self.norm(raw[:, 2:])
-                for j, block in enumerate(self.dense.blocks(keys, values)):
+            keys = {}
+
+            def finish(i, value, sums):
+                head, is_value = divmod(i, 2)
+                if not is_value:
+                    keys[head] = self.norms.rotated_head(value, sums, gain, self.cos, self.sin)
+                    return
+                for j, block in enumerate(self.dense.blocks(keys.pop(head), self.norms.head(value, sums))):
                     scales = sbuf(P, 4)
-                    for i, x in enumerate((block.k_scale, block.v_scale, block.ln_v_scale, block.over_v_scale)):
-                        nisa.tensor_copy(dst=scales[:, i:i + 1], src=x)
+                    for k, x in enumerate((block.k_scale, block.v_scale, block.ln_v_scale, block.over_v_scale)):
+                        nisa.tensor_copy(dst=scales[:, k:k + 1], src=x)
                     at = j * BLOCK_WORDS
                     for x, n in ((block.codes, CODE_WORDS), (block.keys, KEY_WORDS), (scales, SCALE_WORDS)):
                         nisa.dma_copy(dst=send[head, :, at:at + n], src=words(x))
                         at += n
+            self.heads(0, [gain, None] * CORES, finish)
             all_to_all([send], [received], all_cores, 0)
             return received
 
@@ -219,11 +235,11 @@ def layer_kernel(mem, plan, groups):
             rounds = []
             for r in range(2):
                 send, received = in_hbm(CORES, P, 2 * own), in_hbm(CORES, P, 2 * own)
-                for c in range(CORES):
-                    at = KV_TILES + 2 * CORES * r + 2 * c
-                    raw = self.dense.linear(self.normed, 2, self.weights, self.scale[:, at:at + 2])
-                    turned = copied(self.norm_rope(raw, gain), BF16)
+
+                def finish(c, value, sums):
+                    turned = self.norms.rotated_head(value, sums, gain, self.cos, self.sin, BF16)
                     nisa.dma_copy(dst=send[c], src=turned.reshape((P, 2 * own)))
+                self.heads(KV_TILES + 2 * CORES * r, [gain] * CORES, finish)
                 all_to_all([send], [received], all_cores, 0)
                 rounds.append(received)
             return rounds
@@ -309,8 +325,8 @@ def layer_kernel(mem, plan, groups):
                                      src=view(every, (2 * own, CORES), (1, P), at=i * own + j * P))
             yield routing, scales
 
-        def mlp(self, x, at, between):
-            """`between` is called before every second product."""
+        def mlp(self, x, at, gain, between):
+            """Under its norm. `between` is called before every second product."""
             hidden, product = self.hidden_tiles, sbuf(P, MLP_TILES, own, dtype=BF16)
             for m in range(MLP_TILES):
                 for part in range(2):
@@ -327,7 +343,8 @@ def layer_kernel(mem, plan, groups):
                         nisa.scalar_tensor_tensor(dst=product[:, m], data=result, op0=nl.multiply, operand0=scale,
                                                   op1=nl.multiply, operand1=gate)
                     at += 1
-            return self.dense.linear(product, hidden, self.weights, self.scale[:, at:at + hidden])
+            value, sums = self.under_norm(product, hidden, at, gain)
+            return self.norms.by_row(value, self.norms.inverse(sums, hidden))
 
         def expert_sums(self):
             """What all cores' experts add to the own rows, as one value a block `[1, 128, hidden x 128]` in HBM."""
@@ -356,16 +373,15 @@ def layer_kernel(mem, plan, groups):
             gains = op["norm_rope_sliding"]
             keys_values, queries = self.keys_values(of(gains["k_gain"])), self.queries(of(gains["q_gain"]))
             attended = self.attend(op["attend_tiles_sliding"]["slot"], keys_values, queries)
-            at = KV_TILES + QUERY_TILES
-            attention = self.dense.linear(attended, hidden, self.weights, self.scale[:, at:at + hidden])
+            at, norm = KV_TILES + QUERY_TILES, op["norm_residual_norm"]
+            attention = self.under_norm(attended, hidden, at, of(norm["post_gain"]))
             at += hidden
             del attended
 
             # Its residual, for three readers.
-            norm = op["norm_residual_norm"]
             gain = {reader["out"]: of(reader["gain"]) for reader in norm["readers"]}
-            self.hidden, (experts_in, router_in, mlp_in) = self.dense.norm_residual_norm(
-                attention, self.hidden, of(norm["post_gain"]),
+            self.hidden, (experts_in, router_in, mlp_in) = self.norms.mid(
+                *attention, self.hidden,
                 [(gain["experts_in"], FP32), (gain["router_in"], BF16), (of(op["regain"]["to"]), BF16)])
             del attention
             residual = spilled(self.hidden)
@@ -393,10 +409,9 @@ def layer_kernel(mem, plan, groups):
                         self.table = load(mem["expert_table"][first:first + P])
                     yield
             steps = plan_steps()
-            mlp = self.mlp(mlp_in, at, lambda: next(steps, None))
-            del mlp_in
             norm = op["norm_pair_add"]
-            mlp = spilled(self.dense.normed(mlp, self.dense.inverse_rms(mlp), of(norm["a_gain"])))
+            mlp = spilled(self.mlp(mlp_in, at, of(norm["a_gain"]), lambda: next(steps, None)))
+            del mlp_in
             for _ in steps:
                 pass
             del routing, scales
@@ -408,20 +423,19 @@ def layer_kernel(mem, plan, groups):
             of_next = self.constants_of(layer + 1)
             if following is not None:
                 self.open_layer(following)
-            sums = self.expert_sums()
+            summed_up = self.expert_sums()
 
             # Both branches, the residual, and the input of the next layer.
             branch = sbuf(P, hidden, own, dtype=BF16)
-            for j, summed in enumerate(sums):
+            for j, summed in enumerate(summed_up):
                 nisa.dma_copy(dst=view(branch, (own, hidden), (1, P), at=j * P),
                               src=summed[0].ap([[hidden * P, P], [P, hidden], [1, P]]))
             self.hidden, mlp = load(residual), load(mlp)
-            branch = self.dense.normed(branch, self.dense.inverse_rms(branch), of(norm["b_gain"]))
-            feed_forward = binary(mlp, branch, nl.add)
-            del mlp, branch
+            branch, sums = self.norms.taken(branch, of(norm["b_gain"]))
             norm = op["norm_residual_scale_norm"]
-            self.hidden, self.normed = self.dense.norm_residual_scale_norm(
-                feed_forward, self.hidden, of(norm["post_gain"]), of(norm["scale"]), of_next(norm["reader"]["gain"]))
+            self.hidden, self.normed = self.norms.out(
+                branch, sums, mlp, of(norm["post_gain"]), self.hidden, of(norm["scale"]),
+                of_next(norm["reader"]["gain"]))
             return of_next
 
     return WideLayers()
