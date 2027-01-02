@@ -6,12 +6,14 @@ use std::path::Path;
 use hwspec::aws::isa::Dtype::{self, Bf16, Fp32, Fp8E4m3, Int32, Uint32};
 use hwspec::aws::isa::{NeuronIsa, PARTITIONS};
 use hwspec::IsaLevel;
+use plow_asset::neuron_bundle::PACKED_WEIGHTS;
 use plow_asset::neuron_packet::{
     Binding, Kind, Limit, NeuronPacket, PlacedTensor, Program, Role, Short, Stage, Table,
     TileState, IN_PLACE, VERSION,
 };
 use plow_asset::neuron_weights::{
-    bf16_bytes, halved, le_bytes, piece_columns, Files, Layout, Packer, Packing, EXPERT_LAYERS,
+    bf16_bytes, halved, le_bytes, piece_columns, Files, Layout, PackedWeights, Packer, Packing,
+    EXPERT_LAYERS,
 };
 use plow_asset::step_plan::{Arg, Cache, Op, Span, StepOp, StepPlan, RANK_COLUMNS};
 use plow_asset::tile_program::{bytes_of, Io};
@@ -1033,7 +1035,7 @@ impl NeuronStep {
             return Err(format!("{}: no tensor data", checkpoint.display()));
         }
         let stages = self.packet.programs.iter().flat_map(|p| &p.stages);
-        for stale in ["packet.json"]
+        for stale in ["packet.json", PACKED_WEIGHTS]
             .into_iter()
             .chain(stages.flat_map(|s| s.neffs()))
         {
@@ -1052,17 +1054,25 @@ impl NeuronStep {
         for plan in &self.plans {
             json(Self::plan_file(plan), serde_json::to_vec_pretty(plan))?;
         }
-        let files = Files {
-            dir,
-            expect: self.file_bytes(),
-        };
-        self.write_tables(&files)?;
+        let tables = Files::new(dir, self.file_bytes());
+        self.write_tables(&tables)?;
+        let tables = tables.written();
+        let files = Files::new(dir, self.file_bytes());
+        let layout = self.layout();
         let packer = Packer {
             checkpoint: &weights,
-            layout: &self.layout(),
+            layout: &layout,
             halved: halved(),
         };
         packer.write(&self.pack, &files)?;
+        let plan = PackedWeights {
+            version: PackedWeights::VERSION,
+            layout,
+            packing: self.pack.clone(),
+            files: files.written(),
+            made: self.weights().filter(|f| tables.contains_key(f)).collect(),
+        };
+        json(PACKED_WEIGHTS.into(), serde_json::to_vec(&plan))?;
         json(
             "packet.json".into(),
             serde_json::to_vec_pretty(&self.packet),
@@ -1222,9 +1232,16 @@ impl NeuronStep {
         out.insert("triangle.bin".into(), bf16_bytes(&tiles::triangle()));
     }
 
+    fn weights(&self) -> impl Iterator<Item = String> + '_ {
+        self.packet.tensors.iter().filter_map(|t| match &t.kind {
+            Kind::Weight { file } => Some(file.clone()),
+            _ => None,
+        })
+    }
+
     fn write_tables(&self, files: &Files) -> Result<(), String> {
         for (name, bytes) in self.tables() {
-            if files.expect.contains_key(&name) {
+            if files.expects(&name) {
                 files.put(&name, |out| {
                     out.write_all(&bytes).map_err(|e| e.to_string())
                 })?;

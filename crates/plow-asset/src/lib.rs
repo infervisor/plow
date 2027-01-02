@@ -770,6 +770,7 @@ pub mod dual_stream;
 pub mod hetero;
 pub mod hetero_channel;
 pub mod modular;
+pub mod neuron_bundle;
 pub mod neuron_packet;
 pub mod neuron_weights;
 pub mod tile_program;

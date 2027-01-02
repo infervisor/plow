@@ -366,6 +366,12 @@ impl Role {
 }
 
 impl NeuronPacket {
+    /// Every executable it may launch.
+    pub fn neffs(&self) -> BTreeSet<&str> {
+        let stages = self.programs.iter().flat_map(|p| &p.stages);
+        stages.flat_map(Stage::neffs).collect()
+    }
+
     /// The `top_k` of [`Kind::Draw`], if the packet can do more than pick the most likely token.
     pub fn draws(&self) -> Option<u32> {
         self.tensors.iter().find_map(|t| match t.kind {

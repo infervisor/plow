@@ -46,7 +46,7 @@ pub struct StepPlan {
 }
 
 /// Per-core sizes, in tiles of 128 features unless named otherwise.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelShape {
     pub hidden: u32,

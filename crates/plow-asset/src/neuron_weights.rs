@@ -1,12 +1,15 @@
 //! Packed weights: every checkpoint tensor in the SBUF layout its kernel reads, so a load is one
 //! contiguous copy per partition.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Mutex;
 
 use hwspec::aws::isa::PARTITIONS;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::step_plan::{Columns, LayerExperts, ModelShape, Tiles};
 
@@ -31,8 +34,68 @@ pub trait Tensors: Sync {
     fn read(&self, name: &str, range: Option<Range<usize>>) -> Packed<(&str, Vec<u8>)>;
 }
 
+/// What a bundle holds in place of the weights that plowc packed from a checkpoint: how to pack them again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackedWeights {
+    pub version: u32,
+    pub layout: Layout,
+    pub packing: Packing,
+    /// The files that come from the checkpoint. No bundle holds one.
+    pub files: BTreeMap<String, PackedFile>,
+    /// The packet's other weights: plow made them from the config alone.
+    pub made: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackedFile {
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+impl PackedWeights {
+    pub const VERSION: u32 = 1;
+
+    pub fn parse(json: &[u8]) -> Packed<Self> {
+        let plan: Self = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+        match plan.version {
+            Self::VERSION => Ok(plan),
+            v => Err(format!("version {v}, this plowrt reads {}", Self::VERSION)),
+        }
+    }
+
+    /// Pack `checkpoint` into `dir`. An error unless every file is the one that plowc wrote.
+    pub fn rebuild(&self, checkpoint: &dyn Tensors, dir: &Path) -> Packed<()> {
+        let bytes = self.files.iter().map(|(name, f)| (name.clone(), f.bytes));
+        let files = Files::new(dir, bytes.collect());
+        let packer = Packer {
+            checkpoint,
+            layout: &self.layout,
+            halved: halved(),
+        };
+        packer.write(&self.packing, &files)?;
+        let written = files.written();
+        if written == self.files {
+            return Ok(());
+        }
+        let names = self
+            .files
+            .iter()
+            .filter(|(n, f)| written.get(*n) != Some(f));
+        let names: Vec<_> = names.map(|(name, _)| name.as_str()).collect();
+        Err(format!(
+            "{} of {} packed files differ from those of the build ({}): the checkpoint is another one",
+            names.len(),
+            self.files.len(),
+            names.join(", ")
+        ))
+    }
+}
+
 /// The chip and the model that the files are cut for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Layout {
     /// Of the language model's tensor names.
     pub prefix: String,
@@ -45,6 +108,8 @@ pub struct Layout {
 /// Per core, the `(first, count)` runs of features it holds. Each run fills whole tiles of 128.
 pub type Split = Vec<Vec<(u32, u32)>>;
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Fill {
     /// One value per partition and feature of `split`, times `times`.
     Features { split: Split, times: f32 },
@@ -56,12 +121,16 @@ enum Fill {
     OverSquare(f64),
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Constant {
     tensor: String,
     at: Columns,
     fill: Fill,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Block {
     weight: String,
     at: Tiles,
@@ -70,7 +139,8 @@ struct Block {
 }
 
 /// The `constants` and `dense` tensors under construction.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Packing {
     constants: Vec<Constant>,
     blocks: Vec<Block>,
@@ -222,13 +292,13 @@ impl Packer<'_> {
             for q in 0..self.layout.stacks {
                 for (name, by_expert) in [("expert_scale", false), ("scale_by_expert", true)] {
                     let name = format!("{name}.s{q}.bin");
-                    if files.expect.contains_key(&name) {
+                    if files.expects(&name) {
                         jobs.push(s.spawn(move || {
                             files.put(&name, |out| self.expert_scale(q, by_expert, out))
                         }));
                     }
                 }
-                if files.expect.contains_key(&format!("expert_table.s{q}.bin")) {
+                if files.expects(&format!("expert_table.s{q}.bin")) {
                     jobs.push(s.spawn(move || {
                         let name = format!("expert_table.s{q}.bin");
                         files.put(&name, |out| self.expert_table(q, out))
@@ -609,11 +679,47 @@ pub fn le_bytes(values: &[f32]) -> Vec<u8> {
 
 /// Files written whole: another process never sees a partial one.
 pub struct Files<'a> {
-    pub dir: &'a Path,
-    pub expect: HashMap<String, u64>,
+    dir: &'a Path,
+    expect: HashMap<String, u64>,
+    written: Mutex<BTreeMap<String, PackedFile>>,
 }
 
-impl Files<'_> {
+/// A file, and the hash of what went into it.
+pub struct Hashed {
+    file: BufWriter<std::fs::File>,
+    hash: Sha256,
+}
+
+impl Write for Hashed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(bytes)?;
+        self.hash.update(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl<'a> Files<'a> {
+    /// Files of `dir`, and the bytes each must have.
+    pub fn new(dir: &'a Path, expect: HashMap<String, u64>) -> Self {
+        Files {
+            dir,
+            expect,
+            written: Mutex::default(),
+        }
+    }
+
+    pub fn expects(&self, name: &str) -> bool {
+        self.expect.contains_key(name)
+    }
+
+    pub fn written(self) -> BTreeMap<String, PackedFile> {
+        self.written.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn put(&self, name: &str, fill: impl FnOnce(&mut dyn Write) -> Packed<()>) -> Packed<()> {
         self.put_all(&[name], |out| fill(&mut out[0]))
     }
@@ -621,7 +727,7 @@ impl Files<'_> {
     pub fn put_all(
         &self,
         names: &[&str],
-        fill: impl FnOnce(&mut [BufWriter<std::fs::File>]) -> Packed<()>,
+        fill: impl FnOnce(&mut [Hashed]) -> Packed<()>,
     ) -> Packed<()> {
         let io = |name: &str| {
             let path = self.dir.join(name).display().to_string();
@@ -632,17 +738,272 @@ impl Files<'_> {
         let mut out = names
             .iter()
             .map(|n| std::fs::File::create(part(n)).map_err(io(n)))
-            .map(|f| f.map(|f| BufWriter::with_capacity(1 << 22, f)))
+            .map(|f| {
+                f.map(|f| Hashed {
+                    file: BufWriter::with_capacity(1 << 22, f),
+                    hash: Sha256::new(),
+                })
+            })
             .collect::<Packed<Vec<_>>>()?;
         fill(&mut out)?;
-        for (name, file) in names.iter().zip(out) {
+        for (name, Hashed { file, hash }) in names.iter().zip(out) {
             let file = file.into_inner().map_err(|e| io(name)(e.into_error()))?;
             let bytes = file.metadata().map_err(io(name))?.len();
             if Some(bytes) != want(name) {
                 return Err(format!("{name}: wrote {bytes} bytes, not {:?}", want(name)));
             }
             std::fs::rename(part(name), self.dir.join(name)).map_err(io(name))?;
+            let sha256 = format!("{:x}", hash.finalize());
+            let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+            written.insert(name.to_string(), PackedFile { bytes, sha256 });
         }
         Ok(())
+    }
+}
+
+/// A model small enough for tests, its checkpoint and its plan.
+#[cfg(any(test, feature = "test-util"))]
+pub mod tiny {
+    use hwspec::aws::isa::Dtype::{Fp8E4m3, Int32};
+
+    use super::*;
+    use crate::neuron_packet::{
+        At, Binding, Kind, NeuronPacket, Part, PlacedTensor, Program, Role, Stage, Table, VERSION,
+    };
+    use crate::tile_program::Io;
+
+    pub struct Checkpoint(pub BTreeMap<String, (&'static str, Vec<u64>, Vec<u8>)>);
+
+    impl Tensors for Checkpoint {
+        fn shape(&self, name: &str) -> Packed<&[u64]> {
+            let found = self.0.get(name).ok_or_else(|| format!("no {name}"))?;
+            Ok(&found.1)
+        }
+
+        fn read(&self, name: &str, range: Option<Range<usize>>) -> Packed<(&str, Vec<u8>)> {
+            let (dtype, _, bytes) = self.0.get(name).ok_or_else(|| format!("no {name}"))?;
+            Ok((dtype, bytes[range.unwrap_or(0..bytes.len())].to_vec()))
+        }
+    }
+
+    impl Checkpoint {
+        pub fn new() -> Self {
+            let tensors: [(_, _, &[u64]); 9] = [
+                ("embed_tokens.weight", "BF16", &[4096, 128]),
+                ("norm.weight", "BF16", &[128]),
+                ("layers.0.q.weight", "F8_E4M3", &[1024, 128]),
+                ("layers.0.q.weight_scale", "F32", &[1024]),
+                ("layers.0.router.proj.weight", "BF16", &[2, 128]),
+                ("layers.0.experts.gate_up_proj", "F8_E4M3", &[2, 8, 128]),
+                ("layers.0.experts.gate_up_proj.weight_scale", "F32", &[16]),
+                ("layers.0.experts.down_proj", "F8_E4M3", &[2, 128, 4]),
+                ("layers.0.experts.down_proj.weight_scale", "F32", &[256]),
+            ];
+            let mut seed = 1u32;
+            let filled = tensors.map(|(name, dtype, shape)| {
+                let wide = match dtype {
+                    "F32" => 4,
+                    "BF16" => 2,
+                    _ => 1,
+                };
+                let n = shape.iter().product::<u64>() * wide;
+                let next = || {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // No exponent of all ones, so that every value is a number.
+                    (seed >> 24) as u8 & 0xbf
+                };
+                let bytes = std::iter::repeat_with(next).take(n as usize).collect();
+                (name.to_string(), (dtype, shape.to_vec(), bytes))
+            });
+            Checkpoint(filled.into())
+        }
+
+        /// As a safetensors file.
+        pub fn file(&self) -> Vec<u8> {
+            let (mut header, mut data) = (serde_json::json!({}), vec![]);
+            for (name, (dtype, shape, bytes)) in &self.0 {
+                let end = data.len() + bytes.len();
+                header[name] = serde_json::json!({
+                    "dtype": dtype, "shape": shape, "data_offsets": [data.len(), end]
+                });
+                data.extend_from_slice(bytes);
+            }
+            let header = header.to_string().into_bytes();
+            [&(header.len() as u64).to_le_bytes()[..], &header, &data].concat()
+        }
+    }
+
+    /// Pack it into `dir` as an emission does.
+    pub fn emit(checkpoint: &Checkpoint, dir: &Path) -> PackedWeights {
+        let layout = Layout {
+            prefix: String::new(),
+            layers: 1,
+            cores: 8,
+            stacks: 4,
+            shape: ModelShape {
+                hidden: 1,
+                experts: 2,
+                expert_hidden: 1,
+                vocab_chunks: 1,
+                ..Default::default()
+            },
+        };
+        let mut packing = Packing::default();
+        let whole: Split = vec![vec![(0, 128)]; 8];
+        let share: Split = (0..8).map(|c| vec![(c * 128, 128)]).collect();
+        packing.features("norm.weight", &whole, 1.0);
+        let q = [("layers.0.q".to_string(), share)];
+        packing.scales(&q);
+        packing.tiles(&q, &whole);
+        let mut expect = vec![
+            ("router.bin".into(), 512),
+            ("embedding.bin".into(), 1 << 20),
+        ];
+        for c in 0..8 {
+            expect.push((format!("constants.c{c}.bin"), 128 * 2 * 4));
+            expect.push((format!("dense.c{c}.bin"), 128 * 128));
+            expect.push((format!("head.c{c}.bin"), 1 << 17));
+        }
+        for s in 0..4 {
+            expect.push((format!("experts_in_0.s{s}.bin"), 512));
+            expect.push((format!("experts_out_0.s{s}.bin"), 256));
+            expect.push((format!("expert_scale.s{s}.bin"), 128 * 2 * 5 * 4));
+        }
+        let files = Files::new(dir, expect.into_iter().collect());
+        let packer = Packer {
+            checkpoint,
+            layout: &layout,
+            halved: halved(),
+        };
+        packer.write(&packing, &files).unwrap();
+        PackedWeights {
+            version: PackedWeights::VERSION,
+            layout,
+            packing,
+            files: files.written(),
+            made: ["ranks.bin".to_string()].into(),
+        }
+    }
+
+    /// A decode on `decode.neff` that reads the files of `plan` and the table `places.bin`.
+    pub fn packet(plan: &PackedWeights) -> NeuronPacket {
+        let bytes = |name: &str| plan.files.get(name).map_or(64, |f| f.bytes);
+        let weights = plan.files.keys().chain(&plan.made);
+        let weights = weights.map(|f| (f.clone(), bytes(f), Kind::Weight { file: f.clone() }));
+        let row = Part {
+            bytes: 64,
+            pieces: 1,
+            from: 0,
+            from_step: 0,
+            from_slot: 0,
+            from_state: 0,
+            to: 0,
+            to_step: 0,
+            to_row: 64,
+            first_row: 0,
+            rows: 1,
+        };
+        let places = Kind::ByPosition(Table {
+            file: "places.bin".into(),
+            every: 1,
+            entry: 64,
+            at: At::First,
+            parts: vec![row],
+        });
+        let inputs = weights.chain([("places".into(), 64, places)]);
+        let inputs: Vec<_> = inputs.collect();
+        let first = inputs.len() as u32;
+        let mut tensors: Vec<_> = inputs
+            .into_iter()
+            .map(|(name, bytes, kind)| PlacedTensor {
+                name,
+                dtype: Fp8E4m3,
+                shape: vec![bytes],
+                home: 0,
+                kind,
+            })
+            .collect();
+        tensors.extend((0..8).map(|home| PlacedTensor {
+            name: format!("ids{home}"),
+            dtype: Int32,
+            shape: vec![1],
+            home,
+            kind: Kind::Sampled,
+        }));
+        let bind = |arg: String, io, tensor, bytes| Binding {
+            arg,
+            io,
+            tensor,
+            offset: 0,
+            bytes,
+        };
+        let cores = (0..8).map(|core| {
+            // The other half of the chip cannot address them.
+            let all = if core < 4 { first as usize } else { 0 };
+            let all = tensors[..all].iter().zip(0..);
+            let read = all.map(|(t, i)| bind(format!("in{i}"), Io::In, i, t.shape[0]));
+            let ids = bind("output_0".into(), Io::Out, first + core, 4);
+            read.chain([ids]).collect()
+        });
+        let decode = Program {
+            role: Role::Decode,
+            rows: 1,
+            slots: 1,
+            context: 1,
+            limit: None,
+            stages: vec![Stage {
+                neff: "decode.neff".into(),
+                short: vec![],
+                collective: true,
+                cores: cores.collect(),
+            }],
+        };
+        NeuronPacket {
+            version: VERSION,
+            target: "trn2".into(),
+            cores: 8,
+            programs: vec![decode],
+            tensors,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_packs_the_same_files_again_or_refuses() {
+        let root = std::env::temp_dir().join(format!("plow-packed-{}", std::process::id()));
+        let at = |name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let mut checkpoint = tiny::Checkpoint::new();
+        let plan = tiny::emit(&checkpoint, &at("build"));
+        assert_eq!(plan.files.len(), 38);
+        let packet = tiny::packet(&plan);
+        packet.check(&hwspec::aws::isa::NEURONCORE_V3).unwrap();
+        assert_eq!(packet.neffs(), ["decode.neff"].into());
+        let json = serde_json::to_vec(&plan).unwrap();
+        let read = PackedWeights::parse(&json).unwrap();
+        assert_eq!(read, plan);
+        read.rebuild(&checkpoint, &at("load")).unwrap();
+        for name in plan.files.keys() {
+            let of = |dir: &str| std::fs::read(root.join(dir).join(name)).unwrap();
+            assert!(of("build") == of("load"), "{name}");
+        }
+
+        let down = checkpoint.0.get_mut("layers.0.experts.down_proj").unwrap();
+        down.2[5] ^= 0x10;
+        let e = read.rebuild(&checkpoint, &at("other")).unwrap_err();
+        assert!(e.starts_with("1 of 38 packed files differ"), "{e}");
+        assert!(e.contains("experts_out_0.s1.bin"), "{e}");
+        let mut newer: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        newer["version"] = 2.into();
+        let e = PackedWeights::parse(newer.to_string().as_bytes()).unwrap_err();
+        assert!(e.contains("version 2"), "{e}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
