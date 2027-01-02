@@ -125,6 +125,20 @@ single-request row:
   at temperature 0.5 follow the squared frequencies of 2,400 at 1.0, `top_k` 1 equals temperature 0, `top_k` and `top_p` are
   never crossed, and a seeded request repeats. The head costs 0.07 to 0.09 ms per step. Nothing is reused between requests.
 
+### Conversations, before prefix reuse
+
+`scripts/bench/agentic_turns.py --open-loop`: made-up conversations that arrive at random, 4 shared system prompts of about 4,000
+tokens, 6 turns on average, about 40 tokens out, temperature 0. One chip, `f2` decode, FP8 prefill. Good: first token within
+600 ms and at most 70 ms per token.
+
+| New conversations per second | Requests per second | First token ms, p50 / p99 | Per token ms, p50 / p99 | Good | Prompt tokens reused |
+|---|---|---|---|---|---|
+| 0.08 | 0.34 | 537 / 1,789 | 3.9 / 28 | 66% | 0 |
+| 0.15 | 0.54 | 581 / 1,438 | 3.8 / 32 | 51% | 0 |
+| 0.25 | 0.92 | 688 / 2,701 | 3.9 / 64 | 39% | 0 |
+
+32, 51 and 87 requests were measured, so the p99 is close to the worst one. Not run on the H100 yet.
+
 ### How full plowrt keeps the chip
 
 12 streams decode while 6 prompts of 5,950 tokens arrive, same server, `PLOW_TICK_LOG=1`:
