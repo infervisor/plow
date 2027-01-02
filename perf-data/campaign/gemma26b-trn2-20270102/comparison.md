@@ -160,9 +160,10 @@ run follows the one before, a few seconds in all:
 | 16,384 reach, a prompt of 15,872 tokens, first version | 141.3 | 93.9 |
 | the same with the new norms and the new plan | 141.2 | 85.6 |
 | both reaches from plowc's own plan, 4,096 and 16,384 | | 73.8 and 82.1 |
-| with two steps in the global layers and the MLP's last product beside an exchange | 132.5 and 141.4 | **72.2** and **82.6** |
+| with two steps in the global layers and the MLP's last product beside an exchange | 132.5 and 141.4 | 72.2 and 82.6 |
+| a core runs whole experts, in the lab; 71.9 and 82.7 without in the same job | | **60.4** and **70.5** |
 
-- The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.60 at 4,096 reach. With four runs of 512 it is 0.33.
+- The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.72 at 4,096 reach. With four runs of 512 it is 0.33.
 - Attention is exact at far positions: layers 10, 11 and 29 over all 15,872 rows of a real prompt, results and caches byte-equal to
   runs of 512 rows. A 4K build as a control differs from block 36 on. What follows attention rounds differently, by 0.6 to 0.8%.
 - That rounding can change a token. On this prompt FP32 gives one token 97%; the wide run has another first in the three orders of the
@@ -182,6 +183,19 @@ run follows the one before, a few seconds in all:
 - **No loss against 512-row runs.** 63,583 rows of 70 prompts up to about 3,500 tokens, next-token distribution against FP32, paired:
   a second order of today's form differs by 0.000 (-0.013 to 0.013) in KL and 0.19 points in top-1, the wide form by -0.004 and -0.015
   in two orders, and +0.28 and +0.45 points. So the KL in the table above is the scatter of 1,175 positions.
+- **Whole experts** (`runtime/aws/whole_experts.py`): a core runs all hidden features of an expert and not a quarter, so a row's outputs
+  are scaled, stored and added once. 28 passes a core, second copies of 48 experts a layer. Layers 10 to 12: 7,959 to 6,789 us, from
+  FP32 1.707% and 1.700%. plowc does not pack it yet.
+
+  | against the form without, 63,583 paired rows | limit | order 1 | order 2 |
+  |---|---|---|---|
+  | KL | +0.03 | +0.011 (-0.007 to 0.030) | -0.002 (-0.023 to 0.018) |
+  | top-1, points | -0.5 | -0.14 (-0.47 to 0.18) | -0.25 (-0.60 to 0.10) |
+
+  Within the limits set before, though the loss on the next token is up by 0.02 in both orders, which is probably real. The gate passes
+  in three orders: KL 0.164, 0.195 and 0.212, top-1 where decisive 96.6, 96.5 and 95.9%.
+- A run with too many pieces for a core leaves choices out and is repeated in runs of 512 rows. On texts that did not shape the
+  assignment: 1.5% of the runs with one text, 0.44% with two, none of 900 with four; code alone 3.7, 2.3 and 1.0%, mostly in layer 13.
 - **Rejected: dense products at the double rate.** Their rows are then rounded to FP8 too. It saves time and costs accuracy. Limit set
   before the runs, for the 63,583 paired rows against today's wide form: top-1 down by 0.5 points at most, KL up by 0.03 at most.
 
