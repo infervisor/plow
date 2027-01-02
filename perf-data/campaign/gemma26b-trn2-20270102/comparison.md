@@ -107,6 +107,24 @@ single-request row:
 - Requests with a temperature above zero, or with none where the checkpoint's default is above zero, get a 400: the packet has
   no sampling yet. Nothing is reused between requests.
 
+### How full plowrt keeps the chip
+
+12 streams decode while 6 prompts of 5,950 tokens arrive, same server, `PLOW_TICK_LOG=1`:
+
+| | no prompts arriving | prompts arriving |
+|---|---|---|
+| Ticks, with a prefill run | 97, 0 | 77, 72 |
+| One tick, median ms | 20.4 | 64.4 |
+| Between ticks, median ms | 0.35 | 0.37 |
+| Between tokens ms, p50 / p90 / p95 | 20.8 / 22.0 / 22.5 | 64.7 / 69.8 / 113 |
+
+- 72 prefill runs of 44.8 ms and 77 decode steps of 20.2 ms are 4.78 s of chip work, and the phase took 4.78 s: the next run is
+  always queued before the last one ends. The host queues a prefill run in 2 to 3 ms while the chip works.
+- The p95 is not idle time. When a run ends a prompt the host waits for it (109 ms in one call) before it sends out the decode
+  step that finished earlier. The following tick is short by the same amount.
+- What is left to gain is less work, not less waiting: decode rows that ride in the prefill run instead of their own 20 ms step,
+  prompts that reuse a cached prefix, and speculative decoding. The H100 recipe has all three.
+
 ## Whole model on one chip
 
 All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script
