@@ -101,6 +101,9 @@ struct Loaded {
     running: Vec<Vec<(u64, Queued)>>,
     /// The copy the next run takes.
     turn: usize,
+    /// Of a prefill: the milliseconds of a run at the load. Its runs take `slower` times that, as a slow mean.
+    ms: f32,
+    slower: f32,
     inputs: Vec<HostInput>,
     /// The tensors that take a prefill's tokens, and which of its tiles see each other.
     tokens: Vec<usize>,
@@ -130,6 +133,8 @@ struct Run {
 struct Launch {
     program: usize,
     copy: usize,
+    /// How many of the program's stages it has, without the one that samples in a prefill.
+    layers: usize,
     number: u64,
 }
 
@@ -143,7 +148,15 @@ struct NeuronPrograms {
     initial: HashMap<usize, Mmap>,
     programs: Vec<Loaded>,
     launches: u64,
+    /// When this launch started, if the host saw the one before it end.
+    start: Option<(u64, Instant)>,
 }
+
+/// So many parts of runs are in the mean of how long a prefill takes. At full load a chip reaches its power
+/// limit within a minute, and its products then take up to 1.6 times as long.
+const PARTS: f32 = 64.0;
+/// The other widths follow, so that one which was too slow to run gets its turn once the chip is cool again.
+const PARTS_OF_OTHERS: f32 = 8.0 * PARTS;
 
 /// The cores the packet in `dir` runs on, for a server.
 pub fn packet_cores(dir: &Path) -> Result<u32> {
@@ -310,6 +323,8 @@ impl NeuronPrograms {
                 running: bound.iter().map(|_| Vec::new()).collect(),
                 bound,
                 turn: 0,
+                ms: 0.0,
+                slower: 1.0,
                 inputs,
                 tokens: uses(|k| matches!(k, Kind::Tokens)),
                 pairs: uses(|k| matches!(k, Kind::TilePairs { .. })),
@@ -327,6 +342,7 @@ impl NeuronPrograms {
             initial,
             programs,
             launches: 0,
+            start: None,
         };
         set.warm_up()?;
         Ok(set)
@@ -355,6 +371,24 @@ impl NeuronPrograms {
                     return device("a program computed NaN before there was a prompt");
                 }
             }
+        }
+        for program in 0..self.programs.len() {
+            let Loaded {
+                role, rows, slots, ..
+            } = self.programs[program];
+            if !matches!(role, Role::Prefill { .. }) {
+                continue;
+            }
+            let rows = warm_rows(rows, slots);
+            let mut least = f32::INFINITY;
+            for _ in 0..3 {
+                let mut run = self.begin(program, &rows, &[], &vec![Draw::GREEDY; rows.len()])?;
+                let start = Instant::now();
+                let run = self.go_on(&mut run, usize::MAX)?;
+                self.finish(run)?;
+                least = least.min(start.elapsed().as_secs_f32() * 1e3);
+            }
+            self.programs[program].ms = least;
         }
         self.clear_state()
     }
@@ -425,7 +459,8 @@ impl NeuronPrograms {
         self.launches += 1;
         let (number, p) = (self.launches, &mut self.programs[run.program]);
         let to = run.next.saturating_add(stages);
-        let to = match to < p.stages.len() - 1 {
+        let last = p.stages.len() - 1;
+        let to = match to < last {
             true => to,
             false => run.stages,
         };
@@ -435,10 +470,12 @@ impl NeuronPrograms {
                 p.running[run.copy].push((number, program.submit(io)?));
             }
         }
+        let layers = to.min(last) - run.next;
         run.next = to;
         Ok(Launch {
             program: run.program,
             copy: run.copy,
+            layers,
             number,
         })
     }
@@ -452,10 +489,31 @@ impl NeuronPrograms {
 
     /// Whoever took its copy since has waited for it.
     fn finish(&mut self, run: Launch) -> Result<()> {
-        wait(
-            &mut self.programs[run.program].running[run.copy],
-            run.number,
-        )
+        let p = &mut self.programs[run.program];
+        let queued = &mut p.running[run.copy];
+        let Some((_, last)) = queued.iter().rfind(|q| q.0 <= run.number) else {
+            return Ok(());
+        };
+        let runs = !last.is_done()?;
+        wait(queued, run.number)?;
+        let end = runs.then(Instant::now);
+        // If the next one waits behind it, that starts now.
+        let next = end.filter(|_| self.launches > run.number);
+        let start = std::mem::replace(&mut self.start, next.map(|at| (run.number + 1, at)));
+        if let (Some(end), Some((number, start))) = (end, start) {
+            if number == run.number && p.ms > 0.0 {
+                let whole = (p.stages.len() - 1) as f32 / run.layers as f32;
+                let slower = (end - start).as_secs_f32() * 1e3 * whole / p.ms;
+                for (i, p) in self.programs.iter_mut().enumerate() {
+                    let parts = match i == run.program {
+                        true => PARTS,
+                        false => PARTS_OF_OTHERS,
+                    };
+                    p.slower += (slower - p.slower) / parts;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What `run` sampled, once it is done: see [`ids_of`].
@@ -813,11 +871,15 @@ fn narrowest(prefills: &[Prefill], tiles: usize) -> Option<Prefill> {
     prefills.iter().find(holds).or(prefills.last()).copied()
 }
 
-/// The widest of `prefills`, which are ascending, that `tiles` fill by more than a half, or the narrowest.
-fn worth(prefills: &[Prefill], tiles: u32) -> Option<Prefill> {
-    let filled = |p: &&Prefill| tiles > p.tiles / 2;
-    let widest = prefills.iter().rfind(filled);
-    widest.or(prefills.first()).copied()
+/// Of each number of blocks, the cheapest way to get them in: its milliseconds, and its widest run.
+/// `forms`: the tiles and milliseconds of each.
+fn cheapest(forms: impl Iterator<Item = (u32, f32)> + Clone, ways: &mut [(f32, u32)]) {
+    for blocks in 1..ways.len() {
+        let way =
+            |(tiles, ms): (u32, f32)| (ms + ways[blocks.saturating_sub(tiles as usize)].0, tiles);
+        let less = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1));
+        ways[blocks] = forms.clone().map(way).min_by(less).unwrap_or_default();
+    }
 }
 
 /// How many of the oldest runs to read before `program` uses `copy` of its tensors again. Programs count
@@ -974,6 +1036,8 @@ pub struct NeuronEngine {
     caches: Caches,
     /// Ascending tiles, all of the same block.
     prefills: Vec<Prefill>,
+    /// By the number of blocks that wait: [`cheapest`].
+    ways: Vec<(f32, u32)>,
     store: Option<Store>,
     /// The place of the store that holds a slot without a prompt, to clean others with.
     empty: Option<u32>,
@@ -1090,9 +1154,11 @@ impl NeuronEngine {
             }
             _ => return device("the packet's save, load and prefill do not go together"),
         };
+        let most = prefills.last().map_or(0, |p| p.tiles as usize);
         let mut engine = NeuronEngine {
             rungs,
             caches,
+            ways: vec![(0.0, 0); most + 1],
             prefills,
             store,
             empty: None,
@@ -1115,6 +1181,11 @@ impl NeuronEngine {
             set,
         };
         engine.keep_empty()?;
+        engine.weigh();
+        for p in &engine.prefills {
+            let ms = engine.set.programs[p.program].ms;
+            tracing::info!(blocks = p.tiles, ms, "a prefill run takes");
+        }
         tracing::info!(packet = %dir.display(), core = first, context = engine.context(), slots, "trainium engine ready");
         Ok(engine)
     }
@@ -1125,6 +1196,15 @@ impl NeuronEngine {
             0 => usize::MAX,
             n => n as usize,
         };
+    }
+
+    /// What a run of each width is worth now.
+    fn weigh(&mut self) {
+        let ms = |p: &Prefill| {
+            let of = &self.set.programs[p.program];
+            (p.tiles, of.ms * of.slower)
+        };
+        cheapest(self.prefills.iter().map(ms), &mut self.ways);
     }
 
     fn keep_empty(&mut self) -> Result<()> {
@@ -1405,6 +1485,7 @@ impl NeuronEngine {
         }
         let (tiles, parts) = (rows, [None; 2]);
         let part = UnderWay { run, tiles, parts };
+        self.weigh();
         if widest {
             self.under_way = self.queue_part(part, self.stages)?;
         } else {
@@ -1788,7 +1869,8 @@ impl SlotEngine for NeuronEngine {
         self.prefills.last().map(|p| p.tiles * p.block)
     }
     fn run_blocks(&self, waiting: u32) -> u32 {
-        worth(&self.prefills, waiting).map_or(0, |p| p.tiles)
+        let most = self.ways.len() - 1;
+        self.ways[most.min(waiting as usize)].1
     }
     fn has_room(&self) -> bool {
         self.prefills.last().is_some_and(|p| p.never_drops)
@@ -2129,12 +2211,21 @@ mod tests {
         };
         let text = serde_json::to_vec(&packet).unwrap();
         std::fs::write(dir.join("packet.json"), text).unwrap();
-        let engine = NeuronEngine::load(&fake::open(mock_run), 0, &dir).unwrap();
+        let mut engine = NeuronEngine::load(&fake::open(mock_run), 0, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+        for p in &engine.prefills {
+            engine.set.programs[p.program].ms = mock_ms(p.tiles);
+        }
+        engine.weigh();
+        fake::RAN.lock().clear();
         engine
     }
 
     const SLOTS: u32 = 8;
+
+    fn mock_ms(tiles: u32) -> f32 {
+        15.0 + 4.0 * tiles as f32
+    }
 
     /// A prefill of so many tiles takes them in groups of four, and says that it never drops rows. Its layers
     /// are in so many stages, the others' in one.
@@ -2264,13 +2355,7 @@ mod tests {
         assert_eq!(engine.first_tokens().unwrap(), [(0, First::Token(1021))]);
         let ran = std::mem::take(&mut *fake::RAN.lock());
         let narrow = ["layers2", "head2"];
-        let want = [
-            &["save"],
-            &narrow[..],
-            &narrow,
-            &["load", "layers4", "head4"],
-        ]
-        .concat();
+        let want = [&narrow[..], &narrow, &["load", "layers4", "head4"]].concat();
         assert_eq!(ran, want);
     }
 
@@ -2351,16 +2436,58 @@ mod tests {
     }
 
     #[test]
-    fn a_run_is_wide_if_more_than_half_of_it_is_used() {
-        let widths = |of: &[u32], most| -> Vec<u32> {
-            let all = prefills(of);
-            (1..=most).map(|n| worth(&all, n).unwrap().tiles).collect()
+    fn a_run_is_as_wide_as_its_time_allows() {
+        let first = |forms: &[(u32, f32)], most: usize| -> Vec<u32> {
+            let mut ways = vec![(0.0, 0); most + 1];
+            cheapest(forms.iter().copied(), &mut ways);
+            ways[1..].iter().map(|w| w.1).collect()
         };
-        assert_eq!(widths(&[2, 4], 6), [2, 2, 4, 4, 4, 4]);
-        assert_eq!(widths(&[2, 4, 16], 9), [2, 2, 4, 4, 4, 4, 4, 4, 16]);
-        assert_eq!(widths(&[2, 4, 8, 16], 9), [2, 2, 4, 4, 8, 8, 8, 8, 16]);
-        assert_eq!(widths(&[4], 5), [4; 5]);
-        assert!(worth(&[], 1).is_none());
+        assert_eq!(first(&[(2, 24.0), (4, 33.0)], 4), [2, 2, 4, 4]);
+        // Ten blocks take 90 ms in three narrow runs, and eleven 99.
+        let narrow = [2, 2, 4, 4, 4, 4, 4, 4, 4, 4];
+        let (two, four) = ((2, 24.0), (4, 33.0));
+        assert_eq!(
+            first(&[two, four, (16, 95.0)], 16),
+            [&narrow[..], &[16; 6]].concat()
+        );
+        // At the power limit, with more products in the wide one.
+        let hot = first(&[(2, 28.0), (4, 42.0), (16, 144.0)], 16);
+        assert_eq!(hot, [&narrow[..], &[4, 4, 16, 16, 16, 16]].concat());
+        // Of two ways that take as long, the one with the wider run first.
+        assert_eq!(first(&[(2, 20.0), (4, 40.0)], 4), [2, 2, 4, 4]);
+        assert_eq!(first(&[], 2), [0, 0]);
+    }
+
+    #[test]
+    fn the_time_of_a_run_is_a_mean_of_what_the_host_saw() {
+        let _alone = fake::ALONE.lock();
+        let mut engine = mock_engine(&[2, 4]);
+        let [other, program] = [0, 1].map(|i| engine.prefills[i].program);
+        // The mock takes no time.
+        let slower = |e: &NeuronEngine, program: usize| e.set.programs[program].slower;
+        let launch = |engine: &mut NeuronEngine, slot| {
+            queue_prompt(engine, slot, 3, 10);
+            *engine.pending.last().unwrap()
+        };
+        let see = |engine: &mut NeuronEngine, run, runs: bool| {
+            *fake::BUSY.lock() = u32::from(runs);
+            engine.set.finish(run).unwrap();
+            slower(engine, program)
+        };
+        let (a, b) = (launch(&mut engine, 0), launch(&mut engine, 1));
+        assert_eq!((a.program, a.layers), (program, 1));
+        assert_eq!(see(&mut engine, a, true), 1.0, "nobody knows when it began");
+        let mean = see(&mut engine, b, true);
+        let less = [1.0 - mean, 1.0 - slower(&engine, other)];
+        let want = [1.0 / PARTS, 1.0 / PARTS_OF_OTHERS];
+        let near = |(a, b): (f32, f32)| (0.9 * b..1.1 * b).contains(&a);
+        assert!(less.into_iter().zip(want).all(near), "{less:?}");
+        // Nothing waited behind the last one, so the next began when it was queued.
+        let (c, d) = (launch(&mut engine, 2), launch(&mut engine, 3));
+        assert_eq!(see(&mut engine, c, true), mean);
+        // It was over before the host looked.
+        assert_eq!(see(&mut engine, d, false), mean);
+        assert_eq!(see(&mut engine, d, true), mean);
     }
 
     #[test]
@@ -2377,7 +2504,8 @@ mod tests {
         engine.prefill_packed(&members).unwrap();
         let wide = &engine.set.programs[engine.prefills[1].program];
         let mut bytes = vec![0; 128 * 16 * 4 * 4];
-        let pairs = &engine.set.memory[wide.pairs[0]][0];
+        let copy = engine.pending[0].copy;
+        let pairs = &engine.set.memory[wide.pairs[0]][copy];
         pairs.read(0, &mut bytes).unwrap();
         let table = words(&bytes);
         assert_eq!(table[..64], table[127 * 64..]);
@@ -2614,6 +2742,7 @@ mod tests {
                 run: Launch {
                     program,
                     copy,
+                    layers: 1,
                     number,
                 },
                 tiles: Vec::new(),
@@ -2643,6 +2772,7 @@ mod tests {
         let decode = Launch {
             program: 0,
             copy: 0,
+            layers: 1,
             number: 0,
         };
         // After step 6, slot 1 got a new prompt and slot 2 a token from the host; slot 3 is parked.
@@ -2716,6 +2846,7 @@ mod tests {
         let run = |number| Launch {
             program: 0,
             copy: 0,
+            layers: 1,
             number,
         };
         // A prompt's truncate and first prefill, a step that took them over, and its last prefill behind it.

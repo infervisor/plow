@@ -855,6 +855,9 @@ pub(crate) mod fake {
     /// What happens to a core when it meets the others.
     pub static MEETS: Mutex<fn(i32) -> i32> = Mutex::new(|_| 0);
 
+    /// A launch is not done the next times somebody asks.
+    pub static BUSY: Mutex<u32> = Mutex::new(0);
+
     struct Memory {
         data: *mut u8,
         bytes: usize,
@@ -960,7 +963,9 @@ pub(crate) mod fake {
         0
     }
     unsafe extern "C" fn completed(_: u64, done: *mut bool) -> i32 {
-        *done = true;
+        let mut asked = BUSY.lock();
+        *done = *asked == 0;
+        *asked = asked.saturating_sub(1);
         0
     }
     unsafe extern "C" fn new_set(to: *mut *mut c_void) -> i32 {

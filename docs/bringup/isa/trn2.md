@@ -537,8 +537,9 @@ longest one it begins with.
   compares the bytes of prompts that go on from a copy and of one that was never copied.
 
 **Runs of the prefill.** A run takes up to 4 blocks of 128 positions, of one prompt or several. A packet may have
-prefills of other widths, and plowrt takes the widest that what waits fills by more than a half. All write the same
-caches, so a prompt may go from one to the other.
+prefills of other widths, and plowrt picks the cheapest way to get in what waits, by the time a run of each took of late:
+a chip at its power limit takes longer than a cool one. All write the same caches, so a prompt may go from one to the
+other.
 
 - Each core has a fixed number of places for (expert, 64 rows). What finds none is left out and counted for its block, and
   the block is wrong. The prompt then starts over with such a block in a run of its own, on the widest prefill: only
