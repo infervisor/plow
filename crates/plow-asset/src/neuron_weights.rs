@@ -3,27 +3,47 @@
 
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
 
 use hwspec::aws::isa::PARTITIONS;
-use plow_asset::step_plan::{Columns, LayerExperts, ModelShape, Tiles};
 
-use super::{Chip, CHUNK};
-use crate::checkpoint::TensorReader;
+use crate::step_plan::{Columns, LayerExperts, ModelShape, Tiles};
+
+/// Ids of a vocabulary chunk: one PSUM bank.
+pub const CHUNK: u32 = 512;
 
 /// Layers in one tensor of experts: a DMA offset into it stays below 2^31 elements.
-pub(super) const EXPERT_LAYERS: u32 = 10;
+pub const EXPERT_LAYERS: u32 = 10;
 
-pub(super) fn experts_of(chip: &Chip, layer: u32) -> LayerExperts {
+pub fn experts_of(shape: &ModelShape, layer: u32) -> LayerExperts {
     LayerExperts {
         tensor: layer / EXPERT_LAYERS,
-        at: layer % EXPERT_LAYERS * chip.shape.experts,
-        of_model: layer * chip.shape.experts,
+        at: layer % EXPERT_LAYERS * shape.experts,
+        of_model: layer * shape.experts,
     }
 }
 
+/// The checkpoint, by tensor name.
+pub trait Tensors: Sync {
+    fn shape(&self, name: &str) -> Packed<&[u64]>;
+    /// The dtype, as safetensors spells it, and the bytes in `range`, or all.
+    fn read(&self, name: &str, range: Option<Range<usize>>) -> Packed<(&str, Vec<u8>)>;
+}
+
+/// The chip and the model that the files are cut for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    /// Of the language model's tensor names.
+    pub prefix: String,
+    pub layers: u32,
+    pub cores: u32,
+    pub stacks: u32,
+    pub shape: ModelShape,
+}
+
 /// Per core, the `(first, count)` runs of features it holds. Each run fills whole tiles of 128.
-pub(super) type Split = Vec<Vec<(u32, u32)>>;
+pub type Split = Vec<Vec<(u32, u32)>>;
 
 enum Fill {
     /// One value per partition and feature of `split`, times `times`.
@@ -51,11 +71,11 @@ struct Block {
 
 /// The `constants` and `dense` tensors under construction.
 #[derive(Default)]
-pub(super) struct Packing {
+pub struct Packing {
     constants: Vec<Constant>,
     blocks: Vec<Block>,
-    pub(super) columns: u32,
-    pub(super) tiles: u32,
+    pub columns: u32,
+    pub tiles: u32,
 }
 
 /// Features of the whole matrix.
@@ -90,7 +110,7 @@ impl Packing {
         at
     }
 
-    pub(super) fn features(&mut self, tensor: &str, split: &Split, times: f32) -> Columns {
+    pub fn features(&mut self, tensor: &str, split: &Split, times: f32) -> Columns {
         let fill = Fill::Features {
             split: split.clone(),
             times,
@@ -98,20 +118,20 @@ impl Packing {
         self.constant(tensor.into(), tiles_of(&split[0]), fill)
     }
 
-    pub(super) fn repeated(&mut self, tensor: &str, values: u32) -> Columns {
+    pub fn repeated(&mut self, tensor: &str, values: u32) -> Columns {
         self.constant(tensor.into(), values, Fill::Repeated)
     }
 
-    pub(super) fn uniform(&mut self, tensor: &str) -> Columns {
+    pub fn uniform(&mut self, tensor: &str) -> Columns {
         self.constant(tensor.into(), 1, Fill::Uniform)
     }
 
-    pub(super) fn over_square(&mut self, tensor: &str, times: f64) -> Columns {
+    pub fn over_square(&mut self, tensor: &str, times: f64) -> Columns {
         self.constant(tensor.into(), 1, Fill::OverSquare(times))
     }
 
     /// The output scales of FP8 matrices, in order. Halving the codes doubles them (see [`halved`]).
-    pub(super) fn scales(&mut self, modules: &[(String, Split)]) -> Columns {
+    pub fn scales(&mut self, modules: &[(String, Split)]) -> Columns {
         let at = self.columns;
         for (module, outputs) in modules {
             self.features(&format!("{module}.weight_scale"), outputs, 2.0);
@@ -123,7 +143,7 @@ impl Packing {
     }
 
     /// The FP8 tiles of matrices that read the same inputs, in order.
-    pub(super) fn tiles(&mut self, modules: &[(String, Split)], inputs: &Split) -> Tiles {
+    pub fn tiles(&mut self, modules: &[(String, Split)], inputs: &Split) -> Tiles {
         let first = self.tiles;
         let n = tiles_of(&inputs[0]);
         for (module, outputs) in modules {
@@ -150,7 +170,7 @@ impl Packing {
 
 /// trn2's `float8_e4m3` code of half a checkpoint `float8_e4m3fn` value. The two share their exponent
 /// bias, but e4m3 keeps the top exponent for infinities, so values above 240 exist only after halving.
-pub(super) fn halved() -> [u8; 256] {
+pub fn halved() -> [u8; 256] {
     let mut map = [0; 256];
     for code in 0..=255u8 {
         let (sign, exponent, mantissa) = (code & 0x80, code >> 3 & 15, code & 7);
@@ -171,19 +191,68 @@ pub(super) fn halved() -> [u8; 256] {
     map
 }
 
-pub(super) struct Packer<'a> {
-    pub(super) checkpoint: &'a TensorReader,
-    pub(super) chip: &'a Chip,
-    pub(super) prefix: &'a str,
-    pub(super) layers: u32,
-    pub(super) halved: [u8; 256],
+pub struct Packer<'a> {
+    pub checkpoint: &'a dyn Tensors,
+    pub layout: &'a Layout,
+    pub halved: [u8; 256],
 }
 
 type Packed<T> = Result<T, String>;
 
 impl Packer<'_> {
+    /// Every file of `pack` and of the layout that `files` expects.
+    pub fn write(&self, pack: &Packing, files: &Files) -> Packed<()> {
+        let raw = |name: String, bytes: &[u8]| files.put(&name, |out| write(out, bytes));
+        for (c, t) in self.constants(pack)?.iter().enumerate() {
+            raw(format!("constants.c{c}.bin"), &le_bytes(t))?;
+        }
+        for (c, t) in self.dense(pack)?.iter().enumerate() {
+            raw(format!("dense.c{c}.bin"), t)?;
+        }
+        files.put("router.bin", |out| self.router(out))?;
+        files.put("embedding.bin", |out| self.embedding(out))?;
+        let layers = self.layout.layers;
+        std::thread::scope(|s| {
+            let mut jobs = vec![];
+            for c in 0..self.layout.cores {
+                jobs.push(
+                    s.spawn(move || files.put(&format!("head.c{c}.bin"), |out| self.head(c, out))),
+                );
+            }
+            for q in 0..self.layout.stacks {
+                for (name, by_expert) in [("expert_scale", false), ("scale_by_expert", true)] {
+                    let name = format!("{name}.s{q}.bin");
+                    if files.expect.contains_key(&name) {
+                        jobs.push(s.spawn(move || {
+                            files.put(&name, |out| self.expert_scale(q, by_expert, out))
+                        }));
+                    }
+                }
+                if files.expect.contains_key(&format!("expert_table.s{q}.bin")) {
+                    jobs.push(s.spawn(move || {
+                        let name = format!("expert_table.s{q}.bin");
+                        files.put(&name, |out| self.expert_table(q, out))
+                    }));
+                }
+                for g in 0..layers.div_ceil(EXPERT_LAYERS) {
+                    jobs.push(s.spawn(move || {
+                        let first = g * EXPERT_LAYERS;
+                        let of = first..layers.min(first + EXPERT_LAYERS);
+                        let names = ["in", "out"].map(|d| format!("experts_{d}_{g}.s{q}.bin"));
+                        files.put_all(&[&names[0], &names[1]], |out| {
+                            let (into, back) = out.split_at_mut(1);
+                            self.experts(q, of, &mut into[0], &mut back[0])
+                        })
+                    }));
+                }
+            }
+            jobs.into_iter()
+                .try_for_each(|j| j.join().map_err(|_| "a packing thread panicked")?)
+        })
+    }
+
     fn float(&self, name: &str) -> Packed<Vec<f32>> {
-        let (dtype, bytes) = self.checkpoint.read(name)?;
+        let (dtype, bytes) = self.checkpoint.read(name, None)?;
         match dtype {
             "F32" => Ok(bytes
                 .chunks_exact(4)
@@ -199,7 +268,7 @@ impl Packer<'_> {
 
     fn bytes(&self, name: &str, dtype: &str, shape: &[usize]) -> Packed<Vec<u8>> {
         self.of_shape(name, shape)?;
-        let (got, data) = self.checkpoint.read(name)?;
+        let (got, data) = self.checkpoint.read(name, None)?;
         if got != dtype {
             return Err(format!("{name}: {got}, not {dtype}"));
         }
@@ -216,9 +285,9 @@ impl Packer<'_> {
     }
 
     /// `constants [128, columns]` of every core.
-    pub(super) fn constants(&self, pack: &Packing) -> Packed<Vec<Vec<f32>>> {
+    pub fn constants(&self, pack: &Packing) -> Packed<Vec<Vec<f32>>> {
         let wide = pack.columns as usize;
-        let mut out = vec![vec![0f32; PARTITIONS as usize * wide]; self.chip.cores as usize];
+        let mut out = vec![vec![0f32; PARTITIONS as usize * wide]; self.layout.cores as usize];
         for c in &pack.constants {
             let values = self.float(&c.tensor)?;
             let value = |i: u32| {
@@ -265,10 +334,10 @@ impl Packer<'_> {
     }
 
     /// `dense [128, tiles x 128]` of every core.
-    pub(super) fn dense(&self, pack: &Packing) -> Packed<Vec<Vec<u8>>> {
+    pub fn dense(&self, pack: &Packing) -> Packed<Vec<Vec<u8>>> {
         let tile = PARTITIONS as usize;
         let wide = pack.tiles as usize * tile;
-        let mut out = vec![vec![0u8; tile * wide]; self.chip.cores as usize];
+        let mut out = vec![vec![0u8; tile * wide]; self.layout.cores as usize];
         for b in &pack.blocks {
             let (rows, cols) = (extent(&b.outputs), extent(&b.inputs));
             let codes = self.bytes(&b.weight, "F8_E4M3", &[rows as usize, cols as usize])?;
@@ -293,14 +362,14 @@ impl Packer<'_> {
     }
 
     fn layer(&self, l: u32, name: &str) -> String {
-        format!("{}layers.{l}.{name}", self.prefix)
+        format!("{}layers.{l}.{name}", self.layout.prefix)
     }
 
     /// `[layers, 128, hidden tiles, experts]` BF16: the router matrix, hidden features on partitions.
-    pub(super) fn router(&self, out: &mut dyn Write) -> Packed<()> {
-        let s = &self.chip.shape;
+    pub fn router(&self, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.layout.shape;
         let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
-        for l in 0..self.layers {
+        for l in 0..self.layout.layers {
             let name = self.layer(l, "router.proj.weight");
             let w = self.bytes(&name, "BF16", &[e, k * p])?;
             let mut packed = Vec::with_capacity(w.len());
@@ -318,17 +387,17 @@ impl Packer<'_> {
     }
 
     /// `[chunks, 128, hidden tiles, 512]` BF16: a core's share of the tied head.
-    pub(super) fn head(&self, core: u32, out: &mut dyn Write) -> Packed<()> {
-        let s = &self.chip.shape;
+    pub fn head(&self, core: u32, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.layout.shape;
         let (k, p, ids) = (s.hidden as usize, PARTITIONS as usize, CHUNK as usize);
         let row = k * p * 2;
-        let name = format!("{}embed_tokens.weight", self.prefix);
+        let name = format!("{}embed_tokens.weight", self.layout.prefix);
         self.of_shape(&name, &self.vocabulary())?;
         for c in 0..s.vocab_chunks {
             let first = ((core * s.vocab_chunks + c) as usize) * ids * row;
             let (dtype, w) = self
                 .checkpoint
-                .read_range(&name, first..first + ids * row)?;
+                .read(&name, Some(first..first + ids * row))?;
             if dtype != "BF16" {
                 return Err(format!("{name}: {dtype}"));
             }
@@ -349,17 +418,17 @@ impl Packer<'_> {
     /// Share `stack` of the experts of `layers`: `experts_in [layers x experts, 128, 2 x tiles x w]`
     /// holds gate then up, input features on partitions and output features packed `w` wide;
     /// `experts_out [layers x experts, w, tiles x 128]` holds down, hidden features on partitions.
-    pub(super) fn experts(
+    pub fn experts(
         &self,
         stack: u32,
-        layers: std::ops::Range<u32>,
+        layers: Range<u32>,
         into: &mut dyn Write,
         back: &mut dyn Write,
     ) -> Packed<()> {
-        let s = &self.chip.shape;
+        let s = &self.layout.shape;
         let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
         let (w, h) = (s.expert_hidden as usize, k * p);
-        let inner = w * self.chip.stacks() as usize;
+        let inner = w * self.layout.stacks as usize;
         let first = stack as usize * w;
         for l in layers {
             let gate_up = self.layer(l, "experts.gate_up_proj");
@@ -390,17 +459,12 @@ impl Packer<'_> {
     /// `expert_scale [layers, 128, experts x (4 + tiles)]`: gate, up (two tiles each), then down.
     /// `by_expert`, for the listed experts: `[layers, experts, (4 + tiles) x 128]`. There the second tile of
     /// gate and up repeats from the middle of the partitions on, where every second slot has it.
-    pub(super) fn expert_scale(
-        &self,
-        stack: u32,
-        by_expert: bool,
-        out: &mut dyn Write,
-    ) -> Packed<()> {
-        let s = &self.chip.shape;
+    pub fn expert_scale(&self, stack: u32, by_expert: bool, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.layout.shape;
         let (e, k, p) = (s.experts as usize, s.hidden as usize, PARTITIONS as usize);
         let (w, columns) = (s.expert_hidden as usize, 4 + k);
-        let (inner, first) = (w * self.chip.stacks() as usize, stack as usize * w);
-        for l in 0..self.layers {
+        let (inner, first) = (w * self.layout.stacks as usize, stack as usize * w);
+        for l in 0..self.layout.layers {
             let gate_up = self.float(&self.layer(l, "experts.gate_up_proj.weight_scale"))?;
             let down = self.float(&self.layer(l, "experts.down_proj.weight_scale"))?;
             if gate_up.len() != e * 2 * inner || down.len() != e * k * p {
@@ -441,18 +505,18 @@ impl Packer<'_> {
     /// the next whole tile on those of down, times what brings the expert's largest possible output to 230 in FP8,
     /// and before them one over that. Its hidden values come as FP8 of norm 16 per root of their number, so an output
     /// is at most that times the longest row of weights.
-    pub(super) fn expert_table(&self, stack: u32, out: &mut dyn Write) -> Packed<()> {
-        let s = &self.chip.shape;
+    pub fn expert_table(&self, stack: u32, out: &mut dyn Write) -> Packed<()> {
+        let s = &self.layout.shape;
         let (e, h, w) = (
             s.experts as usize,
             (s.hidden * PARTITIONS) as usize,
             s.expert_hidden as usize,
         );
-        let (inner, first) = (w * self.chip.stacks() as usize, stack as usize * w);
+        let (inner, first) = (w * self.layout.stacks as usize, stack as usize * w);
         let (wide, outputs) = (piece_columns(s) as usize, down_column(s) as usize);
         let value = self.halved.map(fp8);
         let norm = (16.0 * (w as f64).sqrt()) as f32;
-        for l in 0..self.layers {
+        for l in 0..self.layout.layers {
             let gate_up = self.float(&self.layer(l, "experts.gate_up_proj.weight_scale"))?;
             let scale = self.float(&self.layer(l, "experts.down_proj.weight_scale"))?;
             if gate_up.len() != e * 2 * inner || scale.len() != e * h {
@@ -489,15 +553,15 @@ impl Packer<'_> {
         Ok(())
     }
 
-    pub(super) fn embedding(&self, out: &mut dyn Write) -> Packed<()> {
-        let name = format!("{}embed_tokens.weight", self.prefix);
+    pub fn embedding(&self, out: &mut dyn Write) -> Packed<()> {
+        let name = format!("{}embed_tokens.weight", self.layout.prefix);
         write(out, &self.bytes(&name, "BF16", &self.vocabulary())?)
     }
 
     /// Shape of the embedding, which is the head too.
     fn vocabulary(&self) -> [usize; 2] {
-        let s = &self.chip.shape;
-        let ids = s.vocab_chunks * CHUNK * self.chip.cores;
+        let s = &self.layout.shape;
+        let ids = s.vocab_chunks * CHUNK * self.layout.cores;
         [ids as usize, (s.hidden * PARTITIONS) as usize]
     }
 }
@@ -511,7 +575,7 @@ fn down_column(s: &ModelShape) -> u32 {
     (2 * s.expert_hidden + 1).next_multiple_of(PARTITIONS)
 }
 
-pub(super) fn piece_columns(s: &ModelShape) -> u32 {
+pub fn piece_columns(s: &ModelShape) -> u32 {
     down_column(s) + s.hidden * PARTITIONS
 }
 
@@ -530,7 +594,7 @@ fn fp8(code: u8) -> f32 {
 }
 
 /// Nearest BF16, ties to even.
-pub(super) fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+pub fn bf16_bytes(values: &[f32]) -> Vec<u8> {
     let nearest = |v: &f32| {
         let bits = v.to_bits();
         let up = bits & 0x8000 != 0 && bits & 0x17fff != 0;
@@ -539,26 +603,22 @@ pub(super) fn bf16_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(nearest).collect()
 }
 
-pub(super) fn le_bytes(values: &[f32]) -> Vec<u8> {
+pub fn le_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// Files written whole: another process never sees a partial one.
-pub(super) struct Files<'a> {
-    pub(super) dir: &'a Path,
-    pub(super) expect: HashMap<String, u64>,
+pub struct Files<'a> {
+    pub dir: &'a Path,
+    pub expect: HashMap<String, u64>,
 }
 
 impl Files<'_> {
-    pub(super) fn put(
-        &self,
-        name: &str,
-        fill: impl FnOnce(&mut dyn Write) -> Packed<()>,
-    ) -> Packed<()> {
+    pub fn put(&self, name: &str, fill: impl FnOnce(&mut dyn Write) -> Packed<()>) -> Packed<()> {
         self.put_all(&[name], |out| fill(&mut out[0]))
     }
 
-    pub(super) fn put_all(
+    pub fn put_all(
         &self,
         names: &[&str],
         fill: impl FnOnce(&mut [BufWriter<std::fs::File>]) -> Packed<()>,

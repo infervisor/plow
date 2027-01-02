@@ -2,10 +2,10 @@
 //! decode steps read. Weights, norms and fused sites are the decode's.
 
 use plow_asset::neuron_packet::NAN_ID;
+use plow_asset::neuron_weights::{experts_of, EXPERT_LAYERS};
 use plow_asset::step_plan::{Cache, Columns, Op, Reader, StepOp, Tiles};
 
 use super::tiles::{Run, LANES};
-use super::weights::{experts_of, EXPERT_LAYERS};
 use super::{reader, Experts, Layer, NextLayer, Plan, ACT, BLOCK, TOP_K};
 use crate::config::Cfg;
 use crate::rewrite_lower::Lowering;
@@ -205,7 +205,7 @@ impl Plan<'_> {
         self.push(at, down, &[])?;
         self.push(at, scatter("branches.mlp", "branch_sums.mlp"), &[])?;
         let pieces = Op::ExpertPieces {
-            experts: experts_of(self.chip, l.index),
+            experts: experts_of(&self.chip.shape, l.index),
             passes,
             lanes,
             skip_empty: false,

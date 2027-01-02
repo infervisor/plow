@@ -771,6 +771,7 @@ pub mod hetero;
 pub mod hetero_channel;
 pub mod modular;
 pub mod neuron_packet;
+pub mod neuron_weights;
 pub mod tile_program;
 pub mod token_batch;
 pub mod weight_shards;

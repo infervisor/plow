@@ -11,11 +11,11 @@ mod packet;
 mod prefill;
 mod tables;
 mod tiles;
-mod weights;
 
 use hwspec::aws::isa::PARTITIONS;
 use hwspec::IsaLevel;
 use plow_asset::neuron_packet::NAN_ID;
+use plow_asset::neuron_weights::{self as weights, Packing, Split, CHUNK};
 use plow_asset::step_plan::{
     Cache, Columns, ModelShape, Op, Reader, Site, StepOp, StepPlan, Tiles, VERSION,
 };
@@ -28,15 +28,12 @@ use crate::RewriteSites;
 pub use packet::NeuronStep;
 use packet::Prefill;
 use tiles::Run;
-use weights::{Packing, Split};
 
 /// Four buffers of 144 tiles keep the Tensor Engine fed (docs/bringup/isa/trn2.md §4).
 const LOADS: u32 = 4;
 const LOAD_TILES: u32 = 144;
 /// Positions of a KV block.
 const BLOCK: u32 = PARTITIONS;
-/// Ids of a vocabulary chunk: one PSUM bank.
-const CHUNK: u32 = 512;
 /// The most ids a sampled row keeps.
 const TOP_K: u32 = 64;
 const ACT: &str = "gelu_tanh";
@@ -480,7 +477,7 @@ impl Plan<'_> {
             expert_scale: c.expert_scale,
         };
         self.push(at, route, &[])?;
-        let experts = weights::experts_of(self.chip, l.index);
+        let experts = weights::experts_of(&self.chip.shape, l.index);
         let (x, act, out) = (
             "experts_in".into(),
             ACT.into(),

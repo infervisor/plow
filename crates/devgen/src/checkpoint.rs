@@ -100,6 +100,19 @@ struct TensorEntry {
     header_only: bool,
 }
 
+impl plow_asset::neuron_weights::Tensors for TensorReader {
+    fn shape(&self, name: &str) -> Result<&[u64], String> {
+        self.shape(name)
+    }
+
+    fn read(&self, name: &str, range: Option<std::ops::Range<usize>>) -> Result<(&str, Vec<u8>), String> {
+        match range {
+            Some(range) => self.read_range(name, range),
+            None => self.read(name),
+        }
+    }
+}
+
 impl TensorReader {
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
         let mut entries = HashMap::new();

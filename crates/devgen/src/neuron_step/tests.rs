@@ -445,9 +445,13 @@ impl Shard {
         let (_, chip) = chip(1, 2048);
         pack(&weights::Packer {
             checkpoint: &TensorReader::open(&self.0).unwrap(),
-            chip: &chip,
-            prefix: "",
-            layers: 1,
+            layout: &weights::Layout {
+                prefix: String::new(),
+                layers: 1,
+                cores: chip.cores,
+                stacks: chip.stacks(),
+                shape: chip.shape,
+            },
             halved: weights::halved(),
         })
     }

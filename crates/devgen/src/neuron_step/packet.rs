@@ -10,14 +10,14 @@ use plow_asset::neuron_packet::{
     Binding, Kind, Limit, NeuronPacket, PlacedTensor, Program, Role, Short, Stage, Table,
     TileState, IN_PLACE, VERSION,
 };
+use plow_asset::neuron_weights::{
+    bf16_bytes, halved, le_bytes, piece_columns, Files, Layout, Packer, Packing, EXPERT_LAYERS,
+};
 use plow_asset::step_plan::{Arg, Cache, Op, Span, StepOp, StepPlan, RANK_COLUMNS};
 use plow_asset::tile_program::{bytes_of, Io};
 
 use super::tables::{self, StoreColumn, CACHE_COLUMNS, SEAL_COLUMNS, SLOT_COLUMNS, STORE_COLUMNS};
 use super::tiles::{self, Run, INDEX_COLUMNS};
-use super::weights::{
-    bf16_bytes, halved, le_bytes, piece_columns, Files, Packer, Packing, EXPERT_LAYERS,
-};
 use super::{step_plan, Chip, ExpertSlots, Experts, Step, StepSpec, BLOCK, CHUNK, TOP_K};
 use crate::checkpoint::TensorReader;
 use crate::config::Cfg;
@@ -1057,11 +1057,27 @@ impl NeuronStep {
             expect: self.file_bytes(),
         };
         self.write_tables(&files)?;
-        self.write_weights(&weights, &files)?;
+        let packer = Packer {
+            checkpoint: &weights,
+            layout: &self.layout(),
+            halved: halved(),
+        };
+        packer.write(&self.pack, &files)?;
         json(
             "packet.json".into(),
             serde_json::to_vec_pretty(&self.packet),
         )
+    }
+
+    fn layout(&self) -> Layout {
+        let chip = &self.rungs[0];
+        Layout {
+            prefix: self.cfg.prefix.clone(),
+            layers: self.cfg.layers,
+            cores: chip.cores,
+            stacks: chip.stacks(),
+            shape: chip.shape,
+        }
     }
 
     pub(super) fn file_bytes(&self) -> HashMap<String, u64> {
@@ -1215,65 +1231,6 @@ impl NeuronStep {
             }
         }
         Ok(())
-    }
-
-    fn write_weights(&self, checkpoint: &TensorReader, files: &Files) -> Result<(), String> {
-        let packer = Packer {
-            checkpoint,
-            chip: &self.rungs[0],
-            prefix: &self.cfg.prefix,
-            layers: self.cfg.layers,
-            halved: halved(),
-        };
-        let raw = |name: String, bytes: &[u8]| {
-            files.put(&name, |out| out.write_all(bytes).map_err(|e| e.to_string()))
-        };
-        for (c, t) in packer.constants(&self.pack)?.iter().enumerate() {
-            raw(format!("constants.c{c}.bin"), &le_bytes(t))?;
-        }
-        for (c, t) in packer.dense(&self.pack)?.iter().enumerate() {
-            raw(format!("dense.c{c}.bin"), t)?;
-        }
-        files.put("router.bin", |out| packer.router(out))?;
-        files.put("embedding.bin", |out| packer.embedding(out))?;
-        let (packer, layers) = (&packer, self.cfg.layers);
-        std::thread::scope(|s| {
-            let mut jobs = vec![];
-            for c in 0..self.rungs[0].cores {
-                jobs.push(s.spawn(move || {
-                    files.put(&format!("head.c{c}.bin"), |out| packer.head(c, out))
-                }));
-            }
-            for q in 0..self.rungs[0].stacks() {
-                for (name, by_expert) in [("expert_scale", false), ("scale_by_expert", true)] {
-                    let name = format!("{name}.s{q}.bin");
-                    if files.expect.contains_key(&name) {
-                        jobs.push(s.spawn(move || {
-                            files.put(&name, |out| packer.expert_scale(q, by_expert, out))
-                        }));
-                    }
-                }
-                if files.expect.contains_key(&format!("expert_table.s{q}.bin")) {
-                    jobs.push(s.spawn(move || {
-                        let name = format!("expert_table.s{q}.bin");
-                        files.put(&name, |out| packer.expert_table(q, out))
-                    }));
-                }
-                for g in 0..layers.div_ceil(EXPERT_LAYERS) {
-                    jobs.push(s.spawn(move || {
-                        let first = g * EXPERT_LAYERS;
-                        let of = first..layers.min(first + EXPERT_LAYERS);
-                        let names = ["in", "out"].map(|d| format!("experts_{d}_{g}.s{q}.bin"));
-                        files.put_all(&[&names[0], &names[1]], |out| {
-                            let (into, back) = out.split_at_mut(1);
-                            packer.experts(q, of, &mut into[0], &mut back[0])
-                        })
-                    }));
-                }
-            }
-            jobs.into_iter()
-                .try_for_each(|j| j.join().map_err(|_| "a packing thread panicked")?)
-        })
     }
 
     /// Checkpoint weights behind the fused ops, by rewrite node.
