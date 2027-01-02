@@ -549,15 +549,14 @@ class Ops:
             nisa.tensor_copy(dst=out[:, t * P:(t + 1) * P], src=turned)
         return out
 
-    def quantized(self, x, dtype=FP8, codes=None, zeros=False):
-        """Each partition's row over its largest magnitude, as codes up to 240, and the scale back. `zeros`: a row
-        of zeros keeps them, as its magnitude counts as 1e-30."""
+    def quantized(self, x, dtype=FP8, codes=None):
+        """Each partition's row over its largest magnitude, as codes up to 240, and the scale back. A row of zeros
+        keeps them: its magnitude counts as 1e-30."""
         rows = x.shape[0]
         top, low, scale = sbuf(rows, 1), sbuf(rows, 1), sbuf(rows, 1)
         nisa.tensor_reduce(dst=top, op=nl.maximum, data=x, axis=1)
         nisa.tensor_reduce(dst=low, op=nl.minimum, data=x, axis=1)
-        least = dict(op1=nl.maximum, operand1=1e-30) if zeros else {}
-        nisa.tensor_scalar(dst=low, data=low, op0=nl.multiply, operand0=-1.0, **least)
+        nisa.tensor_scalar(dst=low, data=low, op0=nl.multiply, operand0=-1.0, op1=nl.maximum, operand1=1e-30)
         binary(top, low, nl.maximum, dst=top)
         inverse, codes = sbuf(rows, 1), sbuf(*x.shape, dtype=dtype) if codes is None else codes
         nisa.reciprocal(dst=inverse, data=top)
@@ -867,15 +866,12 @@ class Ops:
                 values = rest
         return out
 
-    def argmax(self, scores, ids, ordered):
-        """Row-wise largest score and its id, of level ones the highest, or if `ordered` the lowest."""
+    def argmax(self, scores, ids):
+        """Row-wise largest score and its id, of level ones the lowest."""
         rows = self.rows
         top, chosen, out = sbuf(rows, 1), sbuf(*scores.shape), sbuf(rows, 1)
         nisa.tensor_reduce(dst=top, op=nl.maximum, data=scores, axis=1)
         nisa.tensor_scalar(dst=chosen, data=scores, op0=nl.greater_equal, operand0=top)
-        if not ordered:
-            nisa.tensor_reduce(dst=out, op=nl.maximum, data=binary(chosen, ids), axis=1)
-            return top, out
         # Every id is below 2^24, up to which FP32 is exact.
         from_end = scaled(ids, nl.multiply, -1.0, nl.add, float(2**24))
         nisa.tensor_reduce(dst=out, op=nl.maximum, data=binary(chosen, from_end), axis=1)
@@ -896,7 +892,7 @@ class Ops:
         those the fewest that reach `top_p`, and takes the id at `u` of their mass from the most likely one
         down. Past `most` ids a row without either limit goes on chunk by chunk.
         `ordered`: of level scores the lower id comes first and each has its turn, as in plowrt's sampler. Else one
-        of them takes the turns of all.
+        of them takes the turns of all; the most likely id is always the lowest.
         1 / temperature = 0: the most likely id. Returns the ids FP32, and the largest of all cores' flags
         `nan [rows, 1]` and of `needed [128, 1]`."""
         rows, cores = self.rows, one_hot.shape[1]
@@ -908,7 +904,7 @@ class Ops:
             column = ids.ap([[n, rows], [8, n // 8]], offset=k)
             binary(column, first, nl.add, dst=column)
         every_eighth = [[n, rows], [8, n // 8]]
-        top, top_id = self.argmax(copied(scores.ap(every_eighth)), copied(ids.ap(every_eighth)), ordered)
+        top, top_id = self.argmax(copied(scores.ap(every_eighth)), copied(ids.ap(every_eighth)))
 
         per_degree, u, top_p, top_k = (draw[:, k:k + 1] for k in range(4))
         sharpness = scaled(per_degree, nl.multiply, softcap)
@@ -937,7 +933,7 @@ class Ops:
         slots = self.exchange(slots, self.chip, "scores", FP32)
         all_own = slots[:, :cores * most]
         masses, tops, top_ids, nans = (slots[:, cores * (most + i):cores * (most + i + 1)] for i in range(4))
-        greedy = self.argmax(tops, top_ids, ordered)[1]
+        greedy = self.argmax(tops, top_ids)[1]
 
         # The most likely ids of all cores, their running mass, and the ones the row keeps.
         likely = self.largest(all_own, most, ordered)
@@ -1047,8 +1043,9 @@ class Ops:
             nisa.dma_copy(dst=self.block_rows(k_scale, first * blocks, self.slots * blocks, row), src=tile)
 
     def seal_global(self, slot, rows, open_block, kv, scales):
-        """`rows`: of the open block, the block in `kv` and in a plane of `scales`. A core that does not hold
-        the block has rows past the end, which write nothing."""
+        """`rows`: a register with the row of the open block, and `[128, 2]` with that of the block in `kv` and in a
+        plane of `scales`. A core that does not hold the block has rows past the end, which write nothing: by an
+        index, since a plain copy that is skipped can let its source be overwritten (trn2.md, section 8)."""
         blocks, half = self.shape["global_blocks"], self.shape["global_head"] * P
         first, planes = slot * P * self.slots, self.slots * blocks
         block = load(self.block_rows(open_block, first, self.slots, rows[0]))
@@ -1060,11 +1057,16 @@ class Ops:
         ln_v_scale, over_v_scale = sbuf(P, 1), sbuf(P, 1)
         nisa.activation(dst=ln_v_scale, op=nl.log, data=v_scale)
         nisa.tensor_scalar(dst=over_v_scale, data=inverse, op0=nl.multiply, operand0=FP8_MAX)
-        skip = dict(oob_mode=nisa.oob_mode.skip)
-        nisa.dma_copy(dst=self.block_rows(kv, first * blocks, planes, rows[1]), src=both, **skip)
+
+        def every(stride, row):
+            steps = sbuf(P, 1)
+            nisa.iota(steps, [[1, 1]], channel_multiplier=stride)
+            return copied(binary(steps, row, nl.add), UINT32)
+
+        self.write_rows(kv, first * blocks, every(planes, rows[1][:, 0:1]), both)
+        place = every(3 * planes, rows[1][:, 1:2])
         for i, tile in enumerate((k_scale, ln_v_scale, over_v_scale)):
-            nisa.dma_copy(dst=self.block_rows(scales, first * 3 * blocks + i * planes, 3 * planes, rows[2]),
-                          src=tile, **skip)
+            self.write_rows(scales, first * 3 * blocks + i * planes, place, tile)
 
     def truncate(self, slot, row, keep, scales):
         """`ln(value scale)` of each of a sequence's blocks times `keep`'s first half, plus its second."""

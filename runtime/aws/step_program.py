@@ -538,14 +538,12 @@ class Step:
         cores = self.plan["cores"]
         rows = self.plan["rows"]
         needed = self.values["needed"] if op["counted"] else None
-        ordered = op.get("ordered", False)
         token, nan, most = self.ops.next_token(
             *self.best, self.core[:, :cores], self.core[:, cores:], ops.load(self.mem["draw"]), op["softcap"],
-            op["top_k"], self.ops.nan_rows(self.head_x), needed, ordered)
+            op["top_k"], self.ops.nan_rows(self.head_x), needed, op.get("ordered", False))
         sampled = ops.nl.ndarray((rows + op["counted"], 1), dtype=UINT32, buffer=ops.nl.shared_hbm)
         ops.nisa.dma_copy(dst=sampled[:rows], src=self.ops.flagged(token, nan, op["nan"]))
-        self.ops.write_rows(self.mem["token"], 0, self.token_row,
-                            self.ops.fed(token, cores) if ordered else ops.copied(token, UINT32))
+        self.ops.write_rows(self.mem["token"], 0, self.token_row, self.ops.fed(token, cores))
         if op["counted"]:
             ops.nisa.dma_copy(dst=sampled[rows:], src=most)
         self.returned.append(sampled)
@@ -559,9 +557,12 @@ class Step:
                               self.mem["sliding_kv"], self.mem["sliding_k_scale"])
 
     def seal_global(self, op):
-        rows = self.registers("seal_row", (1, 5, 6))
-        self.ops.seal_global(op["slot"], rows, self.mem["global_open"], self.mem["global_kv"],
-                             self.mem["global_scale"])
+        if "seal_places" not in self.values:
+            row = self.mem["seal_row"]
+            self.values["seal_places"] = ops.copied(ops.load(row.ap([[0, P], [1, row.shape[1]]])))
+        open_row, = self.registers("seal_row", (1,))
+        self.ops.seal_global(op["slot"], (open_row, self.values["seal_places"][:, 5:7]), self.mem["global_open"],
+                             self.mem["global_kv"], self.mem["global_scale"])
 
     def truncate(self, op):
         if "keep" not in self.values:

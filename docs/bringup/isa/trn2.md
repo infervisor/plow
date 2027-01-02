@@ -447,8 +447,10 @@ of 512 up to 16384. Without `+cubin` it stops before the NEFFs and needs no Neur
 The head samples on the chip: per row 1 / temperature (0 = the most likely token), a uniform draw, `top_p` and `top_k`. It
 keeps the best 8 of every 512 ids, and `top_k` goes up to 64. A request with `top_k` 0 and `top_p` 1 can therefore miss
 unlikely ids. The most seen on the texts tried, no bound: 0.07% of the probability at temperature 1.0, 2.5% at 1.5 and 29%
-at 2.0. A prefill takes level scores in the order of their ids, as plowrt's own sampler does. `plowrt` refuses `min_p`,
-penalties, `logit_bias`, `logprobs` and grammars, which need the logits on the host.
+at 2.0. Of level scores the most likely token is always the lower id, as in plowrt's own sampler, and so is every draw of
+a prefill. A decode's draw gives the turns of level scores to one of them: the exact order would cost a step 0.066 ms
+(3.37 ms at one row) [plow measured]. `plowrt` refuses `min_p`, penalties, `logit_bias`, `logprobs` and grammars, which
+need the logits on the host.
 
 | file | written by | holds |
 |---|---|---|

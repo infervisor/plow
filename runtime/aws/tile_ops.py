@@ -256,10 +256,10 @@ class TileOps(ops.Ops):
         for i in range(self.tiles):
             k, v = self.positions(keys, i), self.positions(values, i)
             codes, ln_v_scale = sbuf(P, 2 * tiles, P, dtype=FP8), sbuf(P, 1)
-            by_position, k_scale, _ = self.quantized(k, BF16, zeros=True)
+            by_position, k_scale, _ = self.quantized(k, BF16)
             for t in range(tiles):
                 turned(by_position[:, t * P:(t + 1) * P], codes[:, t])
-            _, v_scale, inverse = self.quantized(v, FP8, codes.reshape((P, 2 * tiles * P))[:, tiles * P:], zeros=True)
+            _, v_scale, inverse = self.quantized(v, FP8, codes.reshape((P, 2 * tiles * P))[:, tiles * P:])
             over_v_scale = scaled(inverse, nl.multiply, FP8_MAX, dtype=BF16)
             nisa.activation(dst=ln_v_scale, op=nl.log, data=v_scale)
             out.append(Block(k, v, codes, k_scale, v_scale, ln_v_scale, over_v_scale))

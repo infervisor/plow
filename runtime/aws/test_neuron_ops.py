@@ -440,7 +440,7 @@ class Ops(unittest.TestCase):
         x = random(P, 256)
 
         def body(o, x):
-            codes, scale, _ = o.quantized(x, ops.FP32, zeros=True)
+            codes, scale, _ = o.quantized(x, ops.FP32)
             return [codes, scale]
 
         x[5] = 0
@@ -516,10 +516,11 @@ class Ops(unittest.TestCase):
         end = 2 * layer * blocks
 
         def seal(o, caches, places):
-            o.seal_global(slot, [ops.register(places, i) for i in range(3)], *caches)
+            o.seal_global(slot, (ops.register(places, 0), ops.copied(places[:, 1:3])), *caches)
 
         def sealed(data, scale):
-            return self.caches(seal, [open_block, kv, scales], np.int32([[n, data, scale]]), rows=rows)[1:]
+            places = np.tile(np.int32([n, data, scale]), (P, 1))
+            return self.caches(seal, [open_block, kv, scales], places, rows=rows)[1:]
 
         for after, before in zip(sealed(end, 3 * end), (kv, scales)):
             np.testing.assert_array_equal(after, before, "another core's block")
@@ -639,6 +640,9 @@ class Ops(unittest.TestCase):
             self.samples_like_the_host(2 * random(4, 8, 512), ordered)
 
     def test_level_scores_are_taken_in_the_order_of_their_ids(self):
+        logits = np.round(4 * random(4, 8, 512)) / 2
+        for ids in self.next_tokens(logits, [[0, 0, 1, 1e9]] * 2, ordered=False):
+            self.assertEqual(ids.tolist(), [logits.argmax()] * 2)
         logits = 2 * random(4, 8, 512)
         top = logits.max()
         # In one chunk, in two of a core and on two cores; then nearly everywhere.

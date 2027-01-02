@@ -306,7 +306,8 @@ pub enum Op {
         top_k: u32,
         counted: bool,
         nan: u32,
-        /// Of level scores the lower id comes first, and a draw gives each its turn.
+        /// A draw gives each of level scores its turn, the lower id first. The most likely token is always the
+        /// lowest id of those level with it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ordered: bool,
     },
