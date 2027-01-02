@@ -276,6 +276,45 @@ tokens on, greedy, against FP32. Clearly wrong: another token where FP32 leads b
 The errors are alike in all of them, and FP32 itself leaves one pattern. So below FP32 this model is unstable on such text, and 48
 prompts show no extra fault of these programs. They are too few to rule out a small one.
 
+### With runs of 2,048 rows
+
+plowc's packet with runs of 256, 512 and 2,048 rows, one chip, `plowrt serve`; medians of three repeats on three chips, two for today's packet. Its
+wide run is the form of 74 to 76 ms, before whole experts.
+
+First token of a prompt alone on the chip, ms:
+
+| prompt tokens | runs up to 512 rows | with 2,048 |
+|---|---:|---:|
+| 1,030 | 91 | 88 to 90 |
+| 2,030 | 134 | **78** |
+| 4,030 | 262 | **150** |
+| 9,030 | 593 | **365** |
+| 15,032 | 995 | **593** |
+
+Long prompts beside eight running streams. `--pf-stages N` puts a decode step behind every N stages of a wide run:
+
+| | first token, 9,030 tokens | 15,031 tokens | between steps p50 | worst |
+|---|---:|---:|---:|---:|
+| runs up to 512 rows | 758 | 1,271 | 41 to 42 | 50 |
+| wide, run whole | 418 | 673 | 81 to 83 | 89 |
+| wide, 1 stage at a time | 565 | 936 | 24 | 46 |
+| wide, 2 stages | 492 | 805 | 38 | 42 |
+
+The same with a prompt of 119 to 212 tokens every 120 ms:
+
+| | short prompt, first token p50 / p90 | prompt of 9,000 tokens, p50 | between steps p50 / p99 |
+|---|---:|---:|---:|
+| runs up to 512 rows | 101 / 121 | 971 | 46 / 49 |
+| wide, run whole | 143 / 201 | 441 | 86 / 119 |
+| wide, 1 stage at a time | **59 / 70** | 838 | 28 / 46 |
+| wide, 2 stages | 77 / 100 | 721 | 36 / 47 |
+
+- One stage at a time is the setting for a packet with wide runs. Rule set before: 1 if it is more than 15 ms better than 2 for the short
+  prompts' p90. With runs up to 512 rows alone it makes long prompts 43% slower, so plowrt's default stays 0.
+- Tokens and cache bytes with 1 and 2 stages at a time are those of whole runs (`neuron_decode --split`).
+- Without the 2,048-row form 36 of 36 answers equal today's packet, with it 28. The others part after 35 characters or more.
+- Prompts alone from 24 clients for five minutes: a chip slows down after about three minutes, by 1.3. With decode between, by at most 1.05.
+
 ### Conversations, before prefix reuse
 
 `scripts/bench/agentic_turns.py --open-loop`: made-up conversations that arrive at random, 4 shared system prompts of about 4,000
