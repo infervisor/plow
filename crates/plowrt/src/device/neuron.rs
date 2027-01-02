@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use plow_asset::neuron_packet::IN_PLACE;
 
-use crate::{Result, RuntimeError};
+use crate::{DeviceErrorInfo, Result, RuntimeError};
 
 const NRT_FRAMEWORK_TYPE_NO_FW: i32 = 1;
 const NRT_QUEUE_FULL: i32 = 7;
@@ -102,10 +102,15 @@ fn check(call: &str, rc: i32) -> Result<()> {
     if rc == 0 {
         return Ok(());
     }
-    Err(RuntimeError::Device(format!(
-        "{call}: {} ({rc})",
-        status_name(rc)
-    )))
+    Err(RuntimeError::DeviceFault {
+        info: DeviceErrorInfo {
+            operation: call.into(),
+            code: rc,
+            name: status_name(rc).into(),
+            // Whoever had runs queued knows what is lost.
+            fatal: false,
+        },
+    })
 }
 
 fn c_name(name: &str) -> Result<CString> {

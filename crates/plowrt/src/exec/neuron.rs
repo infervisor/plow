@@ -20,7 +20,7 @@ use crate::device::neuron::{Bound, Nrt, Program, Queued, Tensor};
 use crate::exec::cpu::engine::{Chunk, PackMember};
 use crate::serve::cpu_serve::{First, SlotStep};
 use crate::text::sample::{Draw, SamplingLimit};
-use crate::{Result, RuntimeError};
+use crate::{DeviceErrorInfo, Result, RuntimeError};
 
 /// Decode steps the device may hold at once. Host reads and writes are not ordered with queued runs,
 /// so each has its own copy of the tensors the host touches every run.
@@ -28,6 +28,20 @@ const IN_FLIGHT: usize = 2;
 
 fn device<T>(what: impl Into<String>) -> Result<T> {
     Err(RuntimeError::Device(what.into()))
+}
+
+/// What `e` means to an engine whose queued runs build on each other.
+fn fatal(e: &RuntimeError) -> DeviceErrorInfo {
+    let info = e.device_fault().cloned();
+    DeviceErrorInfo {
+        fatal: true,
+        ..info.unwrap_or_else(|| DeviceErrorInfo {
+            operation: "neuron engine".into(),
+            code: -1,
+            name: e.to_string(),
+            fatal: true,
+        })
+    }
 }
 
 fn rejected<T>(what: impl Into<String>) -> Result<T> {
@@ -727,8 +741,8 @@ pub struct NeuronEngine {
     submitted: u64,
     /// Steps that needed more than their program has, and ran again.
     reruns: u64,
-    /// A failed run leaves the caches and the other cores in an unknown state.
-    failed: bool,
+    /// The first run that failed. It leaves the caches and the other cores in an unknown state.
+    failed: Option<DeviceErrorInfo>,
 }
 
 impl NeuronEngine {
@@ -812,7 +826,7 @@ impl NeuronEngine {
             steps: VecDeque::with_capacity(IN_FLIGHT),
             submitted: 0,
             reruns: 0,
-            failed: false,
+            failed: None,
             set,
         };
         tracing::info!(packet = %dir.display(), context = engine.context(), slots, "trainium engine ready");
@@ -907,8 +921,7 @@ impl NeuronEngine {
         if unsure.any(|s| s.feeds(slot)) {
             for i in 0..self.steps.len() {
                 let read = self.read(i);
-                self.failed |= read.is_err();
-                read?;
+                self.latch(read)?;
             }
         }
         Ok(())
@@ -990,6 +1003,21 @@ impl NeuronEngine {
         }
     }
 
+    fn alive(&self) -> Result<()> {
+        match self.failed.clone() {
+            Some(info) => Err(RuntimeError::DeviceFault { info }),
+            None => Ok(()),
+        }
+    }
+
+    /// Nothing runs after the first failure: the caches it leaves could give a wrong answer.
+    fn latch<T>(&mut self, done: Result<T>) -> Result<T> {
+        done.map_err(|e| {
+            let info = self.failed.get_or_insert_with(|| fatal(&e)).clone();
+            RuntimeError::DeviceFault { info }
+        })
+    }
+
     /// Wait until the device has nothing left to run, `also` included. Steps keep their tokens.
     fn settle(&mut self, also: &[Launch]) -> Result<()> {
         for step in &self.steps {
@@ -1006,9 +1034,7 @@ impl NeuronEngine {
         let Some(p) = self.prefill else {
             return no_prefill();
         };
-        if self.failed {
-            return device("an earlier run failed");
-        }
+        self.alive()?;
         let tiles = tiles_of(members, p)?;
         for m in members {
             let (sealed, end) = (m.c0 / p.block, m.c0 + m.rows.len() as u32);
@@ -1017,8 +1043,7 @@ impl NeuronEngine {
             }
         }
         let queued = self.queue_prefill(members, p, &tiles);
-        self.failed |= queued.is_err();
-        queued
+        self.latch(queued)
     }
 
     fn queue_prefill(
@@ -1090,8 +1115,7 @@ impl NeuronEngine {
         let block = self.prefill.expect("it ran").block;
         let ends = tiles.iter().any(|(_, t)| ends_prompt(t));
         let read = self.set.prefilled(run, ends);
-        self.failed |= read.is_err();
-        let (ids, dropped) = read?;
+        let (ids, dropped) = self.latch(read)?;
         for (row, tile) in tiles {
             let slot = tile.slot as usize;
             if dropped.get(row).is_some_and(|&rows| rows > 0) {
@@ -1110,10 +1134,10 @@ impl NeuronEngine {
         }
         // No step took them over, so nobody else will ask whether they failed.
         let done = self.pending.iter().position(|r| r.number == run.number);
-        for before in self.pending.drain(..done.map_or(0, |i| i + 1)) {
-            self.set.finish(before)?;
-        }
-        Ok(())
+        let mut before = self.pending.drain(..done.map_or(0, |i| i + 1));
+        let finished = before.try_for_each(|run| self.set.finish(run));
+        drop(before);
+        self.latch(finished)
     }
 
     /// The narrowest rung for `live` slots.
@@ -1123,9 +1147,7 @@ impl NeuronEngine {
     }
 
     fn submit(&mut self, slots: &[SlotStep], rung: Option<usize>) -> Result<()> {
-        if self.failed {
-            return device("an earlier run failed");
-        }
+        self.alive()?;
         if slots.len() != self.slots.len() {
             return rejected(format!("{} slots of {}", slots.len(), self.slots.len()));
         }
@@ -1156,8 +1178,7 @@ impl NeuronEngine {
             return rejected(format!("{live} slots on {} rows", self.rungs[rung].rows));
         }
         let queued = self.queue(slots, rung, first);
-        self.failed = queued.is_err();
-        queued
+        self.latch(queued)
     }
 
     fn queue(&mut self, slots: &[SlotStep], rung: usize, first: usize) -> Result<()> {
@@ -1253,7 +1274,7 @@ impl NeuronEngine {
             return rejected("no step is queued");
         }
         let read = self.read(0);
-        self.failed |= read.is_err();
+        let read = self.latch(read);
         let step = self.steps.pop_front().expect("one is queued");
         read?;
         for (row, &id) in step.rows.iter().zip(step.ids.iter().flatten()) {
@@ -1398,6 +1419,24 @@ mod tests {
         tiles: 4,
         block: 128,
     };
+
+    #[test]
+    fn a_failed_run_is_fatal_and_keeps_its_status() {
+        let oob = RuntimeError::DeviceFault {
+            info: DeviceErrorInfo {
+                operation: "queued run".into(),
+                code: 1006,
+                name: "NRT_EXEC_OOB".into(),
+                fatal: false,
+            },
+        };
+        let info = fatal(&oob);
+        assert!(info.fatal);
+        assert_eq!(info.to_string(), "queued run: NRT_EXEC_OOB (code 1006)");
+        // So is a bug of the host's: part of a step may be queued.
+        let info = fatal(&RuntimeError::Device("block 3 was never sealed".into()));
+        assert!(info.fatal && info.name.contains("never sealed"));
+    }
 
     #[test]
     fn prompts_share_a_run_block_by_block() {
