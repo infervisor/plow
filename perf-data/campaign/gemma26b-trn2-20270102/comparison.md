@@ -297,7 +297,7 @@ each chip with its own:
 
 - No errors. A chip is as fast beside three busy ones as alone.
 - The same average rate gives one chip 27% more requests than another, and twice its first-token time. Nothing spreads the
-  conversations here; `plowrt serve --dp N` has a router that does, and ignores the flag on Trainium so far.
+  conversations here; `plowrt serve --dp N` has a router that does; on Trainium it refused the flag at this commit.
 - These conversations bring 1.2 to 1.6 requests per second to a chip, more than the 0.9 of the tables above.
 
 ## Whole model on one chip
