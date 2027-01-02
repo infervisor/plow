@@ -105,7 +105,11 @@ impl plow_asset::neuron_weights::Tensors for TensorReader {
         self.shape(name)
     }
 
-    fn read(&self, name: &str, range: Option<std::ops::Range<usize>>) -> Result<(&str, Vec<u8>), String> {
+    fn read(
+        &self,
+        name: &str,
+        range: Option<std::ops::Range<usize>>,
+    ) -> Result<(&str, Vec<u8>), String> {
         match range {
             Some(range) => self.read_range(name, range),
             None => self.read(name),
