@@ -267,6 +267,26 @@ explained.
 The counter of refused pairs stayed at zero in about 50,800 prefill runs with the new expert block, so at most about 1 run in 17,000
 needs a restart (95%). That count was not repeated with q6a, which decides by the same rule.
 
+**Decode for 1, 8, 16 and 32 rows in one package**, on one set of caches (packet version 4), with the first new expert block (q5a). Before,
+only 1 and 32 rows were there, and 2 to 8 streams ran at 32:
+
+| | 1 and 32 rows | 1, 8, 16 and 32 rows |
+|---|---|---|
+| A step of 2 to 8 rows, no prefill beside it, ms | 18.1 | 8.5 |
+| A step of 2 to 8 rows beside a prefill run, ms | 54.8 | 45.2 |
+| 12 streams, no prompt arriving: between tokens p50 ms | 18.6 | 13.2 |
+| 12 streams while 6 prompts of 5,950 arrive, p50 / p90 / p95 ms | 55.1 / 57.1 / 57.9 | 49.7 / 51.4 / 52.0 |
+| First token ms, 950 / 5,950 / 11,950 tokens, one at a time | 78 / 445 / 886 | 80 / 446 / 886 |
+| Conversations at 0.25 per second, 4 runs each: first token p50 ms | 559 to 643 | 522 |
+| the same: good | 45 to 56% | 63% |
+| Errors | 0 of 359 | 0 of 364 |
+| Repeating text: clearly wrong of 48 | 6 | 3 |
+
+- HBM 10.71 GB per stack for the decode, 0.1 less than before. The expert slots of all nine listed programs were traced: nothing else
+  writes into them.
+- The FP32 gate on this decode is still running. One long prompt gives another ninth word in 8 of 16 tries beside other prompts than
+  alone ("Total" for "Result"); with 1 and 32 rows it gave the same one in all tries.
+
 **One chip at a light load.** 0.13 new conversations per second and chip for ten minutes, four chips with conversations of their own,
 each kept for itself. Package as in the table above (q6a), no prefix reuse. 1,552 requests, no error, no restart:
 
