@@ -193,10 +193,11 @@ run follows the one before, a few seconds in all:
 
   The FP32 gate passes both in three orders and does not see the loss. It is plain rounding: in three layers the MLP adds 1.05% in
   quadrature on the chip and 1.03% in ideal arithmetic.
-- **Order of accesses, repaired.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
+- **Not safe to serve yet.** The trace check found 156 pairs of accesses to core memory a layer whose order nothing enforces, in all 15
   programs with layers; in the traced runs every pair came in the right order. They came from tiles made anew in the loop over the
   experts' outputs. With one set of tiles none are left: plowc's packet with runs of 256, 512 and 2,048 rows in three reaches passes,
-  48 of 48 programs.
+  48 of 48 programs. But in 7 runs of a real prompt that packet differs from the one before the repair in two single rows, by 0.5 and 0.7%,
+  each time the same, and attention spreads that. Which one is right, and why, is open. The check does not look at HBM.
 - Tensor has two speeds: 0.422 and 0.514 ns a BF16 column, 0.212 and 0.257 at the double rate. A program is fast for its first 10 to
   360 us and slow for about 91% of its product time, in traces of several layers. So a short benchmark flatters a kernel.
 - Ten minutes without a pause, real rows: the chip runs above its power limit for about four minutes and then holds it. The 512-row
@@ -279,7 +280,7 @@ prompts show no extra fault of these programs. They are too few to rule out a sm
 ### With runs of 2,048 rows
 
 plowc's packet with runs of 256, 512 and 2,048 rows, one chip, `plowrt serve`; medians of three repeats on three chips, two for today's packet. Its
-wide run is the form of 74 to 76 ms, before whole experts.
+wide run is the form of 74 to 76 ms, before whole experts. Times only: this packet has two rows that are off, see "A wide prefill run".
 
 First token of a prompt alone on the chip, ms:
 
