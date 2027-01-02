@@ -225,7 +225,15 @@ Alone, a prompt is always cut into runs at the same positions; packed with other
 - Eight of the runs at 0.25 started together, with `NEURON_RT_EXEC_TIMEOUT=2`. All servers were ready after about 20 s.
 - While 6 prompts of 5,950 tokens arrive, 12 streams get a token every 69.1 / 70.0 / 70.3 ms (p50 / p90 / p95).
 - Requests fall into three groups: about 3.4 ms per token alone, 18 ms on the 32-row program, 45 to 60 ms while prompts are read.
-  In nine of the runs at 0.25, 28 to 44% were slower than 10 ms per token; in one, 68%. Not explained yet.
+  In nine of the runs at 0.25, 28 to 44% were slower than 10 ms per token; in one, 68%. There more requests overlapped: 23 of
+  120 had the chip to themselves while they generated, against 36 to 42 in others, and none of those was slow in any run.
+- Every step of six more such runs, 517 requests without an error, was logged (`PLOW_TICK_LOG=1`). Steps with more than one row
+  never had more than 8, and still paid for 32:
+
+  | Rows in the step | Share of steps | Median ms | with a prefill run, share and median ms |
+  |---|---|---|---|
+  | 1 | 83 to 86% | 3.2 | 2%, 53.8 |
+  | 2 to 8 | 5 to 7% | 18.1 | 7 to 9%, 68.6 |
 
 ### How full plowrt keeps the chip
 
