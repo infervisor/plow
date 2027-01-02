@@ -39,9 +39,20 @@ Limits of these tables:
   `f8` at 128). Rows 1 to 32 were run twice, in separate jobs, within 1%; 64 and 128 once.
 - The long-context programs ran with prompts of at most 1,841 tokens, so their time is right and their tokens at real long
   prompts are unchecked. An 8,192 read is no substitute for the H100's 16,000-token step: it only serves prompts up to there.
-- Above 1 row a step loads only the experts its rows chose, into a fixed number of slots (28, 40, 52 per core at 8, 16, 32
-  rows). A step that needs more must be run again with a program that reads all of them: 0.4 and 0.7 in 1,000 steps at 8 and
-  16 rows, none in 95 at 32. That program and the check are not in plowrt yet, and no time above includes a rerun.
+- **The times at 8, 16 and 32 rows are too good for mixed prompts.** Above 1 row a step loads only the experts its rows chose,
+  into a fixed number of slots: 28, 40 and 52 per core here. That was enough for the prompts of this table. With 64 prompts in
+  35 languages, code and tables, 44% of the steps at 16 rows and 75% at 32 need more, and would have to run again. With enough
+  slots (32, 46, 58 per core: none over at 8 rows, under 1 in 1,000 at 16 and 32), the programs of `plowc`, run by `plowrt`
+  with steps queued, take:
+
+  | Rows | H100 ms, 1,024 | Trainium2 ms, 2,048 | speed vs H100 | H100 ms, 16,000 | Trainium2 ms, 16,384 | speed vs H100 |
+  |---|---|---|---|---|---|---|
+  | 1 | 4.32 | **3.25** | 1.33x | not measured | 3.38 | |
+  | 8 | **6.63** | 8.89 | 0.75x | **7.64** | 8.97 | 0.85x |
+  | 16 | **8.58** | 11.30 | 0.76x | **10.25** | 12.55 | 0.82x |
+  | 32 | **11.12** | 15.75 | 0.71x | **15.34** | 18.89 | 0.81x |
+
+  Measured once, in the branch of the compiler work; not merged yet. No rerun is included.
 - The 64- and 128-row batches repeat 32 prompts, which makes their expert loads lighter than real traffic's.
 - Neither side uses speculative decoding, which the H100 recipe serves with. The H100 packet passed the recipe's FP32 gates.
 
