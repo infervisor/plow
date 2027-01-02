@@ -64,7 +64,8 @@ pub enum Kind {
     /// Token ids a run sampled, one per row, for the host. From [`NAN_ID`] on: the row's values were NaN.
     Sampled,
     /// UINT32 `[rows]` of a prefill run, for the host: how often a row of each tile found no place on one of
-    /// its experts. Such a tile is wrong, and only it. A tile that has a run to itself always finds room.
+    /// its experts. Such a tile is wrong, and only it. A tile that has a run of the packet's widest prefill to
+    /// itself always finds room.
     Dropped,
     /// Written by the host before a run, from the position and the slot of each of its rows, so the
     /// runtime needs no rope, mask or cache address rule.
@@ -411,6 +412,7 @@ impl NeuronPacket {
         let mut roles = HashSet::new();
         let mut caches = BTreeMap::new();
         let mut per_run = HashSet::new();
+        let mut blocks = BTreeMap::new();
         for p in &self.programs {
             let name = || format!("{:?} of {} rows, {} slots", p.role, p.rows, p.slots);
             self.check_program(p, &map)
@@ -424,6 +426,11 @@ impl NeuronPacket {
                 let exact = self.programs.get(limit.exact as usize).filter(same);
                 if p.role != Role::Decode || exact.is_none() {
                     return Err(format!("{}: no decode can stand in for it", name()));
+                }
+            }
+            if let Role::Prefill { block } = p.role {
+                if *blocks.entry(p.slots).or_insert(block) != block {
+                    return Err(format!("{}: another prefill takes other blocks", name()));
                 }
             }
             if !roles.insert((p.role, p.rows, p.slots, p.limit.is_some())) {
@@ -1230,6 +1237,33 @@ mod tests {
         p.check(&NEURONCORE_V3).unwrap();
         let text = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<NeuronPacket>(&text).unwrap(), p);
+        // A wider one beside it has tensors of its own for the host, and blocks of the same size.
+        let beside = |block: u32| {
+            let mut p = p.clone();
+            let mut wide = p.programs[1].clone();
+            (wide.role, wide.rows) = (Role::Prefill { block }, 4);
+            let cores = wide.stages.iter_mut().flat_map(|s| &mut s.cores);
+            for b in cores.flatten() {
+                let t = p.tensors[b.tensor as usize].clone();
+                let values = match t.kind {
+                    Kind::Sampled => 4,
+                    Kind::Tokens => 4 * u64::from(block),
+                    Kind::TilePairs { .. } => 128 * 16,
+                    _ => continue,
+                };
+                let name = format!("wide.{}", t.name);
+                let known = p.tensors.iter().position(|t| t.name == name);
+                b.tensor = known.unwrap_or(p.tensors.len()) as u32;
+                if known.is_none() {
+                    let shape = vec![values];
+                    p.tensors.push(PlacedTensor { name, shape, ..t });
+                }
+            }
+            p.programs.push(wide);
+            p.check(&NEURONCORE_V3)
+        };
+        beside(128).unwrap();
+        assert!(beside(256).unwrap_err().contains("takes other blocks"));
         let refused = |edit: fn(&mut NeuronPacket)| {
             let mut p = packet();
             prefill(&mut p);
