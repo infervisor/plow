@@ -155,15 +155,26 @@ run follows the one before, a few seconds in all:
 | ms | four runs of 512 | one wide run |
 |---|---|---|
 | 4,096 reach, first version | 132 | 81.7 |
-| 4,096 reach, with the new norms | 132.3 | **76.5** |
+| 4,096 reach, with the new norms | 132.3 | 76.5 |
+| the same with the new plan of the experts | 132.4 | **74.3** |
 | 16,384 reach, a prompt of 15,872 tokens, first version | 141.3 | 93.9 |
+| the same with the new norms and the new plan | 141.2 | **85.6** |
 
-- The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.56 at 4,096 reach. With four runs of 512 it is 0.33.
-- The first token is the one of 512-row runs. FP32 gate of the first version, 46 cases and 1,175 positions, caches written by the wide
-  run and read by the packet's decode, three orders of the cases: 3 of 3 pass, and so do the 512-row runs in the same harness. Top-1
-  where decisive 96.8% against 96.4%, mean KL 0.192 against 0.164 and higher in each of the three, needles 18 of 18 in the first.
-- Not done: the gate with the new norms, the new plan in a whole run, the cause of the higher KL, and minutes of load without a pause:
-  under pure products a chip reaches its power limit, and a product takes up to 1.6 times as long after five minutes.
+- The H100's line gives 43 ms for 2,048 tokens, so the ratio is 0.58 at 4,096 reach. With four runs of 512 it is 0.33.
+- **Open: with a prompt of 15,872 tokens the first token is wrong.** FP32 gives it 97%; 512-row runs have it in 3 of 3 orders of the
+  gate's cases, the wide run in 2 of 3 before the new norms and in none since. No byte check has covered positions beyond 4,096 yet.
+  At 4,096 tokens the first token is the one of 512-row runs.
+- FP32 gate, 46 cases and 1,175 positions, caches written by the wide run and read by the packet's decode, three orders of the cases:
+  all pass, as do 512-row runs in the same harness. The new plan changes no byte of it.
+
+  | mean of three orders | top-1 where decisive | KL |
+  |---|---|---|
+  | 512-row runs | 96.4% | 0.164 |
+  | wide, first version | 96.8% | 0.192 |
+  | wide, new norms | 97.1% | 0.188 |
+
+- Ten minutes without a pause, real rows: the chip runs above its power limit for about four minutes and then holds it. The 512-row
+  run goes from 35.3 to 37.9 ms, three wide layers from 8.8 to 9.8.
 - plowc does not emit this run yet and `plowrt` does not run it.
 
 ### Through plowrt serve
