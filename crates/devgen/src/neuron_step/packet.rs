@@ -462,6 +462,7 @@ impl Builder<'_> {
             let exchanges = |o: &StepOp| matches!(o.op, Op::Exchange { .. }) || samples(o);
             stages.push(Stage {
                 neff: format!("{name}.neff"),
+                short: Vec::new(),
                 collective: ops.iter().any(exchanges),
                 cores,
             });

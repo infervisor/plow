@@ -69,14 +69,28 @@ struct HostInput {
     bytes: Vec<u8>,
 }
 
+/// What a stage may launch: an executable for any run, and faster ones that read no position from `.0` on,
+/// ascending. By core.
+struct Code {
+    whole: Vec<Arc<Program>>,
+    short: Vec<(u32, Vec<Arc<Program>>)>,
+}
+
+impl Code {
+    /// The fastest that is right for a run which reads no position from `end` on.
+    fn until(&self, end: u32) -> &[Arc<Program>] {
+        let short = self.short.iter().find(|(reach, _)| end <= *reach);
+        short.map_or(&self.whole, |(_, cores)| cores)
+    }
+}
+
 struct Loaded {
     role: Role,
     rows: u32,
     slots: u32,
     context: u32,
     limit: Option<Limit>,
-    /// By stage, then core.
-    stages: Vec<Vec<Arc<Program>>>,
+    stages: Vec<Code>,
     /// By copy of the host's tensors, then stage and core.
     bound: Vec<Vec<Vec<Arc<Bound>>>>,
     /// The launch that uses each copy, by number, until it was waited for.
@@ -159,14 +173,21 @@ impl NeuronPrograms {
         for p in &packet.programs {
             let mut stages = Vec::with_capacity(p.stages.len());
             for stage in &p.stages {
-                let neff = map(dir.join(&stage.neff))?;
-                stages.push(on_every_core(packet.cores, |core| {
-                    let program = match stage.collective {
-                        true => nrt.load_ranked(core, core, packet.cores, &neff),
-                        false => nrt.load(core, &neff),
-                    };
-                    program.map(Arc::new)
-                })?);
+                let load = |neff: &str| {
+                    let neff = map(dir.join(neff))?;
+                    on_every_core(packet.cores, |core| {
+                        let program = match stage.collective {
+                            true => nrt.load_ranked(core, core, packet.cores, &neff),
+                            false => nrt.load(core, &neff),
+                        };
+                        program.map(Arc::new)
+                    })
+                };
+                let short = stage.short.iter().map(|s| Ok((s.reach, load(&s.neff)?)));
+                stages.push(Code {
+                    whole: load(&stage.neff)?,
+                    short: short.collect::<Result<_>>()?,
+                });
             }
             let mut bind = |copy: usize, bindings: &[Binding]| -> Result<Arc<Bound>> {
                 let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
@@ -277,7 +298,11 @@ impl NeuronPrograms {
             p.write_inputs(&self.memory, 0, &rows)?;
             p.write_tiles(&self.tensors, &self.memory, 0, &rows, &[])?;
             p.write_draws(&self.memory, 0, &vec![Draw::GREEDY; rows.len()])?;
-            for (cores, bound) in p.stages.iter().zip(&p.bound[0]) {
+            let codes = p.stages.iter().zip(&p.bound[0]).flat_map(|(code, bound)| {
+                let short = code.short.iter().map(|(_, cores)| cores);
+                short.chain([&code.whole]).map(move |cores| (cores, bound))
+            });
+            for (cores, bound) in codes {
                 std::thread::scope(|s| {
                     let cores = cores.iter().zip(bound);
                     let threads: Vec<_> = cores
@@ -338,8 +363,12 @@ impl NeuronPrograms {
             Role::Prefill { .. } if !rows.iter().any(ends_prompt) => p.stages.len() - 1,
             _ => p.stages.len(),
         };
-        for (cores, bound) in p.stages.iter().zip(&p.bound[copy]).take(stages) {
-            for (program, io) in cores.iter().zip(bound) {
+        let end = match p.role {
+            Role::Prefill { block } => read_until(rows, block),
+            _ => p.context,
+        };
+        for (code, bound) in p.stages.iter().zip(&p.bound[copy]).take(stages) {
+            for (program, io) in code.until(end).iter().zip(bound) {
                 p.running[copy].1.push(program.submit(io)?);
             }
         }
@@ -464,6 +493,12 @@ fn misplaced(rows: &[Place], slots: u32, context: u32) -> Option<&Place> {
 
 fn ends_prompt(t: &Place) -> bool {
     matches!(t.state, TileState::FullEnd | TileState::Open)
+}
+
+/// The end of the last block that a prefill of `tiles` may read.
+fn read_until(tiles: &[Place], block: u32) -> u32 {
+    let used = tiles.iter().filter(|t| t.state != TileState::Unused);
+    used.map(|t| t.first + block).max().unwrap_or(0)
 }
 
 /// An unused tile writes nothing, but it computes on its slot's cache, and that can change the last bits
@@ -1324,7 +1359,7 @@ impl crate::serve::cpu_serve::SlotEngine for NeuronEngine {
         })
     }
     fn describe(&self) -> String {
-        let cores = self.set.programs[0].stages[0].len();
+        let cores = self.set.programs[0].stages[0].whole.len();
         format!("trainium cores={cores} slots={}", self.slots.len())
     }
 }
@@ -1401,6 +1436,11 @@ mod tests {
         let all = (0..4).flat_map(|i| (0..4).map(move |j| (i, j)));
         let seen: Vec<_> = all.filter(|&(i, j)| sees(i, j)).collect();
         assert_eq!(seen, [(1, 0), (3, 2)]);
+
+        // An open tile counts as a whole block, an unused one not at all.
+        assert_eq!(read_until(&places, 128), 512);
+        assert_eq!(read_until(&places[2..], 128), 256);
+        assert_eq!(read_until(&[places[2], Place::row(1, 4000)], 128), 128);
 
         let mut one = places[..1].to_vec();
         fill_up(&mut one, 3);

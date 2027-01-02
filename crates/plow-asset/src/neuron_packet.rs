@@ -265,10 +265,29 @@ pub struct Limit {
 pub struct Stage {
     /// Executable in the packet directory. Every core loads the same one.
     pub neff: String,
+    /// Only of a prefill: faster executables with the same bindings, ascending by reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub short: Vec<Short>,
     /// The cores exchange data and must all launch it.
     pub collective: bool,
     /// Bindings of each core, by core number.
     pub cores: Vec<Vec<Binding>>,
+}
+
+impl Stage {
+    /// Every executable it may launch, the one that is always right first.
+    pub fn neffs(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.neff.as_str()).chain(self.short.iter().map(|s| s.neff.as_str()))
+    }
+}
+
+/// An executable that reads only the first `reach` positions of the caches: right for a run whose tiles
+/// all end there or before.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Short {
+    pub reach: u32,
+    pub neff: String,
 }
 
 impl Program {
@@ -411,8 +430,15 @@ impl NeuronPacket {
             if s.cores.len() != self.cores as usize {
                 return Err(format!("{}: {} cores bound", s.neff, s.cores.len()));
             }
-            if !plain_name(&s.neff) {
-                return Err(format!("{}: not in the packet", s.neff));
+            if let Some(neff) = s.neffs().find(|n| !plain_name(n)) {
+                return Err(format!("{neff}: not in the packet"));
+            }
+            let reaches = || s.short.iter().map(|s| s.reach);
+            let fits = |r: u32| r > 0 && r < p.context && r.is_multiple_of(block);
+            let ordered = reaches().zip(reaches().skip(1)).all(|(a, b)| a < b);
+            let prefill = matches!(p.role, Role::Prefill { .. });
+            if !s.short.is_empty() && !(prefill && ordered && reaches().all(fits)) {
+                return Err(format!("{}: its short forms cannot be chosen", s.neff));
             }
             for (core, bindings) in (0..).zip(&s.cores) {
                 self.check_bindings(core, bindings, map)
@@ -707,6 +733,7 @@ mod tests {
                 limit: None,
                 stages: vec![Stage {
                     neff: "decode_r1.neff".into(),
+                    short: Vec::new(),
                     collective: true,
                     cores: cores.collect(),
                 }],
@@ -1028,6 +1055,29 @@ mod tests {
             p.check(&NEURONCORE_V3).unwrap_err()
         };
         assert!(refused(|p| p.programs[1].rows = 1).contains("does not hold 1 values"));
+
+        let short = |reaches: &[u32]| {
+            let form = |reach: &u32| Short {
+                reach: *reach,
+                neff: format!("reach{reach}.neff"),
+            };
+            reaches.iter().map(form).collect::<Vec<_>>()
+        };
+        p.programs[1].stages[0].short = short(&[1024, 2048]);
+        p.check(&NEURONCORE_V3).unwrap();
+        for (program, reaches) in [
+            (0, &[1024][..]),
+            (1, &[2048, 1024]),
+            (1, &[1000]),
+            (1, &[4096]),
+            (1, &[0]),
+        ] {
+            let mut p = p.clone();
+            p.programs[1].stages[0].short.clear();
+            p.programs[program].stages[0].short = short(reaches);
+            let why = p.check(&NEURONCORE_V3).unwrap_err();
+            assert!(why.contains("cannot be chosen"), "{why}");
+        }
         // Its first token would be the most likely one while the others are sampled.
         let only_decode = |p: &mut NeuronPacket| {
             p.programs[0].stages[0].cores[0].push(bind(

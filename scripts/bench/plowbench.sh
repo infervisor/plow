@@ -258,7 +258,7 @@ from pathlib import Path
 path = Path(sys.argv[1])
 packet = json.loads(path.read_text())
 stages = [stage for p in packet["programs"] for stage in p["stages"]]
-programs = {stage["neff"] for stage in stages}
+programs = {s["neff"] for stage in stages for s in [stage, *stage.get("short", [])]}
 data = {k["file"] for t in packet["tensors"] if isinstance(t["kind"], dict)
         for k in t["kind"].values() if "file" in k}
 missing = sorted(f for f in programs | data if not (path.parent / f).is_file())

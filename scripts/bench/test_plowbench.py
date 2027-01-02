@@ -131,12 +131,13 @@ class TrainiumTests(unittest.TestCase):
         packet = root / "neuron/packet.json"
         packet.write_text(json.dumps(dict(
             target="trn2",
-            programs=[dict(stages=[dict(neff="step.neff", cores=[[dict(tensor=0)]])])],
+            programs=[dict(stages=[dict(neff="step.neff", short=[dict(reach=128, neff="short.neff")],
+                                        cores=[[dict(tensor=0)]])])],
             tensors=[dict(kind="state", name="token.r8.c0"), dict(kind=dict(weight=dict(file="w.bin"))),
                      dict(kind=dict(by_position=dict(file="pos.bin"))),
                      dict(kind=dict(tile_pairs=dict(seen=0.0, hidden=-1.0)))],
         )))
-        for name in ("step.neff", "w.bin", "pos.bin"):
+        for name in ("step.neff", "short.neff", "w.bin", "pos.bin"):
             (packet.parent / name).touch()
         return packet
 
@@ -150,8 +151,8 @@ class TrainiumTests(unittest.TestCase):
             packet = self.bundle(Path(directory))
             whole = self.sh('pb_check_neuron_files "$1"', packet)
             self.assertEqual(whole.returncode, 0, whole.stdout)
-            self.assertIn("1 NEFF(s), 0 of them slot-checked, and 2 data file(s)", whole.stdout)
-            for name in ("step.neff", "w.bin", "pos.bin"):
+            self.assertIn("2 NEFF(s), 0 of them slot-checked, and 2 data file(s)", whole.stdout)
+            for name in ("step.neff", "short.neff", "w.bin", "pos.bin"):
                 (packet.parent / name).unlink()
                 result = self.sh('pb_check_neuron_files "$1"', packet)
                 self.assertNotEqual(result.returncode, 0)

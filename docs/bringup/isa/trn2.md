@@ -438,6 +438,10 @@ ids: at worst 0.07% of the probability at temperature 1.0, 2.5% at 1.5 and 29% a
   sequence changes rungs between two steps without a copy. A narrower run finds each row's caches by
   `load_row`, and the spare rows of a run that is not full name slot 0 past the context. Against a rung with
   caches of its own, 8 rows take 3.2% longer, 16 rows 6.8%, and 1 and 32 rows no longer [plow measured, 16K].
+- A prefill stage may name `short` forms: NEFFs with the same bindings whose global attention reads only the first
+  `reach` positions. plowrt launches the shortest one that covers the last used tile. With a reach of 4,096 a
+  512-token run takes 34.7 ms instead of 36.7 and leaves the same bytes; it costs 269 MB of HBM per chip and
+  1.5 s of loading [plow measured, whole-model prototype].
 - A row at position `--max-ctx` is parked: it runs for no sequence, writes nothing, keeps its next token and
   takes no part in the other rows' results. Each table has an entry for it.
 - A step is cut at layer boundaries into NEFFs below `max_instructions`. devgen estimates from the products
