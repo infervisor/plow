@@ -416,7 +416,6 @@ impl Plan<'_> {
     fn layer(&mut self, l: &Layer, next: &NextLayer) -> Result<(), String> {
         let (at, c) = (Some(l.index), &l.columns);
         let w = |name: &str| l.weight(name);
-        let (gate, up) = (w("mlp.gate_proj"), w("mlp.up_proj"));
         let linear = |x: &str, weight: Tiles, scale: Columns, out: &str| Op::Linear {
             x: x.into(),
             weight,
@@ -425,26 +424,15 @@ impl Plan<'_> {
         };
 
         self.push(at, linear("normed", l.qkv, c.qkv_scale, "qkv"), &[])?;
-        let (q_gain, k_gain) = (c.q, c.k);
-        let out = || "attended".to_string();
-        let (rope, attention, append) = match l.cache {
+        self.norm_rope(l)?;
+        let out = "attended".to_string();
+        let (attention, append) = match l.cache {
             Cache::Sliding(slot) => (
-                Op::NormRopeSliding { q_gain, k_gain },
-                Op::AttentionSliding { slot, out: out() },
+                Op::AttentionSliding { slot, out },
                 Op::AppendSliding { slot },
             ),
-            Cache::Global(slot) => (
-                Op::NormRopeGlobal { q_gain, k_gain },
-                Op::AttentionGlobal { slot, out: out() },
-                Op::AppendGlobal { slot },
-            ),
+            Cache::Global(slot) => (Op::AttentionGlobal { slot, out }, Op::AppendGlobal { slot }),
         };
-        let (q_norm, k_norm) = (w("self_attn.q_norm"), w("self_attn.k_norm"));
-        let rotated = [
-            (Lowering::NormRope, q_norm.as_str()),
-            (Lowering::NormRope, k_norm.as_str()),
-        ];
-        self.push(at, rope, &rotated)?;
         self.push(at, attention, &[])?;
         self.push(at, linear("attended", l.o, c.o_scale, "attention"), &[])?;
         self.push(at, append, &[])?;
@@ -501,22 +489,44 @@ impl Plan<'_> {
         self.push(at, fetch, &[])?;
 
         // Both branches land in one value, so one exchange sums them.
-        let glu = Op::GatedLinear {
-            x: "mlp_in".into(),
-            weight: l.gate_up,
-            scale: c.mlp_scale,
-            act: ACT.into(),
-            out: "mlp_hidden".into(),
-        };
-        let gated = [&gate, &up].map(|w| (Lowering::GatedMlp, w.as_str()));
-        self.push(at, glu, &gated)?;
+        self.gated_linear(l)?;
         let down = linear("mlp_hidden", l.down, c.down_scale, "branches.mlp");
         // The next layer's inputs load while the last long op of this one runs.
         self.push(next.index, next.inputs.clone(), &[])?;
         self.push(at, down, &[])?;
         self.push(at, run, &[])?;
         self.push(at, exchange("branches", "branch_sums"), &[])?;
+        self.layer_end(l, next)
+    }
 
+    fn norm_rope(&mut self, l: &Layer) -> Result<(), String> {
+        let (q_gain, k_gain) = (l.columns.q, l.columns.k);
+        let op = match l.cache {
+            Cache::Sliding(_) => Op::NormRopeSliding { q_gain, k_gain },
+            Cache::Global(_) => Op::NormRopeGlobal { q_gain, k_gain },
+        };
+        let (q, k) = (l.weight("self_attn.q_norm"), l.weight("self_attn.k_norm"));
+        let fusions = [&q, &k].map(|w| (Lowering::NormRope, w.as_str()));
+        self.push(Some(l.index), op, &fusions)
+    }
+
+    fn gated_linear(&mut self, l: &Layer) -> Result<(), String> {
+        let op = Op::GatedLinear {
+            x: "mlp_in".into(),
+            weight: l.gate_up,
+            scale: l.columns.mlp_scale,
+            act: ACT.into(),
+            out: "mlp_hidden".into(),
+        };
+        let (gate, up) = (l.weight("mlp.gate_proj"), l.weight("mlp.up_proj"));
+        let fusions = [&gate, &up].map(|w| (Lowering::GatedMlp, w.as_str()));
+        self.push(Some(l.index), op, &fusions)
+    }
+
+    /// From the two branches' sums to the next layer's input.
+    fn layer_end(&mut self, l: &Layer, next: &NextLayer) -> Result<(), String> {
+        let (at, c) = (Some(l.index), &l.columns);
+        let w = |name: &str| l.weight(name);
         let (post_mlp, post_experts) = (
             w("post_feedforward_layernorm_1"),
             w("post_feedforward_layernorm_2"),
@@ -544,6 +554,35 @@ impl Plan<'_> {
         let end_sites =
             [&post_both, &scalar, &next.norm].map(|w| (Lowering::NormResidualNorm, w.as_str()));
         self.push(at, end, &end_sites)
+    }
+}
+
+impl Plan<'_> {
+    fn embedding(&mut self, cfg: &Cfg) -> Result<(), String> {
+        let table = format!("{}embed_tokens.weight", cfg.prefix);
+        let site = (Lowering::EmbeddingScale, table.as_str());
+        let op = Op::Embedding {
+            scale: cfg.emb_scale,
+        };
+        self.push(None, op, &[site])
+    }
+
+    fn first_norm(&mut self, cfg: &Cfg, first: &Layer, start: &NextLayer) -> Result<(), String> {
+        self.push(start.index, start.inputs.clone(), &[])?;
+        let norm = Op::Norm {
+            reader: reader(start.gain, "normed"),
+        };
+        let first_reads = ["q_proj", "k_proj", "v_proj"]
+            .iter()
+            .take(if cfg.is_full[0] { 2 } else { 3 })
+            .map(|p| first.weight(&format!("self_attn.{p}")))
+            .chain([start.norm.clone()])
+            .collect::<Vec<_>>();
+        let first_sites = first_reads
+            .iter()
+            .map(|w| (Lowering::NormLinear, w.as_str()))
+            .collect::<Vec<_>>();
+        self.push(start.index, norm, &first_sites)
     }
 }
 
@@ -655,31 +694,8 @@ fn decode(
     let first = layers.first().ok_or("no layers")?;
     let by_slot = chip.rows < chip.slots;
     plan.push(None, Op::StepInputs { by_slot }, &[])?;
-    let table = format!("{}embed_tokens.weight", cfg.prefix);
-    let embedding = Op::Embedding {
-        scale: cfg.emb_scale,
-    };
-    plan.push(
-        None,
-        embedding,
-        &[(Lowering::EmbeddingScale, table.as_str())],
-    )?;
-    let start = NextLayer::of(first, chip, experts);
-    plan.push(start.index, start.inputs.clone(), &[])?;
-    let norm = Op::Norm {
-        reader: reader(start.gain, "normed"),
-    };
-    let first_reads = ["q_proj", "k_proj", "v_proj"]
-        .iter()
-        .take(if cfg.is_full[0] { 2 } else { 3 })
-        .map(|p| first.weight(&format!("self_attn.{p}")))
-        .chain([start.norm.clone()])
-        .collect::<Vec<_>>();
-    let first_sites = first_reads
-        .iter()
-        .map(|w| (Lowering::NormLinear, w.as_str()))
-        .collect::<Vec<_>>();
-    plan.push(start.index, norm, &first_sites)?;
+    plan.embedding(cfg)?;
+    plan.first_norm(cfg, first, &NextLayer::of(first, chip, experts))?;
     for (i, l) in layers.iter().enumerate() {
         let next = layers.get(i + 1);
         let cut = next.filter(|n| cuts.contains(&n.index));
