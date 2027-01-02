@@ -2,7 +2,7 @@
 
 Kernel experiments on a trn2.48xlarge, NKI 0.8.1, neuronx-cc 2.29, 8 separate cores per chip. Random weights in the
 checkpoint's shapes, FP8 KV with one scale per token and head, every output compared with NumPy. These are standalone
-kernels: plow does not emit them yet.
+kernels; plowc emits the 1- and 32-row steps from an earlier version of them ([trn2.md](../../../docs/bringup/isa/trn2.md)).
 
 Ceiling: 2818 GB/s per chip (8 cores streaming BF16 weights together, mean). Datasheet: 2900.
 
@@ -12,27 +12,47 @@ The baseline for this work is plow's own FP8 recipe on one H100 SXM5 (`sm90a-h10
 decode steps with no server on either side. H100 figures are `step_bench --spread` at a 1,024-token context, from
 [gemma26b-h100-20261023](../gemma26b-h100-20261023/comparison.md) up to 16 rows and from commit `5f129e2f0` above.
 
-| Rows | H100 ms | Trainium2 ms | Trainium2 speed vs H100 |
+Short context. The H100 steps run at 1,024 tokens; the Trainium2 programs hold and read 2,048 positions:
+
+| Rows | H100 ms | Trainium2 ms | Trainium2 speed vs H100 | top-1 equal to FP32 |
+|---|---|---|---|---|
+| 1 | 4.32 | **3.32** | 1.30x | 381 of 384 |
+| 8 | **6.63** | 7.65 | 0.87x | 752 of 760 |
+| 16 | **8.58** | 10.06 | 0.85x | 1,503 of 1,520 |
+| 32 | **11.12** | 13.90 | 0.80x | 3,006 of 3,040 |
+| 64 | **14.91** | 24.02 | 0.62x | 98.9% |
+| 128 | **20.66** | 55.58 | 0.37x | 99.5%, 48 steps |
+
+Long context. The H100 steps run at 16,000 tokens. The Trainium2 cache holds 16,384 positions per row, and a program reads
+a fixed leading part of it, whatever is cached:
+
+| Rows | H100 ms | Trainium2, reads 16,384 | reads 8,192 |
 |---|---|---|---|
-| 1 | 4.32 | **3.74** | 1.16x |
-| 4 | 5.68 | not measured | |
-| 8 | 6.63 | not measured | |
-| 16 | 8.58 | not measured | |
-| 32 | **11.12** | 16.74 / 17.68 | 0.66x / 0.63x |
-| 64 | 14.91 | not measured | |
-| 128 | 20.66 | not measured | |
+| 1 | not measured | 3.31 | not measured |
+| 8 | **7.64** | 8.09 | 7.88 |
+| 16 | **10.25** | 11.13 | 10.54 |
+| 32 | **15.34** | 16.98 | 15.16 |
 
-Limits of this table: the Trainium2 programs hold 2,048 positions in the global cache, and read all of them. The H100 numbers
-come from `plowrt`, the Trainium2 ones from a host script with prototype kernels. Neither uses speculative decoding,
-which the H100 recipe serves with. The H100 packet passed the recipe's FP32 gates; Trainium2 has only the token agreement below.
+Limits of these tables:
 
-Prefill on the H100 takes 14.2 ms for 128 tokens, 25.5 for 1,024 and 76.2 for 4,096. There is no whole-model prefill on
-Trainium2 to set against it yet.
+- The H100 numbers come from `plowrt`, the Trainium2 ones from a host script with prototype kernels (`f4` at 1 row, `f7` above,
+  `f8` at 128). Rows 1 to 32 were run twice, in separate jobs, within 1%; 64 and 128 once.
+- The long-context programs ran with prompts of at most 1,841 tokens, so their time is right and their tokens at real long
+  prompts are unchecked. An 8,192 read is no substitute for the H100's 16,000-token step: it only serves prompts up to there.
+- Above 1 row a step loads only the experts its rows chose, into a fixed number of slots (28, 40, 52 per core at 8, 16, 32
+  rows). A step that needs more must be run again with a program that reads all of them: 0.4 and 0.7 in 1,000 steps at 8 and
+  16 rows, none in 95 at 32. That program and the check are not in plowrt yet, and no time above includes a rerun.
+- The 64- and 128-row batches repeat 32 prompts, which makes their expert loads lighter than real traffic's.
+- Neither side uses speculative decoding, which the H100 recipe serves with. The H100 packet passed the recipe's FP32 gates.
+
+Prefill on the H100 takes 14.2 ms for 128 tokens, 19.2 for 512, 25.5 for 1,024 and 76.2 for 4,096. On Trainium2 a prototype takes
+41.3 ms for 512 tokens, and 43.8 with a 16,384-position cache, one run each; its first token equals FP32's on 29 of 32 prompts.
 
 ## Whole model on one chip
 
 All 30 layers, embedding, head, token exchange and KV writes, 8 cores, prototype kernels driven from a host script
-(plowrt runs the earlier 1-row program, below). Real prompts of 24 to 1841 tokens, 2,048-position global cache, steps queued back to back, host clock, first launch excluded:
+(through `plowrt`: below). These are the first whole-model programs, before the kernels of the tables above. Real prompts of
+24 to 1841 tokens, 2,048-position global cache, steps queued back to back, host clock, first launch excluded:
 
 | Rows | Experts split by | ms per step | tokens/s |
 |---|---|---|---|
@@ -69,20 +89,26 @@ split by half.
 The 32-row program is two executables of 15 layers. As one it takes 25.8 ms: between 296000 and 356000 instructions the
 compiler switches to a coarser dependency graph.
 
-### From plowrt
+### From plowc and plowrt
 
-`plowrt` runs the earlier 1-row program (experts split by chip half) from `packet.json` alone, with no Python, and loads its
-30 GB in 2.8 s. Checked with the `neuron_decode` example from saved prompt caches, 96 greedy tokens, 2,048-position cache:
+`plowc` emits one packet with a 1-row and a 32-row step over one copy of the weights (`--batch 1,32`), and `plowrt` runs it
+with no Python. It loads in 5.2 s. Checked with the `neuron_decode` example from the saved caches of 32 prompts, 96 greedy
+tokens each, 2,048-position cache, one chip:
 
-| First position decoded | Tokens equal to FP32 before the first difference | ms per step, one queued ahead | ms per step, waiting for each |
-|---|---|---|---|
-| 587 | 64 | 9.25 | 9.76 |
-| 29 | 96 of 96 | 9.25 | 9.72 |
-| 287 | 96 of 96 | 9.24 | 9.69 |
-| 1487 | 44 | 9.24 | 9.76 |
+| Run | ms per step, one queued ahead | ms per step, waiting for each |
+|---|---|---|
+| 1 prompt alone | 3.73 to 3.78 | 4.27 to 4.46 |
+| 32 prompts together | **17.63** | 20.07 |
 
-Both orders give the same tokens. The same program from the host script takes 9.24 ms. The 3.74 ms program is not in a packet
-yet, and the engine has no prefill, one row and greedy sampling only.
+- A step queued ahead gives the same tokens as waiting for each, alone and with all 32 together.
+- Prompts that join and leave at different steps get the tokens they get together, 32 of 32: no slot sees another's state.
+- Moving every prompt to another slot changes the tokens of 13 of 32 at some point. Which core holds which part of a sum
+  depends on the slot; whether that explains all 13 is being checked.
+- When prompts come and go around a single one, a queued step changes rung one step later than a waited one, and the two rungs
+  round differently. Replayed step by step the tokens are equal.
+
+These are the `f2` kernels. The faster ones of the first tables are not in plowc yet, and there is no prefill and only greedy
+sampling.
 
 ### vLLM-Neuron, for reference
 
