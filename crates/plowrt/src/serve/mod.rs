@@ -3003,6 +3003,8 @@ mod error_mapping_tests {
             weight_tiling: None,
         };
         std::fs::write(dir.join("weights.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        let rank = reg.load(&dir, Some("demo-slug#0".into())).unwrap_err();
+        assert!(rank.to_string().contains("cannot have a '#'"), "{rank}");
         reg.load(&dir, Some("demo-slug".into())).unwrap();
         reg.add_alias("org/demo-alias".into(), "demo-slug").unwrap();
         let backend: std::sync::Arc<dyn crate::device::Backend> =
