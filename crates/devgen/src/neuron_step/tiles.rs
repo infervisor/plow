@@ -62,7 +62,7 @@ impl Run {
             }
             _ => return Err(format!("the prefill does not cover {tiles} blocks a run")),
         };
-        if matches!(form, Form::ByRow { .. }) && tiles % chip.cores != 0 {
+        if matches!(form, Form::ByRow { .. }) && !tiles.is_multiple_of(chip.cores) {
             return Err(format!("{tiles} blocks are not as many on every core"));
         }
         Ok(Run {
@@ -349,12 +349,12 @@ impl Run {
 
     pub(super) fn number_columns(&self) -> u32 {
         let (piece, passes) = self.passes();
-        5 + self.rows() / piece + 3 * passes.iter().sum::<u32>() + BLOCK
+        2 + self.rows() / piece + 3 * passes.iter().sum::<u32>() + BLOCK
     }
 
-    /// `piece_numbers [128, number_columns]` of a core of a stack: the partition, and one more; which half of the
-    /// experts is the core's, and of the slots; the places of a piece's first row; the piece of every pass, by kind;
-    /// the passes that always load; then columns counted from one, by slot and by pass.
+    /// `piece_numbers [128, number_columns]` of a core of a stack: which half of the experts is the core's; which
+    /// partitions are the first half; the places of a piece's first row; the piece of every pass, by kind; the passes
+    /// that always load; then columns counted from one, by slot and by pass.
     pub(super) fn piece_numbers(&self, half: u32) -> Vec<f32> {
         let (piece, passes) = self.passes();
         // The first lanes are one piece longer.
@@ -370,7 +370,7 @@ impl Run {
             .chain((0..BLOCK).map(|i| i % piece + 1))
             .chain(1..=passes.iter().sum())
             .collect();
-        let of = |p: u32| [p, p + 1, half, u32::from(p < PIECE), u32::from(p >= PIECE)];
+        let of = |p: u32| [half, u32::from(p < PIECE)];
         let row = |p| {
             of(p)
                 .into_iter()
@@ -419,35 +419,20 @@ pub(super) fn triangle() -> Vec<f32> {
         .collect()
 }
 
-pub(super) const MASK_TILES: u32 = 8;
+pub(super) const MASK_TILES: u32 = 5;
 
-/// `piece_masks [128, MASK_TILES x 128]`: earlier than, not later than, ones, counted partitions, the unit matrix,
-/// then for the two halves of the slots: the counted partition, which half, and where a slot stands in it.
+/// `piece_masks [128, MASK_TILES x 128]`: earlier than, not later than, ones, counted partitions, the unit matrix.
 pub(super) fn piece_masks() -> Vec<f32> {
-    let half = PIECE as usize;
-    let tile = move |t: u32, p: usize, j: usize| match t {
-        0 => usize::from(p < j),
-        1 => usize::from(p <= j),
-        2 => 1,
-        3 => p + 1,
-        4 => usize::from(p == j),
-        5 => {
-            if j < half {
-                p + 1
-            } else {
-                0
-            }
-        }
-        6 => usize::from(j >= half),
-        _ if p % half != j % half => 0,
-        _ => {
-            if p < half {
-                1
-            } else {
-                P
-            }
-        }
+    let tile = |p: usize, j: usize| {
+        [
+            usize::from(p < j),
+            usize::from(p <= j),
+            1,
+            p + 1,
+            usize::from(p == j),
+        ]
     };
-    let row = |p| (0..MASK_TILES).flat_map(move |t| (0..P).map(move |j| tile(t, p, j) as f32));
+    let row =
+        |p| (0..MASK_TILES as usize).flat_map(move |t| (0..P).map(move |j| tile(p, j)[t] as f32));
     (0..P).flat_map(row).collect()
 }

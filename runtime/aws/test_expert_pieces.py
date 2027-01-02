@@ -38,9 +38,8 @@ def tables(tiles, passes, lanes, core):
     shared = np.concatenate([np.arange(tiles * P // PIECE) * PIECE, of_pass,
                              np.where(np.arange(passes) < lanes, 1e6, 0), np.arange(P) % PIECE + 1,
                              np.arange(passes) + 1])
-    numbers = np.concatenate([p, p + 1, np.full((P, 1), core), p < PIECE, p >= PIECE, np.tile(shared, (P, 1))], 1)
-    masks = [p < j, p <= j, np.ones((P, P)), np.tile(p + 1, (1, P)), p == j, np.where(j < PIECE, p + 1, 0),
-             np.tile(j >= PIECE, (P, 1)), (p % PIECE == j % PIECE) * np.where(p < PIECE, 1, P)]
+    numbers = np.concatenate([np.full((P, 1), core), p < PIECE, np.tile(shared, (P, 1))], 1)
+    masks = [p < j, p <= j, np.ones((P, P)), np.tile(p + 1, (1, P)), p == j]
     return numbers.astype(np.float32), np.concatenate(masks, 1).astype(np.float32)
 
 

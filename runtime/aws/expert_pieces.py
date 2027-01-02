@@ -77,7 +77,7 @@ class ExpertPieces:
     their steps may go between the products of another op."""
 
     def __init__(self, shape, tiles, numbers, masks, passes=84, lanes=6, address=0, act="gelu_tanh"):
-        """`tiles`: blocks of 128 rows. `numbers [128, n]` FP32 and `masks [128, 8 x 128]` BF16 are the host's
+        """`tiles`: blocks of 128 rows. `numbers [128, n]` FP32 and `masks [128, 5 x 128]` BF16 are the host's
         tables `piece_numbers` and `piece_masks`. During `run`, bytes `address .. self.end` of every partition
         belong to the experts."""
         self.hidden, self.share, self.act = shape["hidden"], shape["expert_hidden"], ACTIVATIONS[act]
@@ -87,9 +87,9 @@ class ExpertPieces:
         self.depth, self.long = divmod(passes, lanes)
         # A pair takes two lanes of one length. Input tiles go by fours, and two are left.
         assert lanes % 2 == self.long % 2 == 0 and self.hidden % 4 == 2 and P < self.share < 2 * P
-        widths = [1, 1, 1, 1, 1, self.count // PIECE, passes, passes, P, passes]
-        (_, _, self.second_core, self.first_half, _, self.starts, self.piece_of_pass, self.always,
-         self.slots, self.counted) = (numbers[:, end - n:end] for n, end in zip(widths, itertools.accumulate(widths)))
+        widths = [1, 1, self.count // PIECE, passes, passes, P, passes]
+        (self.second_core, self.first_half, self.starts, self.piece_of_pass, self.always, self.slots,
+         self.counted) = (numbers[:, end - n:end] for n, end in zip(widths, itertools.accumulate(widths)))
         (self.earlier, self.up_to, self.every, self.numbered,
          self.unit) = (masks[:, i * P:(i + 1) * P] for i in range(5))
 

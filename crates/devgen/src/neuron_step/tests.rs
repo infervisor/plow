@@ -976,7 +976,7 @@ fn two_widths_share_the_caches_and_the_tables_that_fit_both() {
     assert!(own.iter().all(|f| f.contains(".r2.")), "{own:?}");
     assert_eq!(
         both["piece_numbers.r2.h0.bin"].len(),
-        128 * 4 * (5 + 4 + 3 * 64 + 128)
+        128 * 4 * (2 + 4 + 3 * 64 + 128)
     );
 }
 
@@ -1402,10 +1402,10 @@ fn a_pass_takes_the_next_piece_of_its_lane() {
     let (_, chip) = chip(32, 16384);
     for (tiles, passes) in [(2, 64), (4, 78)] {
         let run = Run::new(chip, tiles).unwrap();
-        let (columns, pieces) = (run.number_columns() as usize, 5 + 2 * tiles as usize);
+        let (columns, pieces) = (run.number_columns() as usize, 2 + 2 * tiles as usize);
         let numbers = run.piece_numbers(1);
         let row = &numbers[3 * columns..][..columns];
-        assert_eq!(row[..5], [3.0, 4.0, 1.0, 1.0, 0.0]);
+        assert_eq!(row[..2], [1.0, 1.0]);
         let of_pass = row[pieces..pieces + passes].iter();
         let pieces: Vec<u32> = of_pass.map(|v| *v as u32).collect();
         let mut all = pieces.clone();
@@ -1419,8 +1419,8 @@ fn a_pass_takes_the_next_piece_of_its_lane() {
     let run = Run::new(chip, 8).unwrap();
     let numbers = run.piece_numbers(0);
     let row = &numbers[..run.number_columns() as usize];
-    assert_eq!(row.len(), 5 + 8 + 3 * (32 + 64) + 128);
-    let of_pass = &row[5 + 8..][..32 + 64];
+    assert_eq!(row.len(), 2 + 8 + 3 * (32 + 64) + 128);
+    let of_pass = &row[2 + 8..][..32 + 64];
     assert_eq!(of_pass[..8], [0.0, 6.0, 12.0, 17.0, 22.0, 27.0, 1.0, 7.0]);
     assert_eq!(
         of_pass[32..40],

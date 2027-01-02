@@ -71,8 +71,8 @@ class WidePieces(ExpertPieces):
         self.count, self.choices = tiles * P, tiles * CHOICES
         assert lanes % 2 == 0 and self.hidden % 4 == 2 and P < self.share < 2 * P
         assert lanes <= singles and pairs and self.passes <= P and self.count <= SPAN
-        widths = [1, 1, 1, 1, 1, tiles, self.passes, self.passes, P, self.passes]
-        (_, _, self.second_core, self.first_half, _, self.starts, self.piece_of_pass, self.always, self.slots,
+        widths = [1, 1, tiles, self.passes, self.passes, P, self.passes]
+        (self.second_core, self.first_half, self.starts, self.piece_of_pass, self.always, self.slots,
          self.counted) = (numbers[:, end - n:end] for n, end in zip(widths, itertools.accumulate(widths)))
         (self.earlier, self.up_to, self.every, self.numbered,
          self.unit) = (masks[:, i * P:(i + 1) * P] for i in range(5))

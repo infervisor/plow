@@ -38,8 +38,8 @@ def tables(tiles, singles, pairs, core, lanes=LANES):
     always[:lanes] = always[singles:singles + lanes] = 1e6
     shared = np.concatenate([np.arange(tiles) * P, of_pass(singles), of_pass(halves), always, np.arange(P) + 1,
                              np.arange(passes) + 1])
-    numbers = np.concatenate([p, p + 1, np.full((P, 1), core), p < 64, p >= 64, np.tile(shared, (P, 1))], 1)
-    masks = [p < j, p <= j, np.ones((P, P)), np.tile(p + 1, (1, P)), p == j, np.zeros((P, 3 * P))]
+    numbers = np.concatenate([np.full((P, 1), core), p < 64, np.tile(shared, (P, 1))], 1)
+    masks = [p < j, p <= j, np.ones((P, P)), np.tile(p + 1, (1, P)), p == j]
     return numbers.astype(np.float32), np.concatenate(masks, 1).astype(np.float32)
 
 
