@@ -16,6 +16,8 @@ pub mod fetch;
 /// directory. Publish-side only, like `pack` itself: `serve` never calls it.
 #[cfg(feature = "dist")]
 pub mod manifest;
+/// What a Trainium bundle carries, and what it has packed again.
+pub mod neuron;
 pub mod prepare;
 pub mod pull;
 /// `plowrt push`: write a built variant straight into a registry bucket or

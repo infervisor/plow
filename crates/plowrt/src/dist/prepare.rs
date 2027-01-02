@@ -35,7 +35,7 @@ pub struct Farm {
     pub derived: Option<String>,
 }
 
-fn link(src: &Path, dst: &Path) -> Result<()> {
+pub(super) fn link(src: &Path, dst: &Path) -> Result<()> {
     if dst.exists() || dst.symlink_metadata().is_ok() {
         let _ = std::fs::remove_file(dst);
     }
@@ -137,6 +137,7 @@ pub fn build(
     if bundle.checkpoint.views.is_empty() {
         let farm = build_farm(store_root, bundle, bundle_dir, snapshot)?;
         link(&farm.dir, &bundle_dir.join("checkpoint"))?;
+        super::neuron::prepare(store_root, bundle, bundle_dir, &farm.dir)?;
         return Ok(farm);
     }
     // The packets bound checkpoints the recipe's prep built: each is rebuilt from the snapshot

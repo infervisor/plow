@@ -226,7 +226,10 @@ impl SlotDevice {
             chips: match trainium {
                 true => {
                     let cores = crate::exec::neuron::packet_cores(packet_dir(blob))?;
-                    Some((crate::device::neuron::Nrt::open()?, cores))
+                    crate::dist::neuron::check_packed(blob)?;
+                    let nrt = crate::device::neuron::Nrt::open()?;
+                    crate::dist::neuron::warn_of_libnrt(blob, &nrt.version()?);
+                    Some((nrt, cores))
                 }
                 false => None,
             },

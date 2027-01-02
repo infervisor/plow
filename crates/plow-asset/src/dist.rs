@@ -92,6 +92,15 @@ pub fn runtime_compiled(vendor: &str) -> bool {
     vendor == "apple"
 }
 
+/// Whether a vendor's device code is among the bundle's own files: the NEFFs of a Trainium packet are
+/// compiled from that packet and run with no other. Such a bundle carries no objset.
+pub fn executables_in_bundle(vendor: &str) -> bool {
+    vendor == "aws"
+}
+
+/// The role of such a file.
+pub const EXECUTABLE: &str = "executable";
+
 /// The subdirectory of an NVIDIA asset directory that serving resolves its segment objects from
 /// (`plowrt::asset::serve::objects_dir`): an objset object there is named `objects/<file>`.
 pub const SEGMENT_OBJECTS_DIR: &str = "objects";
@@ -834,6 +843,25 @@ impl Bundle {
             || self.files.iter().any(|f| f.name.contains('/'))
     }
 
+    /// The `build.objset_id` of this bundle's variant. Executables in the bundle get an id too: a reader
+    /// that does not know them refuses a whole index over one variant without an id.
+    pub fn objset_id(&self) -> String {
+        use sha2::Digest;
+        if let Some(objset) = &self.objset {
+            return objset.objset_id.clone();
+        }
+        let files = self.files.iter().filter(|f| f.role == EXECUTABLE);
+        let mut lines: Vec<_> = files
+            .map(|f| format!("{} {}\n", f.name, f.sha256))
+            .collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        lines.sort();
+        let digest = format!("{:x}", sha2::Sha256::digest(lines.concat()));
+        format!("neff-{}", &digest[..12])
+    }
+
     /// plowrt runs this bundle's packet on the host CPU ([`HOST_EXECUTOR`]): no objset.
     pub fn host_executed(&self) -> bool {
         self.executor.as_deref() == Some(HOST_EXECUTOR)
@@ -1028,8 +1056,17 @@ impl Bundle {
                 ));
             }
         }
+        let executables = executables_in_bundle(&self.target.vendor);
+        if executables
+            && (self.objset.is_some() || !self.files.iter().any(|f| f.role == EXECUTABLE))
+        {
+            return Err(format!(
+                "bundle: {} executables are files of the bundle, not an objset",
+                self.target.vendor
+            ));
+        }
         if self.objset.is_none() {
-            if !runtime_compiled(&self.target.vendor) && !self.host_executed() {
+            if !runtime_compiled(&self.target.vendor) && !self.host_executed() && !executables {
                 return Err(format!(
                     "bundle: no objset, and {} kernels do not compile at run time",
                     self.target.vendor

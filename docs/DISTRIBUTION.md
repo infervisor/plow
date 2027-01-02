@@ -14,7 +14,7 @@ the consumers (which use HTTPS).
 |---|---|---|---|
 | runtime | `plowrt` | yes | platform triple |
 | objects | `*.elf` / `*.cubin` + `build_defines.json` | yes | fingerprint × profile digest |
-| model bundle | `model.pkt`, `build.json`, `weights.json`, `plow_config.h`, derived sidecar | yes | model × target × generation |
+| model bundle | `model.pkt`, `build.json`, `weights.json`, `plow_config.h`, derived sidecar; `neuron/` for Trainium | yes | model × target × generation |
 | checkpoint | HF safetensors, `tokenizer.json`, `chat_template.jinja` | **no** | a declared reference |
 
 **plow distributes only what plow produced.** Anything the HuggingFace snapshot
@@ -176,6 +176,38 @@ Max, a base M4 or an M5. The SKU and the core gap only rank it below a
 closer build; the memory check still applies. NVIDIA and AMD builds need
 the exact SM/CU count (their grids are baked into the objects), so an H100
 build runs on an H200 but not on a part with more SMs.
+
+## Trainium bundles
+
+A Trainium bundle (`target.vendor = "aws"`, `isa = "trn2"`) has a packet of its own kind in `neuron/`:
+`packet.json`, the executables (NEFFs) and the tables. The NEFFs are compiled from this packet and no other
+can use them, so they are **files of the bundle and there is no objset**. `build.objset_id` is still not empty
+(`neff-<digest over the NEFFs>`): a `plowrt` that knows nothing of Trainium refuses a whole model index if one
+variant has none.
+
+**The weights do not travel.** plowc packs a checkpoint into the layouts that the programs read: 28.3 GB for
+Gemma 4 26B. `neuron/packed-weights.json` says how, and has the sha256 of every file. `load` and `prepare` pack
+them again from the operator's checkpoint, with the same code, into
+`checkpoints/<org>--<repo>@<rev>+<digest>/`, and link them in. Another checkpoint gives other hashes and is
+refused. Bundles whose weights are the same share them. They need their space beside the checkpoint, and `gc`
+does not remove them: delete the directory by hand once no bundle links to it.
+
+The sha256 is compared only when the weights are packed: nobody wants to hash 28 GB at every start. At that
+moment `load` writes down the length and the date of each file, and from then on both are compared. If one
+differs, `load` packs all of them again, and `serve` names the file and stops before it takes a chip. A change
+that keeps length and date is not noticed.
+
+**What `pack`, `publish` and `push` refuse:**
+
+* a packet whose NEFFs did not all pass the trace check, or whose `neuron/trace-check.json` is missing or of
+  other files (`scripts/bench/neuron_check.sh --packet <dir>` writes it);
+* a NEFF that was compiled outside `/tmp/plow-neff/`: it holds the path, which would name the build host;
+* a weight file that `packed-weights.json` does not know, and a packed file that is not the one it describes.
+
+**What `load` refuses**, before it downloads anything: another chip or core count, a host without libnrt, and a
+libnrt without the calls that plowrt queues runs with (`NRT_3.0.0`). The chips are found in the driver's
+`/sys/class/neuron_device`, so neither `load` nor `plowrt target` takes one. Another libnrt than the one that the
+NEFFs were checked on gives a warning.
 
 ## Serving is offline
 
