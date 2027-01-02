@@ -350,6 +350,26 @@ address that comes from a register costs about 2% [plow measured].
   `mla_vup_oproj_cte.py`, `all_expert_mx_impl.py`]. Use few,
   around large bodies, and cover lengths with a small set of buckets. plow measured 15 us per pass, and
   31 us per instruction for a resident interpreter that decodes ops in such a loop: compile whole steps.
+* Price of control flow with NKI 0.8.1, 64 in a row around four matmuls [plow measured]. At each one all five
+  queues drain and meet in a barrier twice, and the semaphores are cleared, so work on both sides never
+  overlaps.
+
+  | construct | extra time |
+  |---|---|
+  | `nl.if_else`, not taken | 5.3 to 6.4 us |
+  | `nl.if_else`, taken | 8.8 to 9.3 us |
+  | `nl.while_loop`, per turn | 3.1 us |
+
+* Fixed short forms beat a loop over the cached blocks [plow measured: Gemma 26B prefill, ms per run of 512
+  tokens]. The loop took 35.4 at token 512, 36.7 at 7,680 and 38.4 at 15,872, against 36.9 everywhere for the
+  fixed 16K form. One turn of 4 blocks for 4 tiles costs 83 us per global layer, and nothing overlaps across
+  it. A fixed form for prompts up to 4K saves 1.9 ms.
+* Conditions live in registers, and 64 loaded at once are too many (`NCC_IGCA094`): load each one just
+  before its branch.
+* A branch or loop is also a wall for the scheduler. A tile that is loaded before it and used only behind it
+  stays in SBUF all the way through. Load behind the loop what is needed only there.
+* `NCC_EGCA111 ... Spilling is disabled for kernels` means that SBUF is full, with or without control flow: a
+  prefill part without any branch failed the same way once one tile of 8 KB per partition was added.
 * Unrolled loops cost compile time instead: about 173k instructions took 14 minutes [AWS measured:
   `mla_vup_oproj_cte.py`]; plow's 338k-matmul GEMM program took 3.5 minutes.
 * A queued NEFF launch costs about 20 us on top of its work; a blocking `nrt_execute` adds about 45 more
@@ -608,16 +628,22 @@ Write these down before code. They are what reviewers and the next agent check.
   - No cure: spare bytes that no load fills, read at the end of the program (holds in short programs, fails in
     longer ones), and `disable_address_rotation()`. One tile for all buffers gives right results but runs 3.5
     times slower, because every load then blocks all of them.
-* **A skipped plain copy reports its end before its turn** [plow measured]. A copy whose bound is in a register
-  (`scalar_offset=..., oob_mode=skip`) and that is out of bounds raises its semaphore at once, before the wait
-  it carries itself: in one trace 2.3 us before. The compiler lets later work wait for the last copy of a buffer
-  only. If that one is skipped, the buffer can be overwritten while the real copy before it still reads it. In
-  one build a write into the buffer began 1.1 us before the copy into the cache had ended: wrong cache bytes, no
-  error, and not in every run.
-  - Write with `vector_offset`, an index per row, and skip by that. An indexed copy drops its entries one by one
-    and signals in its turn: none of 8,300 traced ones did so earlier than 2.2 us after its start, and hundreds
-    of them moved nothing.
-  - Loads may be skipped if every reader waits for its own load. The check below tells.
+* **A skipped plain write can let the copy before it be overwritten** [plow measured]. A copy with a
+  `scalar_offset` and `oob_mode=skip` that is skipped at run time raises its semaphore before its own waits
+  are over: 46 of 48 in a test program, up to 6 us early. neuronx-cc 2.29 counts on the order of copies to
+  one tensor and may let the next user of a source tile wait only for a later copy. If that one is skipped,
+  the tile is overwritten while the earlier copy still reads it. The documentation does not mention it.
+  - Seen: after a change that only reordered the attention, 100 of 400 prefill runs had wrong key bytes in
+    one cache block, mostly zeros. 0 of 400 before the change, because the tiles happened to lie elsewhere.
+  - Rule: no plain write that may be skipped. Use `vector_offset`, one index per partition; an index past the
+    end skips its row. Such copies keep their order: none of about 9,000 traced ones signalled early. Prefill:
+    0 of 400 runs damaged in the order that failed, the same bytes, and no extra time (37.26 against 37.37 ms
+    a run).
+  - Each index counts from the start of the tensor. The step between the partitions in `.ap()` does not apply
+    to it, so the same index for all partitions writes only the first one correctly.
+  - Loads that may be skipped can stay plain if every reader waits for its own load. The check below tells.
+  - No cure: binding the tensor under one name per copy. The compiler no longer knows that they are one
+    memory, and a write overtakes a read of the same rows (368 of 400 runs wrong).
 * **Check every NEFF** for both, once per emission: `scripts/bench/neuron_check.sh --packet DIR` runs each program
   once on a chip and reads the trace of core 0. What waits for what is fixed when a program is compiled, so zero
   inputs and one core will do. It leaves `trace-check.json` beside the packet, and `plowbench-doctor.sh` refuses to
