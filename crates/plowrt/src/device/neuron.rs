@@ -60,6 +60,38 @@ fn status_name(rc: i32) -> &'static str {
     }
 }
 
+/// The version of libnrt's asynchronous calls. Older ones have the same names and other arguments.
+const ASYNC: &std::ffi::CStr = c"NRT_3.0.0";
+
+/// `lib`, if it has each of `calls` (NUL-terminated) in `version`.
+fn with_versions<'a>(
+    lib: libloading::Library,
+    calls: impl IntoIterator<Item = &'a str>,
+    version: &std::ffi::CStr,
+) -> Result<libloading::Library> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use libloading::os::unix::Library;
+        let handle = Library::from(lib).into_raw();
+        // SAFETY: a live handle, which `lib` owns again; the names end in NUL.
+        let lib = unsafe { Library::from_raw(handle) };
+        for call in calls {
+            if unsafe { libc::dlvsym(handle, call.as_ptr().cast(), version.as_ptr()) }.is_null() {
+                let (call, version) = (call.trim_end_matches('\0'), version.to_string_lossy());
+                return Err(RuntimeError::Device(format!(
+                    "this Neuron runtime (libnrt) has no {call} of {version}: plowrt needs a newer one"
+                )));
+            }
+        }
+        Ok(lib.into())
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = (calls.into_iter(), version);
+        Ok(lib)
+    }
+}
+
 macro_rules! nrt_api {
     ( $( $name:ident: fn($($arg:ty),*) $(-> $ret:ty)?; )+ ) => {
         struct Api {
@@ -69,6 +101,8 @@ macro_rules! nrt_api {
 
         impl Api {
             fn resolve(lib: libloading::Library) -> Result<Api> {
+                let calls = [$( concat!(stringify!($name), "\0") ),+];
+                let lib = with_versions(lib, calls.into_iter().filter(|c| c.starts_with("nrta_")), ASYNC)?;
                 $(
                     let $name = *unsafe {
                         lib.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
@@ -800,6 +834,20 @@ mod tests {
             assert_eq!(run.wait().is_ok(), kept == 1);
             assert_eq!(Arc::strong_count(&used), kept);
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn a_call_of_another_version_is_refused() {
+        let libc = || unsafe { libloading::Library::new("libc.so.6") }.unwrap();
+        let version = c"GLIBC_2.34";
+        let started = ["__libc_start_main\0"];
+        assert!(with_versions(libc(), started, version).is_ok());
+        let e = with_versions(libc(), started, ASYNC).err().unwrap();
+        assert!(
+            e.to_string().contains("no __libc_start_main of NRT_3.0.0"),
+            "{e}"
+        );
     }
 
     #[test]
