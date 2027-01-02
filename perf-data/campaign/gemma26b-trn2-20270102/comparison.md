@@ -307,6 +307,20 @@ each kept for itself. Package as in the table above (q6a), no prefix reuse. 1,55
 - So sharing the load over the chips is not enough: at p90 the prompts themselves take too long, and only prefix reuse or a faster
   prefill changes that.
 
+**Prefix reuse on the same conversations.** The four runs of the table above again, seeds 200 to 203, 0.13 new conversations per second
+and chip for ten minutes, now with a store of 96 whole-slot copies in HBM (7 GB per stack). All requests, warm-up included, no errors:
+
+| | requests | first token p50 / p90 / p99 ms | within 600 ms | between tokens p50 / p90 ms | prompt tokens reused |
+|---|---|---|---|---|---|
+| no reuse, q6a prefill | 1,676 | 548 / 1,498 / 2,645 | 54.7% | 3.4 / 7.8 | 0 |
+| with reuse, prefill of 37.4 ms a run | 1,702 | 46 / 179 / 451 | 99.5% | 3.4 / 3.5 | 91.0% |
+| with reuse, prefill of 51.3 ms a run | 1,701 | 60 / 222 / 580 | 99.2% | 3.4 / 3.5 | 91.0% |
+
+- The programs that save and load a copy were prototypes in these runs, and the decode had rungs of 1 and 32 rows.
+- FP32 gate with reuse, on the prefill of 51.3 ms: PASS, top-1 97.1% with and 97.6% without, trimmed KL 0.080 and 0.088; 87% of its
+  prompt tokens were reused.
+- Made-up conversations with four shared system prompts. Real traffic may share less.
+
 ### How full plowrt keeps the chip
 
 12 streams decode while 6 prompts of 5,950 tokens arrive, same server, `PLOW_TICK_LOG=1`:
