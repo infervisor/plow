@@ -14,7 +14,9 @@
 //! And they may depend on the rung of each step: with one step queued ahead a prompt changes rungs a step
 //! later than without.
 //!
-//! A packet with a prefill gets one more run: prompts that arrive between queued steps.
+//! A packet with a prefill gets one more run: prompts that arrive between queued steps. If it has limited
+//! programs, the same once more with every step run again on the one without a limit, and another step queued
+//! behind it: the tokens must be the same.
 //!
 //! `neuron_decode PACKET_DIR --store` checks the copies that a packet keeps of its slots, and needs no saved
 //! caches: a prompt that goes on from a copy in another slot must leave the same bytes in the caches as one
@@ -295,7 +297,7 @@ fn arriving(
         let start = (0..slots).filter(|_| step == 0);
         for slot in start.chain(arrives(step)) {
             let text = &prompts[ids.len() % prompts.len()];
-            let prompt = &text[..text.len() - ids.len() * 13 % 64];
+            let prompt = &text[..text.len() - ids.len() * 13 % text.len().min(64)];
             engine.first_draw(slot, draw(params, ids.len(), 0));
             let (c0, clen) = (0, prompt.len() as u32);
             engine.prefill_slot_chunk(slot, prompt, Chunk { prog, c0, clen })?;
@@ -548,6 +550,7 @@ fn main() -> Result<()> {
         from: 0,
         tokens: steps,
     };
+    let fewer = |tokens: usize, prompt: usize| tokens.saturating_sub(prompt % 7).max(1);
     let count = caches.starts.len();
     let other: Option<Vec<_>> = (0..count).map(|i| mirrored.slot_of(i)).collect();
     let numbered = (0..count).all(|i| caches.starts[i].prompt == i);
@@ -568,7 +571,7 @@ fn main() -> Result<()> {
             prompt: i,
             slot: other[i],
             from: if i < 2 { 0 } else { i * 5 % 31 },
-            tokens: if i < 2 { steps } else { steps / 2 - i % 7 },
+            tokens: if i < 2 { steps } else { fewer(steps / 2, i) },
         });
         runs.push(("staggered", &mirrored, staggered.collect()));
         // 1 prompt, then 4, 12 and all, and back to 1 within a few steps.
@@ -578,7 +581,7 @@ fn main() -> Result<()> {
                 prompt: i,
                 slot: i,
                 from: wave * steps / 6,
-                tokens: (4 - wave) * steps / 6 - i % 7,
+                tokens: fewer((4 - wave) * steps / 6, i),
             }
         };
         let switching = [whole(0, 0)].into_iter().chain((1..count).map(visitor));
@@ -677,6 +680,18 @@ fn main() -> Result<()> {
                 "reruns": at.engine.reruns() - before,
             })
         );
+        if at.engine.rerun_for_test() > 0 {
+            let before = at.engine.reruns();
+            let again = arriving(&mut at.engine, &together, steps, &params)?;
+            let (reruns, same) = (at.engine.reruns() - before, again == ids);
+            println!(
+                "{}",
+                serde_json::json!({ "run": "arriving, every step twice", "reruns": reruns, "same": same })
+            );
+            if !same || reruns == 0 {
+                failed.push("arriving: steps that ran again gave other tokens".into());
+            }
+        }
         saved.push(serde_json::json!({ "run": "arriving", "waiting": [], "one_ahead": ids }));
     }
     if let Some(file) = save {

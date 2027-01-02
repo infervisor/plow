@@ -978,6 +978,17 @@ impl NeuronEngine {
         Ok(())
     }
 
+    /// Test only: from now on every step of a limited program runs again on the one without a limit. Returns
+    /// how many are limited.
+    pub fn rerun_for_test(&mut self) -> usize {
+        let limits = self
+            .set
+            .programs
+            .iter_mut()
+            .filter_map(|p| p.limit.as_mut());
+        limits.map(|limit| limit.most = 0).count()
+    }
+
     /// Test only: the bytes of a copy, by tensor.
     pub fn copy_for_test(&mut self, place: usize) -> Result<Vec<(String, Vec<u8>)>> {
         self.settle(&[])?;
