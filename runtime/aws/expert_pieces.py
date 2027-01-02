@@ -129,8 +129,9 @@ class ExpertPieces:
         self._check_past(self.store, 0)
         zeros = sbuf(P, self.stored_columns, dtype=FP8)
         nisa.memset(zeros, 0.0)
+        # Not `dge_mode.none`: of such copies out of one tile, what writes there next waits for the last one only.
         for k in range(self.choices):
-            nisa.dma_copy(dst=self.store[k * P:(k + 1) * P], src=zeros, dge_mode=nisa.dge_mode.none)
+            nisa.dma_copy(dst=self.store[k * P:(k + 1) * P], src=zeros)
 
     @staticmethod
     def _check_past(tensor, first):
